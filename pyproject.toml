@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "noble-loop"
+version = "0.1.0"
+description = "Tested four-cylinder gas-exchange simulator (Gate 1 foundations)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "cantera>=3.0",
+    "pydantic>=2.0",
+    "pydantic-settings>=2.0",
+    "PyYAML>=6.0",
+    "matplotlib>=3.8",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=4.0",
+]
+ui = [
+    "streamlit>=1.28",
+]
+
+[project.scripts]
+noble-loop-events = "noble_loop.diagnostics:cli_event_plot"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = ["src"]
+markers = [
+    "unit: fast component tests",
+    "integration: coupled component tests",
+    "benchmark: external or reference comparisons",
+    "regression: locked project metrics",
+    "slow: multi-cycle and resolution studies",
+    "gate1: Gate 1 foundation tests",
+    "gate2: Gate 2 flow-component tests",
+    "gate3: Gate 3 single-cylinder motored tests",
+    "gate4: Gate 4 four-cylinder motored tests",
+    "gate5: Gate 5 fired-cycle coupling tests",
+    "gate6: Gate 6 Fortran adapter readiness tests",
+]
+addopts = "-ra --strict-markers"
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]
+
+[tool.noble_loop.ci]
+# Local CI equivalent: run unit + integration on every change
+default_suite = "pytest -m \"unit or integration\" -q"
+gate1_suite = "pytest -m gate1 -v"

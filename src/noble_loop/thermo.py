@@ -1,0 +1,142 @@
+"""Cantera thermodynamic property backend.
+
+Cantera is the sole production thermodynamic engine. All state setting and
+property retrieval go through ``ThermoBackend`` so later solver stages use a
+consistent interface.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Mapping
+
+import cantera as ct
+import numpy as np
+
+
+@dataclass(frozen=True)
+class ThermoState:
+    """Snapshot of intensive properties at a single thermodynamic state."""
+
+    T: float  # K
+    P: float  # Pa
+    density: float  # kg/m^3
+    u: float  # J/kg specific internal energy
+    h: float  # J/kg specific enthalpy
+    cp: float  # J/(kg·K)
+    cv: float  # J/(kg·K)
+    gamma: float  # cp/cv
+    speed_of_sound: float  # m/s
+    mean_molecular_weight: float  # kg/kmol (Cantera convention)
+    X: dict[str, float]  # mole fractions
+    Y: dict[str, float]  # mass fractions
+
+
+class ThermoBackend:
+    """Thin, explicit wrapper around a Cantera ``Solution`` object."""
+
+    def __init__(self, mechanism: str = "gri30.yaml") -> None:
+        self.mechanism = mechanism
+        self._gas = ct.Solution(mechanism)
+        self.species_names: list[str] = list(self._gas.species_names)
+
+    @property
+    def n_species(self) -> int:
+        return self._gas.n_species
+
+    def _composition_string(self, composition: Mapping[str, float]) -> str:
+        return ", ".join(f"{sp}:{val}" for sp, val in composition.items())
+
+    def set_TPX(
+        self,
+        T: float,
+        P: float,
+        composition: Mapping[str, float],
+        *,
+        basis: str = "mole",
+    ) -> ThermoState:
+        """Set state from temperature (K), pressure (Pa) and composition."""
+        if T <= 0.0 or P <= 0.0:
+            raise ValueError(f"T and P must be positive, got T={T}, P={P}")
+        comp = self._composition_string(composition)
+        if basis == "mole":
+            self._gas.TPX = T, P, comp
+        elif basis == "mass":
+            self._gas.TPY = T, P, comp
+        else:
+            raise ValueError("basis must be 'mole' or 'mass'")
+        return self.snapshot()
+
+    def set_density_u_X(
+        self,
+        density: float,
+        u: float,
+        composition: Mapping[str, float],
+        *,
+        basis: str = "mole",
+    ) -> ThermoState:
+        """Recover state from density (kg/m^3), specific internal energy (J/kg)
+        and composition.
+
+        Uses Cantera's density / specific internal energy setter after applying
+        the composition. This is the production path for open-system cylinder
+        balances in later gates.
+        """
+        if density <= 0.0:
+            raise ValueError(f"density must be positive, got {density}")
+        comp = self._composition_string(composition)
+        if basis == "mole":
+            self._gas.TDX = 300.0, density, comp  # T placeholder; overwritten
+            # Cantera: set UV with mass-specific internal energy and specific volume
+            self._gas.UV = u, 1.0 / density
+        elif basis == "mass":
+            self._gas.TDY = 300.0, density, comp
+            self._gas.UV = u, 1.0 / density
+        else:
+            raise ValueError("basis must be 'mole' or 'mass'")
+        return self.snapshot()
+
+    def snapshot(self) -> ThermoState:
+        g = self._gas
+        cp = float(g.cp_mass)
+        cv = float(g.cv_mass)
+        if cv <= 0.0:
+            raise RuntimeError("non-positive cv from Cantera; state is invalid")
+        X = {name: float(x) for name, x in zip(self.species_names, g.X) if x > 0.0}
+        Y = {name: float(y) for name, y in zip(self.species_names, g.Y) if y > 0.0}
+        return ThermoState(
+            T=float(g.T),
+            P=float(g.P),
+            density=float(g.density),
+            u=float(g.int_energy_mass),
+            h=float(g.enthalpy_mass),
+            cp=cp,
+            cv=cv,
+            gamma=cp / cv,
+            speed_of_sound=float(g.sound_speed),
+            mean_molecular_weight=float(g.mean_molecular_weight),
+            X=X,
+            Y=Y,
+        )
+
+    def Y_vector(self) -> np.ndarray:
+        return np.asarray(self._gas.Y, dtype=float)
+
+    def X_vector(self) -> np.ndarray:
+        return np.asarray(self._gas.X, dtype=float)
+
+    def mass_fractions_dict(self) -> dict[str, float]:
+        return {n: float(y) for n, y in zip(self.species_names, self._gas.Y)}
+
+    def mole_fractions_dict(self) -> dict[str, float]:
+        return {n: float(x) for n, x in zip(self.species_names, self._gas.X)}
+
+    def validate_mass_fractions(self, Y: Mapping[str, float], *, atol: float = 1e-12) -> None:
+        """Raise if mass fractions are negative or do not sum to one."""
+        total = 0.0
+        for name, y in Y.items():
+            if y < -atol:
+                raise ValueError(f"negative mass fraction for {name}: {y}")
+            total += float(y)
+        if abs(total - 1.0) > 1e-8:
+            raise ValueError(f"mass fractions sum to {total}, expected 1")

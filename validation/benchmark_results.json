@@ -1,0 +1,39 @@
+{
+  "access_date": "2026-07-14",
+  "cantera_version": "3.2.0",
+  "benchmarks": {
+    "A_NASA_nozzle": {
+      "pass": true,
+      "max_relative_error_phi": 2.0245956202989087e-15,
+      "abs_mdot_at_pr1": 0.0,
+      "calibrated": false
+    },
+    "B_cantera_roundtrip": {
+      "pass": true,
+      "note": "Covered by unit thermo inversion tests"
+    },
+    "C_naca_tn1446": {
+      "pass": null,
+      "status": "deferred_qualitative"
+    },
+    "D_openwam": {
+      "pass": null,
+      "status": "not_run"
+    },
+    "E_1d_gasdynamics": {
+      "pass": null,
+      "status": "deferred_until_pipe_solver"
+    },
+    "F_measured_engine": {
+      "pass": null,
+      "status": "no_complete_dataset"
+    }
+  },
+  "motored_reference": {
+    "converged": true,
+    "cycles": 11,
+    "mass_residual_rel": 1.458e-15,
+    "energy_residual_rel": 0.0461,
+    "claim": "verified_not_experimentally_validated"
+  }
+}
