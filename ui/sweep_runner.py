@@ -1,8 +1,23 @@
-"""Operating-point mutations and parameter-sweep helpers for the Streamlit UI."""
+"""Operating-point mutations and parameter-sweep helpers for the Streamlit UI.
+
+Load is defined by the **O₂/Ar mass ratio**
+
+    r = ṁ_O₂ / ṁ_Ar,ref
+
+where ṁ_Ar,ref is the argon mass throughput of one engine cycle of
+displacement volume filled at intake P,T with pure Ar:
+
+    ṁ_Ar,ref = ρ_Ar(P_in, T_in) · V_d,total · (rpm / 120)
+
+Stoichiometric H₂ then follows from O₂ (mass):
+
+    ṁ_H₂ = ṁ_O₂ / 8
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import pi
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -17,6 +32,29 @@ from noble_loop.engine import Engine, SimulationResult
 
 ProgressFn = Callable[[str], None] | None
 
+# H2 + 1/2 O2 → H2O : m_O2 / m_H2 = 32/4 = 8
+STOICH_O2_PER_H2_MASS = 8.0
+_R_UNIV = 8314.462618  # J/(kmol·K)
+_MW = {"AR": 39.948, "O2": 31.9988, "H2": 2.01588}
+
+
+def total_displacement_m3(cfg: SimulatorConfig) -> float:
+    g = cfg.geometry
+    v_one = 0.25 * pi * float(g.bore_m) ** 2 * float(g.stroke_m)
+    return v_one * int(cfg.engine.n_cylinders)
+
+
+def argon_reference_mdot(
+    cfg: SimulatorConfig, *, speed_rpm: float | None = None
+) -> float:
+    """Reference Ar mass throughput [kg/s] at intake P,T over V_d · cycle rate."""
+    rpm = float(cfg.engine.speed_rpm if speed_rpm is None else speed_rpm)
+    P = float(cfg.thermo.intake_pressure_Pa)
+    T = float(cfg.thermo.intake_temperature_K)
+    R_ar = _R_UNIV / _MW["AR"]
+    rho_ar = P / (R_ar * T)
+    return float(rho_ar * total_displacement_m3(cfg) * (rpm / 120.0))
+
 
 def baseline_h2_mdot(cfg: SimulatorConfig) -> float:
     """Continuous H₂ injection rate [kg/s] from config (first H₂ injector)."""
@@ -28,26 +66,80 @@ def baseline_h2_mdot(cfg: SimulatorConfig) -> float:
     return 0.0
 
 
+def baseline_o2_ar_mass_ratio(cfg: SimulatorConfig) -> float:
+    """O₂/Ar mass ratio implied by YAML H₂ ṁ (with stoich O₂) at config speed."""
+    mdot_ar = argon_reference_mdot(cfg)
+    if mdot_ar <= 0.0:
+        return 0.0
+    mdot_o2 = STOICH_O2_PER_H2_MASS * baseline_h2_mdot(cfg)
+    return float(mdot_o2 / mdot_ar)
+
+
+def mdots_from_o2_ar_ratio(
+    cfg: SimulatorConfig,
+    o2_ar_mass_ratio: float,
+    *,
+    speed_rpm: float | None = None,
+) -> tuple[float, float, float]:
+    """Return (ṁ_H₂, ṁ_O₂, ṁ_Ar,ref) [kg/s] for a target O₂/Ar mass ratio."""
+    r = float(max(o2_ar_mass_ratio, 0.0))
+    mdot_ar = argon_reference_mdot(cfg, speed_rpm=speed_rpm)
+    mdot_o2 = r * mdot_ar
+    mdot_h2 = mdot_o2 / STOICH_O2_PER_H2_MASS
+    return mdot_h2, mdot_o2, mdot_ar
+
+
+def composition_from_o2_ar_ratio(o2_ar_mass_ratio: float) -> dict[str, float]:
+    """Mole fractions for stoich H₂/O₂/Ar with mass ratio m_O2/m_Ar = r."""
+    r = float(max(o2_ar_mass_ratio, 0.0))
+    # Mass basis: Ar = 1, O2 = r, H2 = r/8
+    masses = {
+        "AR": 1.0,
+        "O2": r,
+        "H2": r / STOICH_O2_PER_H2_MASS,
+    }
+    moles = {sp: masses[sp] / _MW[sp] for sp in masses}
+    ntot = sum(moles.values())
+    if ntot <= 0.0:
+        return {"AR": 1.0}
+    return {sp: moles[sp] / ntot for sp in moles}
+
+
 def apply_operating_point(
     cfg: SimulatorConfig,
     *,
     speed_rpm: float,
-    mdot_h2_kg_s: float | None = None,
+    o2_ar_mass_ratio: float | None = None,
     max_cycles: int | None = None,
     ca_step_deg: float | None = None,
+    sync_initial_composition: bool = True,
 ) -> SimulatorConfig:
-    """Deep-copy config with speed / H₂ fueling / optional numerics overrides."""
+    """Deep-copy config with speed / O₂–Ar load / optional numerics overrides."""
     out = cfg.model_copy(deep=True)
     out.engine = out.engine.model_copy(update={"speed_rpm": float(speed_rpm)})
-    if mdot_h2_kg_s is not None:
-        mdot = float(max(mdot_h2_kg_s, 0.0))
+
+    if o2_ar_mass_ratio is not None:
+        mdot_h2, mdot_o2, _mdot_ar = mdots_from_o2_ar_ratio(
+            out, o2_ar_mass_ratio, speed_rpm=float(speed_rpm)
+        )
         new_injs = []
         for inj in out.injections:
             if inj.composition.get("H2", 0.0) >= 0.5 or "h2" in inj.id.lower():
-                new_injs.append(inj.model_copy(update={"mdot_kg_s": mdot}))
+                new_injs.append(inj.model_copy(update={"mdot_kg_s": mdot_h2}))
+            elif inj.composition.get("O2", 0.0) >= 0.5 or "o2" in inj.id.lower():
+                new_injs.append(inj.model_copy(update={"mdot_kg_s": mdot_o2}))
             else:
                 new_injs.append(inj)
         out.injections = new_injs
+        if sync_initial_composition:
+            x = composition_from_o2_ar_ratio(o2_ar_mass_ratio)
+            out.thermo = out.thermo.model_copy(
+                update={
+                    "intake_composition": dict(x),
+                    "exhaust_composition": dict(x),
+                }
+            )
+
     num_upd: dict[str, Any] = {}
     if max_cycles is not None:
         num_upd["max_cycles"] = int(max_cycles)
@@ -62,14 +154,18 @@ def _kpi_row(
     result: SimulationResult,
     *,
     speed_rpm: float,
-    mdot_h2_kg_s: float,
+    o2_ar_mass_ratio: float,
     load_frac: float,
+    mdot_h2_kg_s: float,
+    mdot_o2_kg_s: float,
 ) -> dict[str, Any]:
     perf = engine_performance(result)
     return {
         "speed_rpm": float(speed_rpm),
-        "mdot_h2_kg_s": float(mdot_h2_kg_s),
+        "o2_ar_mass_ratio": float(o2_ar_mass_ratio),
         "load_frac": float(load_frac),
+        "mdot_h2_kg_s": float(mdot_h2_kg_s),
+        "mdot_o2_kg_s": float(mdot_o2_kg_s),
         "converged": bool(result.converged),
         "cycles_run": int(result.cycles_run),
         "indicated_power_kW": float(perf.get("indicated_power_kW") or 0.0),
@@ -91,17 +187,20 @@ def run_operating_point(
     *,
     mode: str,
     speed_rpm: float,
-    mdot_h2_kg_s: float,
+    o2_ar_mass_ratio: float,
     load_frac: float = 1.0,
     max_cycles: int | None = None,
     ca_step_deg: float | None = None,
     progress: ProgressFn = None,
 ) -> tuple[dict[str, Any], SimulationResult]:
-    """Run one (N, fuel) point and return KPI row + SimulationResult."""
+    """Run one (N, O₂/Ar) point and return KPI row + SimulationResult."""
+    mdot_h2, mdot_o2, _ = mdots_from_o2_ar_ratio(
+        cfg, o2_ar_mass_ratio, speed_rpm=speed_rpm
+    )
     point_cfg = apply_operating_point(
         cfg,
         speed_rpm=speed_rpm,
-        mdot_h2_kg_s=mdot_h2_kg_s,
+        o2_ar_mass_ratio=o2_ar_mass_ratio,
         max_cycles=max_cycles,
         ca_step_deg=ca_step_deg,
     )
@@ -110,8 +209,10 @@ def run_operating_point(
     row = _kpi_row(
         result,
         speed_rpm=speed_rpm,
-        mdot_h2_kg_s=mdot_h2_kg_s,
+        o2_ar_mass_ratio=o2_ar_mass_ratio,
         load_frac=load_frac,
+        mdot_h2_kg_s=mdot_h2,
+        mdot_o2_kg_s=mdot_o2,
     )
     return row, result
 
@@ -120,7 +221,7 @@ def run_operating_point(
 class SweepSpec:
     speeds_rpm: Sequence[float]
     load_fracs: Sequence[float]
-    mdot_h2_full_kg_s: float
+    o2_ar_full: float
     mode: str = "fired"
     max_cycles: int = 8
     ca_step_deg: float = 2.0
@@ -132,22 +233,27 @@ def run_sweep(
     *,
     progress: ProgressFn = None,
 ) -> pd.DataFrame:
-    """Cartesian speed × load sweep → DataFrame of KPIs."""
+    """Cartesian speed × load sweep → DataFrame of KPIs.
+
+    ``load_frac`` scales the full-load O₂/Ar mass ratio.
+    """
     rows: list[dict[str, Any]] = []
     pts = [(n, lf) for n in spec.speeds_rpm for lf in spec.load_fracs]
     total = len(pts)
     for i, (rpm, lf) in enumerate(pts, start=1):
-        mdot = float(spec.mdot_h2_full_kg_s) * float(lf)
+        r = float(spec.o2_ar_full) * float(lf)
+        mdot_h2, mdot_o2, mdot_ar = mdots_from_o2_ar_ratio(cfg, r, speed_rpm=float(rpm))
         if progress:
             progress(
-                f"Sweep {i}/{total}: {rpm:.0f} rpm | load {100*lf:.0f}% | "
-                f"mdot_H2={mdot:.4e} kg/s"
+                f"Sweep {i}/{total}: {rpm:.0f} rpm | load {100 * lf:.0f}% | "
+                f"O2/Ar={r:.4e} | mdot_O2={mdot_o2:.4e} | mdot_H2={mdot_h2:.4e} "
+                f"| mdot_Ar,ref={mdot_ar:.4e}"
             )
         row, _ = run_operating_point(
             cfg,
             mode=spec.mode,
             speed_rpm=float(rpm),
-            mdot_h2_kg_s=mdot,
+            o2_ar_mass_ratio=r,
             load_frac=float(lf),
             max_cycles=spec.max_cycles,
             ca_step_deg=spec.ca_step_deg,
@@ -161,19 +267,19 @@ def run_full_load_curve(
     cfg: SimulatorConfig,
     *,
     speeds_rpm: Sequence[float],
-    mdot_h2_kg_s: float,
+    o2_ar_mass_ratio: float,
     mode: str = "fired",
     max_cycles: int = 8,
     ca_step_deg: float = 2.0,
     progress: ProgressFn = None,
 ) -> pd.DataFrame:
-    """Fixed fueling (full load) vs speed."""
+    """Fixed O₂/Ar mass ratio (full load) vs speed."""
     return run_sweep(
         cfg,
         SweepSpec(
             speeds_rpm=speeds_rpm,
             load_fracs=[1.0],
-            mdot_h2_full_kg_s=mdot_h2_kg_s,
+            o2_ar_full=o2_ar_mass_ratio,
             mode=mode,
             max_cycles=max_cycles,
             ca_step_deg=ca_step_deg,
@@ -242,7 +348,7 @@ def plot_full_load_curves(df: pd.DataFrame) -> plt.Figure:
 
 
 def plot_load_map(df: pd.DataFrame, quantity: str = "indicated_power_kW") -> plt.Figure:
-    """Contour / heatmap of a KPI over speed × load."""
+    """Contour / heatmap of a KPI over speed × load (O₂/Ar fraction)."""
     labels = {
         "indicated_power_kW": ("Indicated power [kW]", "Indicated power map"),
         "IMEP_bar_mean": ("IMEP [bar]", "IMEP map"),
@@ -277,7 +383,7 @@ def plot_load_map(df: pd.DataFrame, quantity: str = "indicated_power_kW") -> plt
         fig.colorbar(im, ax=ax, label=ylab)
     ax.scatter(df["speed_rpm"], 100.0 * df["load_frac"], c="w", s=18, alpha=0.7, zorder=3)
     ax.set_xlabel("Speed [rpm]")
-    ax.set_ylabel("Load [% of full-fuel ṁ_H₂]")
+    ax.set_ylabel("Load [% of full O₂/Ar mass ratio]")
     ax.set_title(title)
     ax.grid(True, alpha=0.25)
     return fig

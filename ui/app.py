@@ -496,17 +496,17 @@ def _render_log_panel(key: str = "clear_log_btn") -> Any:
 def _tab_dashboard(cfg, out_dir: Path) -> None:
     means, balance, perf = _load_summary(out_dir)
     try:
-        from ui.sweep_runner import baseline_h2_mdot
+        from ui.sweep_runner import baseline_o2_ar_mass_ratio
 
-        base_h2 = baseline_h2_mdot(cfg)
+        base_r = baseline_o2_ar_mass_ratio(cfg)
     except Exception:
-        base_h2 = 0.0
+        base_r = 0.0
 
     st.markdown("##### Operating summary")
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Config speed", f"{cfg.engine.speed_rpm:.0f} rpm")
     c2.metric("CR", f"{cfg.geometry.compression_ratio:.1f}")
-    c3.metric("Baseline ṁ_H₂", f"{base_h2:.3e} kg/s" if base_h2 else "—")
+    c3.metric("Baseline O2/Ar", f"{base_r:.4e}" if base_r else "-")
     c4.metric("Results", out_dir.name)
 
     if not perf:
@@ -617,12 +617,16 @@ def _tab_dashboard(cfg, out_dir: Path) -> None:
 
 
 def _tab_single_point(cfg, out_dir: Path, mode: str) -> None:
-    from ui.sweep_runner import baseline_h2_mdot
+    from ui.sweep_runner import (
+        baseline_o2_ar_mass_ratio,
+        mdots_from_o2_ar_ratio,
+    )
 
-    base_h2 = baseline_h2_mdot(cfg)
+    base_r = baseline_o2_ar_mass_ratio(cfg)
     st.caption(
-        "Run one operating point with full diagnostics export. "
-        "Load is continuous H₂ ṁ (O₂ follows 8× under stoich_injection)."
+        "Load is the O2/Ar mass ratio r = mdot_O2 / mdot_Ar,ref. "
+        "H2 follows stoichiometry: mdot_H2 = mdot_O2 / 8. "
+        "mdot_Ar,ref uses intake P,T over displacement x cycle rate."
     )
     c1, c2, c3 = st.columns(3)
     with c1:
@@ -636,7 +640,7 @@ def _tab_single_point(cfg, out_dir: Path, mode: str) -> None:
         )
     with c2:
         load_pct = st.slider(
-            "Load [% of baseline ṁ_H₂]",
+            "Load [% of baseline O2/Ar]",
             min_value=5,
             max_value=150,
             value=100,
@@ -644,9 +648,14 @@ def _tab_single_point(cfg, out_dir: Path, mode: str) -> None:
             key="sp_load",
         )
     with c3:
-        mdot_h2 = float(base_h2 * load_pct / 100.0)
-        st.metric("ṁ_H₂", f"{mdot_h2:.4e} kg/s")
-        st.caption("Derived from load × baseline (O₂ = 8× if stoich).")
+        o2_ar = float(base_r * load_pct / 100.0)
+        mdot_h2, mdot_o2, mdot_ar = mdots_from_o2_ar_ratio(
+            cfg, o2_ar, speed_rpm=float(speed)
+        )
+        st.metric("O2/Ar (mass)", f"{o2_ar:.4e}")
+        st.caption(
+            f"mdot_O2={mdot_o2:.3e} | mdot_H2={mdot_h2:.3e} | mdot_Ar,ref={mdot_ar:.3e} kg/s"
+        )
 
     n1, n2 = st.columns(2)
     with n1:
@@ -676,7 +685,7 @@ def _tab_single_point(cfg, out_dir: Path, mode: str) -> None:
             "mode": mode,
             "out_dir": str(out_dir),
             "speed_rpm": float(speed),
-            "mdot_h2": float(mdot_h2),
+            "o2_ar_mass_ratio": float(o2_ar),
             "max_cycles": int(max_cycles),
             "ca_step_deg": float(ca_step),
         }
@@ -726,28 +735,41 @@ def _sweep_numerics_inputs(prefix: str, cfg) -> tuple[int, float]:
 
 
 def _tab_full_load(cfg, mode: str) -> None:
-    from ui.sweep_runner import baseline_h2_mdot, linspace_or_list, plot_full_load_curves
+    from ui.sweep_runner import (
+        baseline_o2_ar_mass_ratio,
+        linspace_or_list,
+        mdots_from_o2_ar_ratio,
+        plot_full_load_curves,
+    )
 
     st.caption(
-        "Fixed full-load fueling, sweep engine speed → power / IMEP / η / ISFC curves. "
-        "KPI-only (no full plot export per point)."
+        "Fixed full-load O2/Ar mass ratio, sweep speed. "
+        "mdot_O2 and mdot_H2 scale with rpm via mdot_Ar,ref so mixture richness stays constant."
     )
-    base_h2 = baseline_h2_mdot(cfg)
+    base_r = baseline_o2_ar_mass_ratio(cfg)
 
     c1, c2 = st.columns(2)
     with c1:
-        mdot_full = st.number_input(
-            "Full-load ṁ_H₂ [kg/s]",
+        o2_ar_full = st.number_input(
+            "Full-load O2/Ar (mass)",
             min_value=0.0,
-            value=float(base_h2),
+            value=float(base_r),
             format="%.6e",
-            key="fl_mdot",
+            key="fl_o2ar",
+            help="r = mdot_O2 / mdot_Ar,ref at each speed",
         )
         speed_mode = st.radio(
             "Speed grid",
             ["range", "list"],
             horizontal=True,
             key="fl_speed_mode",
+        )
+        mh, mo, ma = mdots_from_o2_ar_ratio(
+            cfg, float(o2_ar_full), speed_rpm=float(cfg.engine.speed_rpm)
+        )
+        st.caption(
+            f"At {cfg.engine.speed_rpm:.0f} rpm: mdot_O2={mo:.3e}, mdot_H2={mh:.3e}, "
+            f"mdot_Ar,ref={ma:.3e} kg/s"
         )
     with c2:
         if speed_mode == "range":
@@ -779,7 +801,7 @@ def _tab_full_load(cfg, mode: str) -> None:
         st.session_state["_pending_full_load"] = {
             "mode": mode,
             "speeds": speeds,
-            "mdot_h2": float(mdot_full),
+            "o2_ar_mass_ratio": float(o2_ar_full),
             "max_cycles": max_cycles,
             "ca_step_deg": ca_step,
         }
@@ -810,26 +832,26 @@ def _tab_full_load(cfg, mode: str) -> None:
 
 def _tab_load_map(cfg, mode: str) -> None:
     from ui.sweep_runner import (
-        baseline_h2_mdot,
+        baseline_o2_ar_mass_ratio,
         linspace_or_list,
         parse_float_list,
         plot_load_map,
     )
 
     st.caption(
-        "Cartesian speed × load map. Load = fraction of full-load ṁ_H₂ "
-        "(closed-loop proxy for throttle / fueling)."
+        "Speed x load map. Load fraction scales the full-load O2/Ar mass ratio; "
+        "H2 = O2/8 by mass."
     )
-    base_h2 = baseline_h2_mdot(cfg)
+    base_r = baseline_o2_ar_mass_ratio(cfg)
 
     c1, c2 = st.columns(2)
     with c1:
-        mdot_full = st.number_input(
-            "Full-load ṁ_H₂ [kg/s]",
+        o2_ar_full = st.number_input(
+            "Full-load O2/Ar (mass)",
             min_value=0.0,
-            value=float(base_h2),
+            value=float(base_r),
             format="%.6e",
-            key="map_mdot",
+            key="map_o2ar",
         )
         speed_mode = st.radio(
             "Speed grid",
@@ -854,7 +876,7 @@ def _tab_load_map(cfg, mode: str) -> None:
             "Load fractions",
             value="0.25, 0.5, 0.75, 1.0",
             key="map_loads",
-            help="Fractions of full-load ṁ_H₂",
+            help="Fractions of full-load O2/Ar mass ratio",
         )
         qty = st.selectbox(
             "Map quantity",
@@ -879,12 +901,12 @@ def _tab_load_map(cfg, mode: str) -> None:
             n_points=int(n_pts),
         )
         n_jobs = len(speeds_preview) * max(len(loads), 1)
-        st.caption(f"Grid: {len(speeds_preview)} speeds × {len(loads)} loads = **{n_jobs}** runs")
+        st.caption(f"Grid: {len(speeds_preview)} speeds x {len(loads)} loads = **{n_jobs}** runs")
     except Exception as exc:
         st.warning(str(exc))
         n_jobs = 0
 
-    do_run = st.button("Run speed–load map", type="primary", key="map_run")
+    do_run = st.button("Run speed-load map", type="primary", key="map_run")
     if do_run and n_jobs > 0:
         try:
             speeds = linspace_or_list(
@@ -902,7 +924,7 @@ def _tab_load_map(cfg, mode: str) -> None:
             "mode": mode,
             "speeds": speeds,
             "loads": loads,
-            "mdot_h2": float(mdot_full),
+            "o2_ar_mass_ratio": float(o2_ar_full),
             "max_cycles": max_cycles,
             "ca_step_deg": ca_step,
         }
@@ -1038,26 +1060,26 @@ def _execute_pending_jobs(cfg, config_path: Path, log_box) -> None:
             point_cfg = apply_operating_point(
                 cfg,
                 speed_rpm=p["speed_rpm"],
-                mdot_h2_kg_s=p["mdot_h2"],
+                o2_ar_mass_ratio=p["o2_ar_mass_ratio"],
                 max_cycles=p["max_cycles"],
                 ca_step_deg=p["ca_step_deg"],
             )
             _append_log(
-                f"Single point {p['mode']} @ {p['speed_rpm']:.0f} rpm · "
-                f"ṁ_H2={p['mdot_h2']:.4e} → {out_dir}",
+                f"Single point {p['mode']} @ {p['speed_rpm']:.0f} rpm | "
+                f"O2/Ar={p['o2_ar_mass_ratio']:.4e} -> {out_dir}",
                 log_box,
             )
-            with st.spinner("Integrating cycles…"):
+            with st.spinner("Integrating cycles..."):
                 eng = Engine(point_cfg, mode=p["mode"])
                 result = eng.run(progress=on_progress)
                 export_all(result, out_dir, progress=on_progress)
             st.session_state["last_summary"] = result.summary
             st.session_state["out_dir"] = str(out_dir)
             _append_log(
-                f"Done · converged={result.converged} · cycles={result.cycles_run}",
+                f"Done | converged={result.converged} | cycles={result.cycles_run}",
                 log_box,
             )
-            st.success(f"converged={result.converged} · cycles={result.cycles_run}")
+            st.success(f"converged={result.converged} | cycles={result.cycles_run}")
             st.rerun()
 
         if pending_fl:
@@ -1065,14 +1087,14 @@ def _execute_pending_jobs(cfg, config_path: Path, log_box) -> None:
 
             p = pending_fl
             _append_log(
-                f"Full-load curve · {len(p['speeds'])} speeds · ṁ_H2={p['mdot_h2']:.4e}",
+                f"Full-load curve | {len(p['speeds'])} speeds | O2/Ar={p['o2_ar_mass_ratio']:.4e}",
                 log_box,
             )
-            with st.spinner(f"Full-load sweep · {len(p['speeds'])} points…"):
+            with st.spinner(f"Full-load sweep | {len(p['speeds'])} points..."):
                 df = run_full_load_curve(
                     cfg,
                     speeds_rpm=p["speeds"],
-                    mdot_h2_kg_s=p["mdot_h2"],
+                    o2_ar_mass_ratio=p["o2_ar_mass_ratio"],
                     mode=p["mode"],
                     max_cycles=p["max_cycles"],
                     ca_step_deg=p["ca_step_deg"],
@@ -1091,16 +1113,16 @@ def _execute_pending_jobs(cfg, config_path: Path, log_box) -> None:
             p = pending_map
             n_jobs = len(p["speeds"]) * len(p["loads"])
             _append_log(
-                f"Speed–load map · {n_jobs} points · full ṁ_H2={p['mdot_h2']:.4e}",
+                f"Speed-load map | {n_jobs} points | full O2/Ar={p['o2_ar_mass_ratio']:.4e}",
                 log_box,
             )
-            with st.spinner(f"Map sweep · {n_jobs} points…"):
+            with st.spinner(f"Map sweep | {n_jobs} points..."):
                 df = run_sweep(
                     cfg,
                     SweepSpec(
                         speeds_rpm=p["speeds"],
                         load_fracs=p["loads"],
-                        mdot_h2_full_kg_s=p["mdot_h2"],
+                        o2_ar_full=p["o2_ar_mass_ratio"],
                         mode=p["mode"],
                         max_cycles=p["max_cycles"],
                         ca_step_deg=p["ca_step_deg"],
@@ -1116,6 +1138,7 @@ def _execute_pending_jobs(cfg, config_path: Path, log_box) -> None:
     except Exception as exc:
         _append_log(f"ERROR: {exc}", log_box)
         st.exception(exc)
+
 
 
 if __name__ == "__main__":

@@ -89,7 +89,8 @@ condenser:
   time_constant_s: 0.1
   efficiency: 1.0
 
-# Stoich pair: O2 ṁ is forced to 8 × H2 ṁ when stoich_injection is true
+# Load via O2/Ar mass ratio; H2 follows stoich (ṁ_O2 = 8 × ṁ_H2 when stoich_injection)
+# Baseline rates below set the reference O2/Ar at engine.speed_rpm.
 injections:
   - id: h2_intake_manifold
     enabled: true
