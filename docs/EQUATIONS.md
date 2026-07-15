@@ -72,29 +72,53 @@ If θ_o < θ_c the valve is open on [θ_o, θ_c). If θ_c < θ_o the open interv
 wraps across 720/0: open on [θ_o, 720) ∪ [0, θ_c). Exactly at closing angle
 the valve is treated as closed (zero lift / zero area).
 
-## 4. Analytical lift (Gate 1)
+## 4. Overhead-cam valve lift (OHC)
 
-Default smooth half-sine lift between open and close (lift = 0 outside):
-
-```
-ℓ(θ) = ℓ_max · sin(π · frac)
-frac = elapsed / duration   ∈ (0, 1) while open
-```
-
-Curtain area (single valve, diameter D_v, seat angle ignored in Gate 1
-geometric limit):
+Default model is a **cycloidal OHC lobe** over the design window
+[θ_open, θ_close) on the local crank cycle (camshaft at half crank speed;
+events remain in °CA):
 
 ```
-A_curtain = π D_v ℓ
-A_geom = min(A_curtain, π D_v² / 4)
-A_eff = C_d · A_geom
+s_open(φ) = h [ φ/β − sin(2π φ/β)/(2π) ]     opening flank
+s          = h                                nose dwell
+s_close    = h − s_open(φ_close)              closing flank
+ℓ          = max(0, s_cam − δ_lash)           valve lift after clearance
+A_curtain  = π D_v ℓ
+A_geom     = min(A_curtain, π D_v² / 4)
+A_eff      = C_d · A_geom
 ```
 
-Compressible orifice flow is **Gate 2** and is not implemented here.
+Flank/dwell split of the event window is configurable
+(`open_ramp_fraction`, `dwell_fraction`). Half-sine and tabulated lifts remain
+available. Compressible orifice flow uses `A_eff` (Gate 2).
 
-## 5. Thermodynamic state (Cantera)
+## 6. Wiebe mass-fraction burned (combustion)
 
-Production thermodynamics use Cantera exclusively via `ThermoBackend`.
-State recovery from density ρ, specific internal energy u, and composition X
-uses Cantera’s `UV` / density–energy setters. Gate 1 verifies that setting
-`(T, P, X)` then reconstructing from `(ρ, u, X)` recovers T and P.
+Single-Wiebe cumulative burned mass fraction (Heywood / Wiebe)::
+
+```
+x_b(θ) = 1 − exp[ −a ((θ − θ_SOC) / Δθ_b)^{m+1} ]   ,  θ_SOC ≤ θ ≤ θ_EOC
+x_b    = 0                                          ,  θ < θ_SOC
+x_b    = 1 − exp(−a)                                ,  θ ≥ θ_EOC
+```
+
+with θ measured from **firing TDC** (= 0). Burn duration Δθ_b = θ_EOC − θ_SOC.
+
+Analytical burn rate::
+
+```
+dx_b/dθ = (a (m+1) / Δθ_b) · ξ^m · exp(−a ξ^{m+1})
+        = (a (m+1) / Δθ_b) · ξ^m · (1 − x_b)
+ξ = (θ − θ_SOC) / Δθ_b
+```
+
+Heat release deposited into the closed-cycle energy balance::
+
+```
+Q_comb(θ) = η_c · m_fuel · LHV · x_b(θ)
+dQ/dθ     = η_c · m_fuel · LHV · dx_b/dθ
+```
+
+Default ``a = 5`` ⇒ ~99.3 % burned at EOC. Choose
+``a = −ln(1 − x_end)`` for a prescribed end fraction. Typical SI form factor
+``m ≈ 2–3``. See ``noble_loop.combustion.wiebe.WiebeLaw``.

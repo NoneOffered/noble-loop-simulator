@@ -1,11 +1,16 @@
-# Conventional NA I4 four-stroke — reference configuration
+# Closed-loop H2 / O2 noble-loop I4 — argon working fluid
 # Units: SI. Angles in crank-angle degrees on the local cylinder cycle.
 # Firing TDC of cylinder 1 is global 0°.
+# Path: IM → cylinders → EM → condenser → IM (recycle). No ambient reservoirs.
+# Stoich H2 + O2 injected into the intake manifold; liquid H2O knocked out.
 
 meta:
-  name: conventional_i4_na
-  description: Naturally aspirated inline-four gas-exchange reference
-  version: "0.2.0"
+  name: noble_loop_i4
+  description: Closed argon-loop I4 with stoich H2/O2 injection and condenser recycle
+  version: "0.3.0"
+
+closed_loop: true
+stoich_injection: true
 
 engine:
   n_cylinders: 4
@@ -31,14 +36,20 @@ valves:
     max_lift_m: 0.009
     diameter_m: 0.034
     discharge_coefficient: 0.7
-    lift_model: half_sine
+    lift_model: ohc_cycloidal
+    lash_m: 0.0002
+    open_ramp_fraction: 0.42
+    dwell_fraction: 0.16
   exhaust:
     open_deg: 150.0
     close_deg: 370.0
     max_lift_m: 0.009
     diameter_m: 0.030
     discharge_coefficient: 0.7
-    lift_model: half_sine
+    lift_model: ohc_cycloidal
+    lash_m: 0.00025
+    open_ramp_fraction: 0.42
+    dwell_fraction: 0.16
 
 pipes:
   intake_manifold_volume_m3: 0.002
@@ -47,21 +58,61 @@ pipes:
   runner_diameter_m: 0.035
   roughness_m: 5.0e-5
   minor_loss_K: 1.5
-  intake_boundary_diameter_m: 0.05
-  exhaust_boundary_diameter_m: 0.045
+  recycle_diameter_m: 0.045
 
 thermo:
-  mechanism: air.yaml
+  mechanism: burke_h2_AR.yaml
+  mechanism_path: mechanisms/burke_h2/burke_h2_AR.yaml
+  # Balance species last (AR bath)
+  tracked_species: [O2, H2, H2O, HO2, CO2, N2, AR]
+  # Initial argon bath with stoich H2:O2 = 2:1 (mole)
   intake_composition:
-    O2: 0.21
-    N2: 0.79
+    AR: 0.91
+    O2: 0.03
+    H2: 0.06
   intake_pressure_Pa: 101325.0
-  intake_temperature_K: 300.0
+  intake_temperature_K: 320.0
   exhaust_pressure_Pa: 105000.0
-  exhaust_temperature_K: 800.0
+  exhaust_temperature_K: 500.0
   exhaust_composition:
-    O2: 0.05
-    N2: 0.95
+    AR: 0.91
+    O2: 0.03
+    H2: 0.06
+
+condenser:
+  enabled: true
+  volume_m3: 0.002
+  wall_area_m2: 0.8
+  Tw_K: 293.0
+  h_W_m2K: 500.0
+  water_species: H2O
+  time_constant_s: 0.1
+  efficiency: 1.0
+
+# Stoich pair: O2 ṁ is forced to 8 × H2 ṁ when stoich_injection is true
+injections:
+  - id: h2_intake_manifold
+    enabled: true
+    target: intake_manifold
+    composition: {H2: 1.0}
+    basis: mole
+    temperature_K: 300.0
+    mdot_kg_s: 0.000125
+    pulse_mass_kg: 0.0
+    pulse_start_deg: 0.0
+    pulse_duration_deg: 0.0
+    angle_basis: global
+  - id: o2_intake_manifold
+    enabled: true
+    target: intake_manifold
+    composition: {O2: 1.0}
+    basis: mole
+    temperature_K: 300.0
+    mdot_kg_s: 0.001
+    pulse_mass_kg: 0.0
+    pulse_start_deg: 0.0
+    pulse_duration_deg: 0.0
+    angle_basis: global
 
 heat_transfer:
   cylinder_Tw_K: 450.0
@@ -70,19 +121,29 @@ heat_transfer:
   intake_manifold_h_W_m2K: 50.0
   exhaust_manifold_Tw_K: 500.0
   exhaust_manifold_h_W_m2K: 80.0
+  intake_runner_Tw_K: 340.0
+  intake_runner_h_W_m2K: 80.0
+  exhaust_runner_Tw_K: 550.0
+  exhaust_runner_h_W_m2K: 120.0
 
 combustion_placeholder:
   wiebe_a: 5.0
   wiebe_m: 2.0
   start_of_combustion_deg: -10.0
   duration_deg: 40.0
-  fuel_species: CH4
+  combustion_efficiency: 0.98
+  fuel_species: H2
   equivalence_ratio: 1.0
-  LHV_J_per_kg: 50.0e6
+  LHV_J_per_kg: 120.0e6
+  stoichiometric_AFR: 34.3
 
 numerics:
   ca_step_deg: 1.0
-  max_cycles: 12
+  max_cycles: 25
   convergence_rel_tol: 5.0e-3
   mass_residual_rel_tol: 1.0e-4
   energy_residual_rel_tol: 5.0e-2
+  ode_method: fixed_rk4
+  ode_rtol: 1.0e-3
+  ode_atol: 1.0e-6
+  fixed_substeps: 1

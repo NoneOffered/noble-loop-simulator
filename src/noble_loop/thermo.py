@@ -39,6 +39,8 @@ class ThermoBackend:
         self.mechanism = mechanism
         self._gas = ct.Solution(mechanism)
         self.species_names: list[str] = list(self._gas.species_names)
+        self._name_to_index: dict[str, int] = {n: i for i, n in enumerate(self.species_names)}
+        self._y_buf = np.zeros(self._gas.n_species, dtype=float)
 
     @property
     def n_species(self) -> int:
@@ -46,6 +48,19 @@ class ThermoBackend:
 
     def _composition_string(self, composition: Mapping[str, float]) -> str:
         return ", ".join(f"{sp}:{val}" for sp, val in composition.items())
+
+    def _fill_Y(self, composition: Mapping[str, float]) -> np.ndarray:
+        """Mass-fraction array for Cantera (unknown species ignored)."""
+        Y = self._y_buf
+        Y.fill(0.0)
+        for sp, val in composition.items():
+            idx = self._name_to_index.get(sp)
+            if idx is not None and val > 0.0:
+                Y[idx] = float(val)
+        s = float(Y.sum())
+        if s > 0.0:
+            Y /= s
+        return Y
 
     def set_TPX(
         self,
@@ -58,11 +73,11 @@ class ThermoBackend:
         """Set state from temperature (K), pressure (Pa) and composition."""
         if T <= 0.0 or P <= 0.0:
             raise ValueError(f"T and P must be positive, got T={T}, P={P}")
-        comp = self._composition_string(composition)
         if basis == "mole":
+            comp = self._composition_string(composition)
             self._gas.TPX = T, P, comp
         elif basis == "mass":
-            self._gas.TPY = T, P, comp
+            self._gas.TPY = T, P, self._fill_Y(composition)
         else:
             raise ValueError("basis must be 'mole' or 'mass'")
         return self.snapshot()
@@ -84,26 +99,50 @@ class ThermoBackend:
         """
         if density <= 0.0:
             raise ValueError(f"density must be positive, got {density}")
-        comp = self._composition_string(composition)
         if basis == "mole":
+            comp = self._composition_string(composition)
             self._gas.TDX = 300.0, density, comp  # T placeholder; overwritten
-            # Cantera: set UV with mass-specific internal energy and specific volume
             self._gas.UV = u, 1.0 / density
         elif basis == "mass":
-            self._gas.TDY = 300.0, density, comp
+            # Array Y avoids rebuilding composition strings each CA sync
+            self._gas.TDY = 300.0, density, self._fill_Y(composition)
             self._gas.UV = u, 1.0 / density
         else:
             raise ValueError("basis must be 'mole' or 'mass'")
-        return self.snapshot()
+        # lite=True: hot CA sync path — skip unused mole fractions / sound speed
+        return self.snapshot(lite=True)
 
-    def snapshot(self) -> ThermoState:
+    def set_density_T_X(
+        self,
+        density: float,
+        T: float,
+        composition: Mapping[str, float],
+        *,
+        basis: str = "mass",
+    ) -> ThermoState:
+        """Set density + temperature + composition (mass basis default)."""
+        if density <= 0.0 or T <= 0.0:
+            raise ValueError(f"density and T must be positive, got {density}, {T}")
+        if basis == "mass":
+            self._gas.TDY = T, density, self._fill_Y(composition)
+        else:
+            self._gas.TDX = T, density, self._composition_string(composition)
+        return self.snapshot(lite=True)
+
+    def snapshot(self, *, lite: bool = False) -> ThermoState:
         g = self._gas
         cp = float(g.cp_mass)
         cv = float(g.cv_mass)
         if cv <= 0.0:
             raise RuntimeError("non-positive cv from Cantera; state is invalid")
-        X = {name: float(x) for name, x in zip(self.species_names, g.X) if x > 0.0}
-        Y = {name: float(y) for name, y in zip(self.species_names, g.Y) if y > 0.0}
+        # Gas-exchange path only needs Y; skip mole fractions / sound speed.
+        Y = {name: float(y) for name, y in zip(self.species_names, g.Y) if y > 1e-16}
+        if lite:
+            X: dict[str, float] = {}
+            a = 0.0
+        else:
+            X = {name: float(x) for name, x in zip(self.species_names, g.X) if x > 1e-16}
+            a = float(g.sound_speed)
         return ThermoState(
             T=float(g.T),
             P=float(g.P),
@@ -113,7 +152,7 @@ class ThermoBackend:
             cp=cp,
             cv=cv,
             gamma=cp / cv,
-            speed_of_sound=float(g.sound_speed),
+            speed_of_sound=a,
             mean_molecular_weight=float(g.mean_molecular_weight),
             X=X,
             Y=Y,

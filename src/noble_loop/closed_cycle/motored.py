@@ -36,6 +36,7 @@ class MotoredClosedCycleModel(ClosedCycleModel):
         self.heat_transfer_coeff_W_m2K = 0.0 if adiabatic else heat_transfer_coeff_W_m2K
         self.wall_temperature_K = wall_temperature_K
         self.adiabatic = adiabatic
+        self.last_trajectory: dict[str, list[float]] = {}
 
     def integrate(self, ivc: IVCState) -> EVOState:
         geom = CylinderGeometry(
@@ -62,6 +63,14 @@ class MotoredClosedCycleModel(ClosedCycleModel):
         W_ind = 0.0
         Q_wall = 0.0
         dtheta = self.ca_step_deg
+        traj: dict[str, list[float]] = {
+            "theta_local": [],
+            "theta_path": [],
+            "P": [],
+            "T": [],
+            "V": [],
+            "mass": [],
+        }
 
         while theta < end - 1e-12:
             step = min(dtheta, end - theta)
@@ -79,6 +88,13 @@ class MotoredClosedCycleModel(ClosedCycleModel):
             st = self.backend.set_density_u_X(rho, u, Y, basis="mass")
             P = st.P
             T = st.T
+
+            traj["theta_local"].append(theta % 720.0)
+            traj["theta_path"].append(theta)
+            traj["P"].append(P)
+            traj["T"].append(T)
+            traj["V"].append(V_old)
+            traj["mass"].append(mass)
 
             wall_area = np.pi * geom.bore_m * geom.stroke_m + 2.0 * geom.piston_area_m2
             Q_dot = 0.0
@@ -101,6 +117,7 @@ class MotoredClosedCycleModel(ClosedCycleModel):
         st = self.backend.set_density_u_X(rho, u, Y, basis="mass")
         # Convert fluid −∫P dV into piston +∫P dV
         W_piston = -W_ind
+        self.last_trajectory = traj
 
         return EVOState(
             mass_kg=mass,

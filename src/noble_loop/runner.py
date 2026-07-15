@@ -25,6 +25,9 @@ class LumpedRunner:
 
     with u = ṁ / (ρ A), using mean density of the two ends.
     Friction factor: Haaland approximation with relative roughness ε/D.
+
+    Wall heat transfer acts on the flowing stream (ε–NTU duct):
+    h_out = h_in + cp · ε · (Tw − T_in), ε = 1 − exp(−h Aw / (|ṁ| cp)).
     """
 
     name: str
@@ -33,10 +36,35 @@ class LumpedRunner:
     roughness_m: float = 5.0e-5
     minor_loss_K: float = 1.5
     mdot: float = 0.0  # kg/s, positive from port_a → port_b
+    wall_temperature_K: float = 400.0
+    heat_transfer_coeff_W_m2K: float = 0.0
 
     @property
     def area_m2(self) -> float:
         return 0.25 * np.pi * self.diameter_m**2
+
+    @property
+    def wall_area_m2(self) -> float:
+        return float(np.pi * self.diameter_m * self.length_m)
+
+    def correct_stream_enthalpy(
+        self,
+        h_in_J_per_kg: float,
+        T_in_K: float,
+        mdot_kg_s: float,
+        cp_J_per_kgK: float,
+    ) -> float:
+        """Return duct-exit specific enthalpy after wall heat transfer."""
+        h_coeff = self.heat_transfer_coeff_W_m2K
+        if h_coeff <= 0.0 or self.wall_area_m2 <= 0.0:
+            return h_in_J_per_kg
+        mabs = abs(mdot_kg_s)
+        if mabs < 1e-12:
+            return h_in_J_per_kg
+        cp = max(cp_J_per_kgK, 100.0)
+        ntu = h_coeff * self.wall_area_m2 / (mabs * cp)
+        eff = 1.0 - float(np.exp(-ntu))
+        return h_in_J_per_kg + cp * eff * (self.wall_temperature_K - T_in_K)
 
     def friction_factor(self, Re: float) -> float:
         """Darcy friction factor (Haaland). Laminar fallback 64/Re."""

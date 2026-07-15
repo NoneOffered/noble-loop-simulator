@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Noble Loop — Engine explorer</title>
+  <style>
+    :root {
+      --bg: #f7f7f5;
+      --panel: #ffffff;
+      --ink: #1a1a1a;
+      --muted: #5c5c5c;
+      --line: #c8c8c4;
+      --accent: #2563eb;
+      --sel: #1d4ed8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      padding: 1.25rem 1.5rem 2rem;
+    }
+    h1 { font-size: 1.35rem; font-weight: 650; margin: 0 0 0.25rem; }
+    .sub { color: var(--muted); font-size: 0.9rem; margin-bottom: 1.25rem; }
+    .layout {
+      display: grid;
+      grid-template-columns: 1.35fr 1fr;
+      gap: 1.25rem;
+      align-items: start;
+    }
+    @media (max-width: 960px) {
+      .layout { grid-template-columns: 1fr; }
+    }
+    .board {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 4px;
+      padding: 1rem;
+      overflow-x: auto;
+    }
+    .ranks {
+      display: flex;
+      gap: 0.75rem;
+      align-items: stretch;
+      min-width: 860px;
+    }
+    .rank {
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+      justify-content: center;
+      flex: 1;
+      min-width: 110px;
+    }
+    .arrow {
+      display: flex;
+      align-items: center;
+      color: var(--muted);
+      font-size: 1.1rem;
+      padding-top: 0.2rem;
+    }
+    button.node {
+      appearance: none;
+      text-align: left;
+      background: #fff;
+      border: 1px solid #8a8a86;
+      border-radius: 4px;
+      padding: 0.45rem 0.55rem;
+      cursor: pointer;
+      font: inherit;
+      line-height: 1.25;
+    }
+    button.node:hover { border-color: var(--accent); }
+    button.node.selected {
+      border-color: var(--sel);
+      border-width: 2px;
+      padding: calc(0.45rem - 1px) calc(0.55rem - 1px);
+      background: #eff6ff;
+    }
+    button.node .k {
+      display: block;
+      font-size: 0.68rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+    button.node .t { font-weight: 600; font-size: 0.82rem; }
+    .sides {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+      margin-top: 0.9rem;
+    }
+    .sides button {
+      appearance: none;
+      border: 1px solid var(--line);
+      background: #fff;
+      border-radius: 3px;
+      padding: 0.35rem 0.55rem;
+      font-size: 0.78rem;
+      cursor: pointer;
+    }
+    .sides button.selected {
+      border-color: var(--sel);
+      background: #eff6ff;
+      font-weight: 600;
+    }
+    .detail {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 4px;
+      padding: 1rem 1.1rem;
+    }
+    .badge {
+      display: inline-block;
+      font-size: 0.65rem;
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+      background: #374151;
+      color: #fff;
+      padding: 0.15rem 0.4rem;
+      border-radius: 2px;
+      margin-bottom: 0.35rem;
+    }
+    .detail h2 { margin: 0.2rem 0 0.5rem; font-size: 1.15rem; }
+    .detail p { margin: 0 0 0.75rem; color: var(--muted); font-size: 0.9rem; }
+    .ht {
+      display: flex;
+      gap: 0.75rem;
+      align-items: baseline;
+      margin-bottom: 0.85rem;
+      padding: 0.55rem 0.65rem;
+      background: var(--bg);
+      border-radius: 3px;
+    }
+    .ht strong { font-size: 1.05rem; }
+    .ht span { color: var(--muted); font-size: 0.8rem; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+    th, td { text-align: left; padding: 0.35rem 0.25rem; border-bottom: 1px solid var(--line); }
+    th { color: var(--muted); font-weight: 600; font-size: 0.75rem; }
+    .foot { margin-top: 1rem; font-size: 0.75rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <h1>Noble Loop — engine components</h1>
+  <p class="sub">Chrome-ready explorer · click a node · data from conventional_i4_na config</p>
+
+  <div class="layout">
+    <div>
+      <div class="board" id="board"></div>
+      <div class="sides" id="sides"></div>
+    </div>
+    <div class="detail" id="detail"></div>
+  </div>
+
+  <script>
+    const COMP = {
+      intake_manifold: {
+        label: "Intake manifold", kind: "manifold",
+        ht: "Yes — h = 50 W/m²K, Tw = 350 K", htOn: true,
+        summary: "Shared 0-D CV: stoich H₂/O₂ injectors + dry recycle from condenser.",
+        params: [["volume", "2.0 L"], ["wall heat transfer", "on"], ["inject", "H₂ + O₂ stoich"]],
+      },
+      intake_runners: {
+        label: "Intake runners", kind: "runner",
+        ht: "None — lumped ΔP only", htOn: false,
+        summary: "Four lumped runners IM → intake valves. L = 0.35 m, Ø 35 mm.",
+        params: [["length", "0.35 m"], ["diameter", "35 mm"], ["K_minor", "1.5"]],
+      },
+      cylinder_1: {
+        label: "Cylinder 1", kind: "cylinder",
+        ht: "Yes — open h=200 W/m²K, Tw=450 K; Wiebe closed HT on", htOn: true,
+        summary: "φ = 0°. B×S 86×86 mm, CR 10. First in firing order 1→3→4→2.",
+        params: [["firing phase", "0°"], ["IVO–IVC", "350–570°"], ["EVO–EVC", "150–370°"]],
+      },
+      cylinder_2: {
+        label: "Cylinder 2", kind: "cylinder",
+        ht: "Yes — same cylinder wall model", htOn: true,
+        summary: "φ = 540°. Fourth in firing order.",
+        params: [["firing phase", "540°"]],
+      },
+      cylinder_3: {
+        label: "Cylinder 3", kind: "cylinder",
+        ht: "Yes — same cylinder wall model", htOn: true,
+        summary: "φ = 180°. Second in firing order.",
+        params: [["firing phase", "180°"]],
+      },
+      cylinder_4: {
+        label: "Cylinder 4", kind: "cylinder",
+        ht: "Yes — same cylinder wall model", htOn: true,
+        summary: "φ = 360°. Third in firing order.",
+        params: [["firing phase", "360°"]],
+      },
+      exhaust_runners: {
+        label: "Exhaust runners", kind: "runner",
+        ht: "None — lumped ΔP only", htOn: false,
+        summary: "Lumped runners EV → EM (shorter / slightly smaller than intake).",
+        params: [["length", "0.28 m"], ["diameter", "31.5 mm"]],
+      },
+      exhaust_manifold: {
+        label: "Exhaust manifold", kind: "manifold",
+        ht: "Yes — h = 80 W/m²K, Tw = 500 K", htOn: true,
+        summary: "Shared 0-D control volume (3.0 L) feeding the condenser.",
+        params: [["volume", "3.0 L"], ["wall heat transfer", "on"]],
+      },
+      condenser: {
+        label: "Condenser", kind: "manifold",
+        ht: "Yes — film condensation at Tw", htOn: true,
+        summary: "Knock out liquid H₂O; dry gas recycles orifice-linked back to the intake manifold.",
+        params: [["Tw", "293 K"], ["path", "EM → CD → IM"]],
+      },
+      intake_valve: {
+        label: "Intake valves", kind: "valve",
+        ht: "None — isentropic orifice", htOn: false,
+        summary: "OHC cycloidal lift + lash. Compressible bidirectional flow.",
+        params: [["IVO / IVC", "350° / 570°"], ["max lift", "9 mm"], ["Cd", "0.7"]],
+      },
+      exhaust_valve: {
+        label: "Exhaust valves", kind: "valve",
+        ht: "None — isentropic orifice", htOn: false,
+        summary: "OHC cycloidal lift + lash.",
+        params: [["EVO / EVC", "150° / 370°"], ["max lift", "9 mm"]],
+      },
+      combustion: {
+        label: "Wiebe combustion", kind: "combustion",
+        ht: "Wall HT during IVC→EVO closed-cycle", htOn: true,
+        summary: "One-zone Wiebe MFB. Distributed heat release (not instantaneous).",
+        params: [["a / m", "5.0 / 2.0"], ["SOC", "−10° aTDC"], ["duration", "40°"], ["η_c", "0.98"]],
+      },
+      thermo: {
+        label: "Thermo / kinetics / inject", kind: "thermo",
+        ht: "N/A — properties / injectors", htOn: false,
+        summary: "Burke 2011 H₂ mechanism (Cantera YAML) with AR. Closed loop: stoich H₂ + O₂ into IM.",
+        params: [["mechanism", "burke_h2_AR.yaml"], ["tracked", "O2, H2, H2O, HO2, CO2, N2, AR"]],
+      },
+      crankshaft: {
+        label: "Crankshaft / phasing", kind: "crank",
+        ht: "N/A", htOn: false,
+        summary: "2000 rpm · firing order 1→3→4→2.",
+        params: [["speed", "2000 rpm"], ["cycle", "720°"]],
+      },
+      numerics: {
+        label: "Numerics", kind: "numerics",
+        ht: "N/A", htOn: false,
+        summary: "Fixed RK4 gas-exchange (default); optional SciPy RK23/RK45.",
+        params: [["ode", "fixed_rk4"], ["ca_step", "1°"]],
+      },
+    };
+
+    const RANKS = [
+      ["intake_manifold"],
+      ["intake_runners"],
+      ["cylinder_1", "cylinder_2", "cylinder_3", "cylinder_4"],
+      ["exhaust_runners"],
+      ["exhaust_manifold"],
+      ["condenser"],
+    ];
+    const SIDES = ["intake_valve", "exhaust_valve", "combustion", "thermo", "crankshaft", "numerics"];
+
+    let selected = "intake_manifold";
+
+    function select(id) {
+      selected = id;
+      render();
+      history.replaceState(null, "", "#" + id);
+    }
+
+    function renderDetail() {
+      const c = COMP[selected];
+      const rows = c.params.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("");
+      document.getElementById("detail").innerHTML = `
+        <span class="badge">${c.kind}</span>
+        <h2>${c.label}</h2>
+        <p>${c.summary}</p>
+        <div class="ht">
+          <strong>${c.htOn ? "HT on" : "HT off / N/A"}</strong>
+          <span>${c.ht}</span>
+        </div>
+        <table>
+          <thead><tr><th>Parameter</th><th>Value</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+        <p class="foot">Source: config/conventional_engine.yaml · noble-loop conventional_i4_na</p>
+      `;
+    }
+
+    function render() {
+      const board = document.getElementById("board");
+      let html = '<div class="ranks">';
+      RANKS.forEach((rank, ri) => {
+        if (ri) html += '<div class="arrow">→</div>';
+        html += '<div class="rank">';
+        rank.forEach((id) => {
+          const c = COMP[id];
+          const sel = id === selected ? " selected" : "";
+          html += `<button class="node${sel}" data-id="${id}" type="button">
+            <span class="k">${c.kind}</span>
+            <span class="t">${c.label}</span>
+          </button>`;
+        });
+        html += "</div>";
+      });
+      html += "</div>";
+      board.innerHTML = html;
+      board.querySelectorAll("button.node").forEach((btn) => {
+        btn.addEventListener("click", () => select(btn.dataset.id));
+      });
+
+      const sides = document.getElementById("sides");
+      sides.innerHTML = SIDES.map((id) => {
+        const sel = id === selected ? " selected" : "";
+        return `<button class="${sel}" data-id="${id}" type="button">${COMP[id].label}</button>`;
+      }).join("");
+      sides.querySelectorAll("button").forEach((btn) => {
+        btn.addEventListener("click", () => select(btn.dataset.id));
+      });
+
+      renderDetail();
+    }
+
+    const hash = location.hash.replace("#", "");
+    if (hash && COMP[hash]) selected = hash;
+    render();
+  </script>
+</body>
+</html>
