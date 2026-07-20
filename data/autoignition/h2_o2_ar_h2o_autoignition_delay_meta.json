@@ -1,0 +1,25 @@
+{
+  "format": "noble_loop_autoignition_delay_v1",
+  "synthetic": true,
+  "note": "synthetic default table for Livengood-Wu overlay (not Cantera)",
+  "tau_units": "s",
+  "pressure_units": "Pa",
+  "temperature_units": "K",
+  "dilution_basis": "wet_mole_fraction",
+  "composition_definition": "X_H2O, X_Ar wet mole fractions; r=1-X_H2O-X_Ar; X_H2=r*(2*phi)/(1+2*phi); X_O2=r/(1+2*phi)",
+  "interpolation": "multilinear in log10(tau)",
+  "axes": [
+    "T_K",
+    "p_Pa",
+    "phi",
+    "X_H2O",
+    "X_Ar"
+  ],
+  "axis_sizes": {
+    "T_K": 12,
+    "p_Pa": 10,
+    "phi": 4,
+    "X_H2O": 5,
+    "X_Ar": 5
+  }
+}

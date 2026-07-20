@@ -18,6 +18,7 @@ CHARTS: dict[str, dict[str, str]] = {
     "NL-CH-05": {"title": "Manifold pressures, breathing VE, IVC gas composition", "file": "manifold_pressure.png"},
     "NL-CH-06": {"title": "Convergence, η_i & valve timing vs cycle", "file": "convergence.png"},
     "NL-CH-07": {"title": "Control-volume mass and temperature", "file": "mass_temperature.png"},
+    "NL-CH-07b": {"title": "Unburned / burned zone temperatures", "file": ""},
     "NL-CH-08": {"title": "Valve mass-flow rates", "file": "valve_mdot.png"},
     "NL-CH-09": {"title": "Cylinder p–V diagram", "file": "pv_diagram.png"},
     "NL-CH-10": {"title": "Species mass-fraction histories", "file": "compositions.png"},
@@ -26,6 +27,7 @@ CHARTS: dict[str, dict[str, str]] = {
     "NL-CH-13": {"title": "Injector mass-flow rates", "file": "injection_mdot.png"},
     "NL-CH-14": {"title": "Engine KPI summary", "file": "engine_kpis.png"},
     "NL-CH-15": {"title": "System mass-flow balance", "file": "mass_flow_balance.png"},
+    "NL-CH-15S": {"title": "Mass balance Sankey", "file": ""},
     "NL-CH-16": {"title": "Full-load curve sweep", "file": ""},
     "NL-CH-17": {"title": "Speed–load map", "file": ""},
     "NL-CH-18": {"title": "Component cycle traces", "file": ""},
@@ -37,6 +39,24 @@ CHARTS: dict[str, dict[str, str]] = {
     "NL-CH-21": {
         "title": "Laminar flame speed and burn duration vs cycle",
         "file": "flame_speed_burn_duration.png",
+    },
+    "NL-CH-22": {"title": "Spark timing sweep", "file": ""},
+    "NL-CH-23": {
+        "title": "Wiebe burn duration on laminar flame-speed map",
+        "file": "h2_o2_ar_h2o_wiebe_burn_duration_vs_flame_speed.png",
+    },
+    "NL-CH-24": {"title": "Energy balance Sankey", "file": ""},
+    "NL-CH-25": {
+        "title": "End-gas autoignition delay vs crank angle",
+        "file": "autoignition_delay.png",
+    },
+    "NL-CH-26": {
+        "title": "Livengood–Wu knock integral vs crank angle",
+        "file": "livengood_wu.png",
+    },
+    "NL-CH-27": {
+        "title": "Cylinder wall heat transfer vs crank angle",
+        "file": "cylinder_heat_transfer.png",
     },
 }
 

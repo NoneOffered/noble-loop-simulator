@@ -1,0 +1,57 @@
+# Hamilton remote execution (Phase 0–1)
+
+Run Noble Loop sims on Durham’s Hamilton8 while keeping the CAE UI on your laptop.
+
+## UI → Hamilton (Phase 2)
+
+With **Durham Access VPN** connected (skips MFA):
+
+1. Start API + UI as usual.
+2. In the toolbar, click **Local** so it toggles to **Hamilton**.
+3. **Run Simulation** / sweeps submit to Slurm, poll, and pull `results/` back automatically.
+
+Or set default forever:
+
+```powershell
+$env:NPL_EXECUTOR = "hamilton"
+python -m noble_loop.api.cli
+```
+
+Requires `%USERPROFILE%\pw-durham-local.txt` (username + password) and a prior Hamilton bootstrap (`hamilton_session.py bootstrap`).
+
+## What works today
+
+- **Password** read from `%USERPROFILE%\pw-durham-local.txt` (outside the repo; gitignored).
+- **MFA**: Microsoft Authenticator code via a popup each SSH connection (Windows OpenSSH ControlMaster is unreliable here).
+- **Remote root**: `/nobackup/mptj56/noble-loop-simulator`
+- **Python**: `module load python/3.12.6` + `pip install --user -e ".[dev]"` (Cantera 3.2.0 verified).
+- **Smoke job**: `sbatch deploy/hamilton/smoke.sbatch` (use `-p test` for a faster queue when free).
+
+### Agent / local helper (preferred on Windows)
+
+```powershell
+# Sync + install (rare)
+python deploy/hamilton/hamilton_session.py bootstrap
+
+# Sync code + submit smoke Slurm job
+python deploy/hamilton/hamilton_session.py smoke
+
+# One-off remote command
+python deploy/hamilton/hamilton_session.py exec "squeue -u `$USER"
+```
+
+Each call opens one MFA popup, then runs.
+
+### MFA once per day (recommended)
+
+Connect **Durham Access VPN** in the morning. On VPN/campus, Hamilton often skips MFA, so the helper only needs the stored password.
+
+## Prerequisites
+
+1. Hamilton account ([CIS registration](https://www.durham.ac.uk/research/institutes-and-centres/advanced-research-computing/hamilton-supercomputer/)).
+2. Local secrets file (never commit): `%USERPROFILE%\pw-durham-local.txt` — line1 username, line2 password.
+3. `pip install paramiko` on the laptop (for `hamilton_session.py`).
+
+## Later (Phase 2)
+
+Wire `HamiltonBackend` into the local FastAPI `JobManager` so the UI Run button uses this helper.

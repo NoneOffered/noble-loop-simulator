@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "noble-loop"
-version = "0.1.0"
-description = "Tested four-cylinder gas-exchange simulator (Gate 1 foundations)"
+version = "0.2.0"
+description = "Noble Power Loop four-cylinder closed-cycle gas-exchange simulator"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -24,10 +24,14 @@ dependencies = [
 dev = [
     "pytest>=8.0",
     "pytest-cov>=4.0",
+    "httpx>=0.27",
 ]
 ui = [
-    "streamlit>=1.58",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "python-multipart>=0.0.12",
     "plotly>=5.18",
+    "paramiko>=3.4",
 ]
 fast = [
     "numba>=0.59",
@@ -35,6 +39,7 @@ fast = [
 
 [project.scripts]
 noble-loop-events = "noble_loop.diagnostics:cli_event_plot"
+noble-loop-api = "noble_loop.api.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -42,7 +47,7 @@ where = ["src"]
 [tool.pytest.ini_options]
 minversion = "8.0"
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 markers = [
     "unit: fast component tests",
     "integration: coupled component tests",

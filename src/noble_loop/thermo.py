@@ -126,6 +126,33 @@ class ThermoBackend:
         # lite=True: hot CA sync path — skip unused mole fractions / sound speed
         return self.snapshot(lite=True)
 
+    def set_uP_X(
+        self,
+        u: float,
+        P: float,
+        composition: Mapping[str, float],
+        *,
+        basis: str = "mass",
+        T_guess_K: float = 1000.0,
+    ) -> ThermoState:
+        """Recover state from specific internal energy, pressure and composition.
+
+        Iterates temperature at fixed ``P`` until ``u(T,P,Y)`` matches. Used by
+        the two-zone closed-cycle solver for equal-pressure zone volumes.
+        """
+        if P <= 0.0:
+            raise ValueError(f"P must be positive, got {P}")
+        T = float(np.clip(T_guess_K, 200.0, 5000.0))
+        st = self.set_TPX(T, P, composition, basis=basis)
+        for _ in range(40):
+            du = float(st.u) - float(u)
+            if abs(du) < 0.05:  # J/kg
+                return st
+            cv = max(float(st.cv), 200.0)
+            T = float(np.clip(T - du / cv, 200.0, 5000.0))
+            st = self.set_TPX(T, P, composition, basis=basis)
+        return st
+
     def set_density_T_X(
         self,
         density: float,

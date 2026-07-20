@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from math import pi, sin
-from typing import Literal, Sequence
+from typing import Any, Literal, Sequence
 
 import numpy as np
 
@@ -65,7 +65,144 @@ def open_duration_deg(open_deg: float, close_deg: float, *, period: float = 720.
     return (period - o) + c
 
 
+def close_from_open_duration(
+    open_deg: float,
+    duration_deg: float,
+    *,
+    period: float = 720.0,
+) -> float:
+    """Close angle = open + duration, wrapped onto ``[0, period)``."""
+    dur = float(duration_deg)
+    if dur <= 0.0 or dur >= period:
+        raise ValueError(f"duration_deg must be in (0, {period}), got {dur}")
+    return wrap_angle(float(open_deg) + dur, period)
+
+
+def open_from_close_duration(
+    close_deg: float,
+    duration_deg: float,
+    *,
+    period: float = 720.0,
+) -> float:
+    """Open angle = close − duration, wrapped onto ``[0, period)``."""
+    dur = float(duration_deg)
+    if dur <= 0.0 or dur >= period:
+        raise ValueError(f"duration_deg must be in (0, {period}), got {dur}")
+    return wrap_angle(float(close_deg) - dur, period)
+
+
+def shift_valve_pair_fixed_duration(
+    open_deg: float,
+    close_deg: float,
+    *,
+    new_open_deg: float | None = None,
+    new_close_deg: float | None = None,
+    duration_deg: float | None = None,
+    period: float = 720.0,
+) -> tuple[float, float]:
+    """Return (open, close) with open duration held fixed.
+
+    Specify exactly one of ``new_open_deg`` / ``new_close_deg``. If neither is
+    given, return the current pair (optionally re-wrapped). ``duration_deg``
+    defaults to the current open−close span.
+    """
+    dur = (
+        float(duration_deg)
+        if duration_deg is not None
+        else open_duration_deg(open_deg, close_deg, period=period)
+    )
+    if new_open_deg is not None and new_close_deg is not None:
+        raise ValueError("specify only one of new_open_deg / new_close_deg")
+    if new_open_deg is not None:
+        o = wrap_angle(float(new_open_deg), period)
+        return o, close_from_open_duration(o, dur, period=period)
+    if new_close_deg is not None:
+        c = wrap_angle(float(new_close_deg), period)
+        return open_from_close_duration(c, dur, period=period), c
+    return wrap_angle(float(open_deg), period), wrap_angle(float(close_deg), period)
+
+
 def shift_events_fixed_duration(
+    *,
+    intake_open_deg: float,
+    intake_close_deg: float,
+    exhaust_open_deg: float,
+    exhaust_close_deg: float,
+    new_ivc_deg: float | None = None,
+    new_evo_deg: float | None = None,
+    new_ivo_deg: float | None = None,
+    new_evc_deg: float | None = None,
+    intake_duration_deg: float | None = None,
+    exhaust_duration_deg: float | None = None,
+    period: float = 720.0,
+) -> tuple[float, float, float, float]:
+    """Return (IVO, IVC, EVO, EVC) with open durations unchanged.
+
+    Free coordinates default to IVC and EVO (legacy seeker / map). You may
+    instead pass ``new_ivo_deg`` and/or ``new_evc_deg``; do not mix open and
+    close for the same valve in one call. Durations default to the current
+    intake/exhaust open periods.
+    """
+    if new_ivo_deg is not None and new_ivc_deg is not None:
+        raise ValueError("intake: specify only one of new_ivo_deg / new_ivc_deg")
+    if new_evo_deg is not None and new_evc_deg is not None:
+        raise ValueError("exhaust: specify only one of new_evo_deg / new_evc_deg")
+
+    dur_in = (
+        float(intake_duration_deg)
+        if intake_duration_deg is not None
+        else open_duration_deg(intake_open_deg, intake_close_deg, period=period)
+    )
+    dur_ex = (
+        float(exhaust_duration_deg)
+        if exhaust_duration_deg is not None
+        else open_duration_deg(exhaust_open_deg, exhaust_close_deg, period=period)
+    )
+
+    if new_ivo_deg is not None:
+        ivo, ivc = shift_valve_pair_fixed_duration(
+            intake_open_deg,
+            intake_close_deg,
+            new_open_deg=new_ivo_deg,
+            duration_deg=dur_in,
+            period=period,
+        )
+    elif new_ivc_deg is not None:
+        ivo, ivc = shift_valve_pair_fixed_duration(
+            intake_open_deg,
+            intake_close_deg,
+            new_close_deg=new_ivc_deg,
+            duration_deg=dur_in,
+            period=period,
+        )
+    else:
+        ivo = wrap_angle(float(intake_open_deg), period)
+        ivc = wrap_angle(float(intake_close_deg), period)
+
+    if new_evo_deg is not None:
+        evo, evc = shift_valve_pair_fixed_duration(
+            exhaust_open_deg,
+            exhaust_close_deg,
+            new_open_deg=new_evo_deg,
+            duration_deg=dur_ex,
+            period=period,
+        )
+    elif new_evc_deg is not None:
+        evo, evc = shift_valve_pair_fixed_duration(
+            exhaust_open_deg,
+            exhaust_close_deg,
+            new_close_deg=new_evc_deg,
+            duration_deg=dur_ex,
+            period=period,
+        )
+    else:
+        evo = wrap_angle(float(exhaust_open_deg), period)
+        evc = wrap_angle(float(exhaust_close_deg), period)
+
+    return ivo, ivc, evo, evc
+
+
+def apply_independent_ivc_evo(
     *,
     intake_open_deg: float,
     intake_close_deg: float,
@@ -75,18 +212,68 @@ def shift_events_fixed_duration(
     new_evo_deg: float,
     period: float = 720.0,
 ) -> tuple[float, float, float, float]:
-    """Return (IVO, IVC, EVO, EVC) with open durations unchanged.
+    """Return (IVO, IVC, EVO, EVC) changing only IVC and EVO (duration may change)."""
+    return (
+        wrap_angle(float(intake_open_deg), period),
+        wrap_angle(float(new_ivc_deg), period),
+        wrap_angle(float(new_evo_deg), period),
+        wrap_angle(float(exhaust_close_deg), period),
+    )
 
-    Free coordinates are IVC and EVO; IVO and EVC shift by the same Δ so each
-    valve's open window length is preserved.
+
+def valve_timing_sweep_points(
+    values_deg: Sequence[float],
+    *,
+    axis: Literal["ivo", "ivc", "evo", "evc"],
+    intake_open_deg: float,
+    intake_close_deg: float,
+    exhaust_open_deg: float,
+    exhaust_close_deg: float,
+    intake_duration_deg: float | None = None,
+    exhaust_duration_deg: float | None = None,
+    period: float = 720.0,
+) -> list[dict[str, Any]]:
+    """Build fixed-duration timing rows for a 1-D open/close sweep.
+
+    Each row has IVO/IVC/EVO/EVC plus the swept coordinate. Duration for the
+    swept valve is held fixed; the other valve stays at baseline.
     """
-    dur_in = open_duration_deg(intake_open_deg, intake_close_deg, period=period)
-    dur_ex = open_duration_deg(exhaust_open_deg, exhaust_close_deg, period=period)
-    ivc = wrap_angle(new_ivc_deg, period)
-    evo = wrap_angle(new_evo_deg, period)
-    ivo = wrap_angle(ivc - dur_in, period)
-    evc = wrap_angle(evo + dur_ex, period)
-    return ivo, ivc, evo, evc
+    axis_l = str(axis).lower()
+    if axis_l not in {"ivo", "ivc", "evo", "evc"}:
+        raise ValueError(f"axis must be ivo|ivc|evo|evc, got {axis!r}")
+    rows: list[dict[str, Any]] = []
+    for raw in values_deg:
+        v = float(raw)
+        ivo_n = v if axis_l == "ivo" else None
+        ivc_n = v if axis_l == "ivc" else None
+        evo_n = v if axis_l == "evo" else None
+        evc_n = v if axis_l == "evc" else None
+        ivo, ivc, evo, evc = shift_events_fixed_duration(
+            intake_open_deg=intake_open_deg,
+            intake_close_deg=intake_close_deg,
+            exhaust_open_deg=exhaust_open_deg,
+            exhaust_close_deg=exhaust_close_deg,
+            new_ivo_deg=ivo_n,
+            new_ivc_deg=ivc_n,
+            new_evo_deg=evo_n,
+            new_evc_deg=evc_n,
+            intake_duration_deg=intake_duration_deg,
+            exhaust_duration_deg=exhaust_duration_deg,
+            period=period,
+        )
+        rows.append(
+            {
+                "axis": axis_l,
+                "sweep_deg": v,
+                "IVO_deg": ivo,
+                "IVC_deg": ivc,
+                "EVO_deg": evo,
+                "EVC_deg": evc,
+                "intake_duration_deg": open_duration_deg(ivo, ivc, period=period),
+                "exhaust_duration_deg": open_duration_deg(evo, evc, period=period),
+            }
+        )
+    return rows
 
 
 def elapsed_since_open_deg(

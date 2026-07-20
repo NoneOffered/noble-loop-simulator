@@ -231,8 +231,8 @@
       thermo: {
         label: "Thermo / kinetics / inject", kind: "thermo",
         ht: "N/A — properties / injectors", htOn: false,
-        summary: "Burke 2011 H₂ mechanism (Cantera YAML) with AR. Closed loop: stoich H₂ + O₂ into IM.",
-        params: [["mechanism", "burke_h2_AR.yaml"], ["tracked", "O2, H2, H2O, HO2, CO2, N2, AR"]],
+        summary: "Wang–Slavinskaya–Haidn 2022 H₂ mechanism (Cantera YAML) with AR. Closed loop: stoich H₂ + O₂ into IM.",
+        params: [["mechanism", "wang_h2.yaml"], ["tracked", "O2, H2, H2O, HO2, N2, AR"]],
       },
       crankshaft: {
         label: "Crankshaft / phasing", kind: "crank",

@@ -774,6 +774,50 @@ def _in_closed(local: float, ivc: float, evo: float) -> bool:
 
 
 def _wall_Q_from_fast(cv: ControlVolume, fst: FastState) -> float:
+    """Wall heat into gas [W] from frozen-cp state (constant-h or Woschni)."""
+    if cv.ht_model == "woschni" and cv.ht_bore_m > 0.0 and cv.ht_stroke_m > 0.0:
+        from noble_loop.heat_transfer import (
+            mean_piston_speed_m_s,
+            motored_pressure_Pa,
+            woschni_characteristic_velocity_m_s,
+            woschni_heat_transfer_coeff_W_m2K,
+        )
+
+        A_w = cv.wall_area_m2
+        if A_w <= 0.0:
+            return 0.0
+        # Instantaneous liner area if volume known
+        if cv.ht_bore_m > 0.0 and cv.volume_m3 > 0.0:
+            Ap = 0.25 * np.pi * cv.ht_bore_m**2
+            A_w = 2.0 * Ap + np.pi * cv.ht_bore_m * (cv.volume_m3 / max(Ap, 1e-12))
+        Cm = mean_piston_speed_m_s(cv.ht_stroke_m, cv.ht_speed_rpm)
+        Pref = cv.ht_ref_P_Pa if cv.ht_ref_P_Pa > 0.0 else fst.P
+        Tref = cv.ht_ref_T_K if cv.ht_ref_T_K > 0.0 else fst.T
+        Vref = cv.ht_ref_V_m3 if cv.ht_ref_V_m3 > 0.0 else cv.volume_m3
+        P_m = motored_pressure_Pa(
+            P_ref_Pa=Pref,
+            V_ref_m3=Vref,
+            V_m3=cv.volume_m3,
+            gamma=cv.ht_woschni_gamma,
+        )
+        w = woschni_characteristic_velocity_m_s(
+            mean_piston_speed_m_s=Cm,
+            C1=cv.ht_woschni_C1_ge,
+            C2=0.0,
+            P_Pa=fst.P,
+            P_motored_Pa=P_m,
+            T_ref_K=Tref,
+            V_d_m3=cv.ht_displacement_m3 or cv.volume_m3,
+            V_ref_m3=Vref,
+            P_ref_Pa=Pref,
+        )
+        h = woschni_heat_transfer_coeff_W_m2K(
+            bore_m=cv.ht_bore_m,
+            P_Pa=fst.P,
+            T_K=fst.T,
+            velocity_m_s=w,
+        )
+        return h * A_w * (cv.wall_temperature_K - fst.T)
     if cv.heat_transfer_coeff_W_m2K <= 0.0 or cv.wall_area_m2 <= 0.0:
         return 0.0
     return cv.heat_transfer_coeff_W_m2K * cv.wall_area_m2 * (cv.wall_temperature_K - fst.T)

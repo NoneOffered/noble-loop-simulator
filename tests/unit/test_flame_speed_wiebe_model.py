@@ -23,7 +23,7 @@ from noble_loop.thermo import ThermoBackend
 
 REPO = Path(__file__).resolve().parents[2]
 TABLE_CSV = REPO / "data" / "flame_speed" / "h2_o2_ar_h2o_laminar_flame_speed.csv"
-MECH = REPO / "mechanisms" / "burke_h2" / "burke_h2_AR.yaml"
+MECH = REPO / "mechanisms" / "wang_h2" / "wang_h2.yaml"
 
 
 def _synthetic_table(path: Path) -> Path:

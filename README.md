@@ -5,7 +5,7 @@ engine with full gas-exchange through intake/exhaust valves and a closed-cycle
 handover interface (IVC→EVO) for a future Fortran model.
 
 **Claim:** verified against analytical, conservation and numerical tests.
-**Not experimentally validated.** Noble Loop condenser / argon loop are out of scope.
+**Not experimentally validated.**
 
 ## Quick start
 
@@ -20,12 +20,13 @@ pytest -m "unit or integration" -v
 python examples/run_motored.py
 python examples/run_fired.py
 
-# Separate UI
-streamlit run ui/app.py
-
-# NASA nozzle benchmark
-python validation/nasa_nozzle_benchmark.py
+# CAE UI (FastAPI + Carbon React)
+python -m noble_loop.api.cli          # API on http://127.0.0.1:8000
+cd frontend && npm install && npm run dev   # UI on http://localhost:5173
 ```
+
+Project files use the **`.npl.json`** format (`projects/default.npl.json`).
+New / Open / Save in the UI work on this JSON (embeds the full simulator config).
 
 ## What works
 
@@ -37,16 +38,24 @@ python validation/nasa_nozzle_benchmark.py
 | 0-D manifolds + lumped runners | Ready |
 | Motored closed-cycle adapter | Ready |
 | Four-cylinder coupling + convergence | Ready |
-| Wiebe fired placeholder (coupling only) | Ready |
+| Wiebe / H₂-scaled combustion | Ready |
 | Diagnostics CSV/JSON/plots | Ready |
-| Streamlit UI | Ready |
+| CAE UI (Carbon + FastAPI, multi-threaded jobs) | Ready |
 | Fortran closed-cycle DLL | Schema stub (`NotImplementedError`) |
 
 ## Configuration
 
-Edit `config/conventional_engine.yaml` (validated by Pydantic). SI units throughout.
+- YAML reference: `config/conventional_engine.yaml` — Mercedes-Benz M274 DE20 LA 2.0 L geometry (1991 cc, 83×92 mm), noble-loop H₂/O₂/Ar (Pydantic-validated, SI).
+- Default CAE project: `projects/default.npl.json` (regenerated from that YAML).
+- UI projects: `projects/*.npl.json` wrapping that config plus cases/layout.
 
 ## Project layout
 
-See package under `src/noble_loop/`, tests under `tests/`, validation under
-`validation/`, and equations in `docs/EQUATIONS.md`.
+```
+src/noble_loop/     simulation core + API
+ui/                 sweep_runner + legacy helpers (Streamlit removed)
+frontend/           Carbon React CAE shell
+projects/           .npl.json project documents
+config/             YAML engine definitions
+tests/              unit + integration
+```

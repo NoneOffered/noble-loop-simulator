@@ -85,9 +85,9 @@ class PipesConfig(BaseModel):
 
 
 class ThermoConfig(BaseModel):
-    mechanism: str = "gri30.yaml"
+    mechanism: str = "wang_h2.yaml"
     # Optional absolute/relative path override; if set, preferred over mechanism name.
-    mechanism_path: str | None = None
+    mechanism_path: str | None = "mechanisms/wang_h2/wang_h2.yaml"
     # Species tracked in the gas-exchange ODE (balance species must be last).
     # If omitted, union of boundary + injector species is used (N2 last when present).
     tracked_species: list[str] | None = None
@@ -155,8 +155,22 @@ class InjectionConfig(BaseModel):
 
 
 class HeatTransferConfig(BaseModel):
+    """Wall heat transfer for cylinders (and constant-h for manifolds/runners).
+
+    ``cylinder_model``:
+    - ``constant`` — Newton cooling with ``cylinder_h_W_m2K``
+    - ``woschni`` — instantaneous Woschni ``h(P,T,w)`` (manifolds stay constant-h)
+    """
+
+    cylinder_model: Literal["constant", "woschni"] = "woschni"
     cylinder_Tw_K: float = 450.0
     cylinder_h_W_m2K: float = 200.0
+    # Woschni coefficients (used when cylinder_model == woschni)
+    woschni_C1_gas_exchange: float = 6.18
+    woschni_C1_compression: float = 2.28
+    woschni_C1_combustion: float = 2.28
+    woschni_C2_combustion: float = 3.24e-3
+    woschni_polytropic_gamma: Annotated[float, Field(gt=1.0)] = 1.30
     intake_manifold_Tw_K: float = 350.0
     intake_manifold_h_W_m2K: float = 50.0
     exhaust_manifold_Tw_K: float = 500.0
@@ -169,11 +183,15 @@ class HeatTransferConfig(BaseModel):
 
 
 class CombustionPlaceholderConfig(BaseModel):
-    """Closed-cycle combustion placeholder (Wiebe MFB family).
+    """Closed-cycle combustion (Wiebe MFB family, two-zone by default).
 
     ``combustion_duration_model`` selects burn-duration treatment:
     - ``hydrogen_scaled_wiebe`` — once-per-event H2 flame-speed + TKE scaling (default)
     - ``fixed_wiebe`` — fixed ``duration_deg`` (gasoline calibration)
+
+    ``combustion_zones``:
+    - ``2`` — unburned + burned zones at equal pressure (default)
+    - ``1`` — single well-mixed zone (legacy)
 
     Legacy aliases ``model: wiebe | flame_speed_wiebe`` remain accepted.
     """
@@ -181,6 +199,7 @@ class CombustionPlaceholderConfig(BaseModel):
     combustion_duration_model: Literal["fixed_wiebe", "hydrogen_scaled_wiebe"] = (
         "hydrogen_scaled_wiebe"
     )
+    combustion_zones: Literal[1, 2] = 2
     # Legacy alias; synchronised with combustion_duration_model in validator
     model: Literal["wiebe", "flame_speed_wiebe", "fixed_wiebe", "hydrogen_scaled_wiebe"] | None = (
         None
@@ -227,6 +246,11 @@ class CombustionPlaceholderConfig(BaseModel):
     turbulence_relaxation_factor: Annotated[float, Field(gt=0, le=1)] = 0.5
     turbulence_max_iterations: Annotated[int, Field(ge=1)] = 20
     turbulence_convergence_tol_degCA: Annotated[float, Field(gt=0)] = 0.01
+
+    @field_validator("combustion_zones", mode="before")
+    @classmethod
+    def _coerce_zones(cls, v: object) -> int:
+        return int(v)
 
     @model_validator(mode="after")
     def _sync_duration_model_aliases(self) -> CombustionPlaceholderConfig:
@@ -278,13 +302,22 @@ class NumericsConfig(BaseModel):
     ode_atol: Annotated[float, Field(gt=0)] = 1.0e-6
     # Substeps per CA sample for fixed_rk4 / fixed_euler (1 = one RK4 over Δt_CA).
     fixed_substeps: Annotated[int, Field(ge=1)] = 1
+    # Path to a previous run's hot_start_state.json (file or directory). None = cold start.
+    hot_start_path: str | None = None
+    # Write hot_start_state.json on export so the next run can resume.
+    save_hot_start: bool = True
 
 
 class ValveTimingOptConfig(BaseModel):
     """Seek valve *phase* (IVC & EVO) for max thermal efficiency after warmup.
 
-    Open durations stay fixed: shifting IVC also shifts IVO; shifting EVO
-    also shifts EVC. Bounds below apply to IVC/EVO (the free coordinates).
+    ``mode``:
+    - ``fixed_duration`` (default): shifting IVC also shifts IVO; shifting EVO
+      also shifts EVC so each valve's open period stays constant.
+    - ``independent_events``: only IVC and EVO move; IVO/EVC stay put (open
+      duration may change).
+
+    Bounds below apply to IVC/EVO (the free coordinates).
 
     Strategy (coarse → fine):
     - Parallel star map with ``step_deg`` (and optional ``star_multiples``), then
@@ -298,6 +331,7 @@ class ValveTimingOptConfig(BaseModel):
     """
 
     enabled: bool = False
+    mode: Literal["fixed_duration", "independent_events"] = "fixed_duration"
     objective: Literal["indicated_efficiency", "brake_efficiency"] = (
         "brake_efficiency"
     )
@@ -376,6 +410,34 @@ class CondenserConfig(BaseModel):
     efficiency: Annotated[float, Field(ge=0, le=1.0)] = 1.0
 
 
+class AutoignitionConfig(BaseModel):
+    """Livengood–Wu end-gas autoignition overlay (enabled by default).
+
+    Uses unburned-zone ``T_u`` and shared two-zone pressure ``P`` from the
+    closed-cycle trajectory when ``combustion_zones: 2``. Does not replace
+    Wiebe combustion. When ``I`` crosses 1, crank-angle plots mark **AI**.
+
+    ``model``:
+    - ``lookup_table`` — chemistry-derived H2/O2/Ar/H2O τ table (NPZ)
+    - ``douaud_eyzat`` — gasoline Douaud–Eyzat correlation (comparison only)
+
+    Dilution axes on the lookup table are **wet mole fractions** (see
+    ``noble_loop.combustion.autoignition_mixture``).
+    """
+
+    enabled: bool = True
+    model: Literal["lookup_table", "douaud_eyzat"] = "lookup_table"
+    table_path: str | None = "data/autoignition/h2_o2_ar_h2o_autoignition_delay.npz"
+    integral_start: Literal["intake_valve_closure", "spark_timing"] = (
+        "intake_valve_closure"
+    )
+    out_of_range: Literal["error", "clamp"] = "clamp"
+    no_ignition_policy: Literal["infinite_delay", "error"] = "infinite_delay"
+    diagnostics: bool = True
+    # Douaud–Eyzat only
+    octane_number: Annotated[float, Field(gt=0)] = 90.0
+
+
 class SimulatorConfig(BaseModel):
     meta: MetaConfig
     engine: EngineConfig
@@ -387,6 +449,7 @@ class SimulatorConfig(BaseModel):
     combustion_placeholder: CombustionPlaceholderConfig = Field(
         default_factory=CombustionPlaceholderConfig
     )
+    autoignition: AutoignitionConfig = Field(default_factory=AutoignitionConfig)
     numerics: NumericsConfig = Field(default_factory=NumericsConfig)
     valve_timing_opt: ValveTimingOptConfig = Field(default_factory=ValveTimingOptConfig)
     friction: FrictionConfig = Field(default_factory=FrictionConfig)

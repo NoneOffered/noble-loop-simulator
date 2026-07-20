@@ -244,6 +244,8 @@ def build_catalog(cfg: SimulatorConfig) -> dict[str, ComponentDef]:
                 "stoich_AFR": c.combustion_placeholder.stoichiometric_AFR,
                 "gasoline_ref_SL_m_s": 0.40,
                 "flame_speed_table": c.combustion_placeholder.flame_speed_table_csv,
+                "autoignition_enabled": c.autoignition.enabled,
+                "autoignition_model": c.autoignition.model,
             },
             extra_images=[
                 ("wiebe_mfb.png", "Wiebe MFB / HRR as run (last-cycle SOC & Δθ)"),
@@ -251,6 +253,9 @@ def build_catalog(cfg: SimulatorConfig) -> dict[str, ComponentDef]:
                     "flame_speed_burn_duration.png",
                     "Ambient S_L and burn duration vs cycle",
                 ),
+                ("autoignition_delay.png", "End-gas ignition delay τ vs CA"),
+                ("livengood_wu.png", "Livengood–Wu integral I vs CA"),
+                ("cylinder_heat_transfer.png", "Cylinder wall heat transfer vs CA"),
             ],
         ),
         ComponentDef(
@@ -316,7 +321,7 @@ def build_catalog(cfg: SimulatorConfig) -> dict[str, ComponentDef]:
             label="Thermo / kinetics / injectors",
             kind="thermo",
             blurb=(
-                "Burke 2011 H₂ Cantera mechanism (kinetics + thermo; AR included). "
+                "Wang–Slavinskaya–Haidn 2022 H₂ Cantera mechanism (kinetics + thermo; AR included). "
                 "Inject O2, H2, or water into ports, manifolds, or cylinders."
             ),
             params_fn=lambda c: {
@@ -383,6 +388,9 @@ def build_catalog(cfg: SimulatorConfig) -> dict[str, ComponentDef]:
                     ("injection_mdot.png", "Injector mass flows"),
                     ("compositions.png", "Local compositions (all CVs)"),
                     ("composition_stack.png", "Composition stack (cyl1 / IM / EM)"),
+                    ("cylinder_heat_transfer.png", "Cylinder wall heat transfer vs CA"),
+                    ("autoignition_delay.png", "End-gas ignition delay τ vs CA"),
+                    ("livengood_wu.png", "Livengood–Wu integral I vs CA"),
                 ],
             )
         )

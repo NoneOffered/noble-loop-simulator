@@ -38,7 +38,7 @@ def resolve_mechanism_path(mechanism: str, *, config_dir: str | None = None) -> 
         candidates.append(cfg / mechanism)
         candidates.append(cfg.parent / mechanism)
         candidates.append(cfg.parent / "mechanisms" / Path(mechanism).name)
-        candidates.append(cfg.parent / "mechanisms" / "burke_h2" / Path(mechanism).name)
+        candidates.append(cfg.parent / "mechanisms" / "wang_h2" / Path(mechanism).name)
     candidates.append(Path.cwd() / mechanism)
     for cand in candidates:
         if cand.is_file():

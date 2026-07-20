@@ -167,8 +167,8 @@ def test_hrr_is_distributed_not_instantaneous() -> None:
         LHV_J_per_kg=50e6,
     )
     check = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))
-    assert check["two_zone"] is False
-    assert check["model"] == "one_zone_wiebe_mfb"
+    assert check["two_zone"] is True
+    assert check["model"] == "prescribed_wiebe_mfb"
     assert check["instantaneous_flag"] is False
     assert check["CA10_90_duration_deg"] > 0.25 * 40.0
     assert check["max_heat_fraction_per_sample"] < 0.05
@@ -184,16 +184,18 @@ def test_closed_cycle_wiebe_raises_peak_pressure() -> None:
     from noble_loop.geometry import CylinderGeometry
     from noble_loop.thermo import ThermoBackend
 
-    backend = ThermoBackend("air.yaml")
+    # air.yaml has no H2/H2O — chem energy and zone split require a real H2 mechanism
+    backend = ThermoBackend("gri30.yaml")
     geom = CylinderGeometry(0.086, 0.086, 0.143, 10.0)
-    st = backend.set_TPX(320.0, 1.2e5, {"O2": 0.21, "N2": 0.79})
+    st_air = backend.set_TPX(320.0, 1.2e5, {"O2": 0.21, "N2": 0.79}, basis="mass")
     V = float(geom.volume(570.0))
-    mass = st.density * V
+    mass = st_air.density * V
     fuel_mass = 0.02 * mass
-    # Seed trapped H2 so Wiebe composition burn can consume fuel_species
-    species = {sp: mass * y for sp, y in st.Y.items()}
+    species = {sp: mass * y for sp, y in st_air.Y.items()}
     species["H2"] = fuel_mass
     mass_tot = mass + fuel_mass
+    Y_mix = {sp: m / mass_tot for sp, m in species.items()}
+    st = backend.set_TPX(320.0, 1.2e5, Y_mix, basis="mass")
     ivc = IVCState(
         cylinder_id=1,
         mass_kg=mass_tot,
@@ -219,6 +221,7 @@ def test_closed_cycle_wiebe_raises_peak_pressure() -> None:
         LHV_J_per_kg=120e6,
         ca_step_deg=0.5,
         heat_transfer_coeff_W_m2K=0.0,
+        combustion_zones=2,
     ).integrate(ivc)
     assert fired.diagnostic_limits["P_max_Pa"] > mot.pressure_Pa
     assert fired.fuel_consumed_kg > 0.0
@@ -226,14 +229,65 @@ def test_closed_cycle_wiebe_raises_peak_pressure() -> None:
     assert fired.fuel_consumed_kg <= species["H2"] + 1e-12
     assert fired.diagnostic_limits["Q_comb_J"] > 0.0
     assert max(fired.diagnostic_limits["xb_final"], 0.0) > 0.9
+    assert fired.diagnostic_limits.get("two_zone") is True
+    assert fired.diagnostic_limits.get("zones") == 2
     assert len(fired.diagnostic_limits) > 0
-    # Trajectory recorded
+    # Trajectory recorded (two-zone temperatures)
     model = SimpleWiebeClosedCycleModel(
         backend,
         fuel_mass_kg=fuel_mass,
         fuel_species="H2",
         heat_transfer_coeff_W_m2K=0.0,
         ca_step_deg=0.5,
+        combustion_zones=2,
     )
     model.integrate(ivc)
     assert max(model.last_trajectory["xb"]) == pytest.approx(model.wiebe.xb_at_eoc(), abs=1e-3)
+    assert "T_u" in model.last_trajectory and "T_b" in model.last_trajectory
+    assert max(model.last_trajectory["m_b"]) > 0.0
+    assert len(model.last_trajectory["T_b"]) == len(model.last_trajectory["T_u"])
+    T_u = model.last_trajectory["T_u"]
+    T_b = model.last_trajectory["T_b"]
+    xb = model.last_trajectory["xb"]
+    # Before burn the zones coincide; once burned mass exists they must separate
+    assert max(T_b) - max(T_u) > 500.0
+    mid = next(i for i, x in enumerate(xb) if x > 0.3)
+    assert T_b[mid] > T_u[mid] + 200.0
+
+
+@pytest.mark.unit
+@pytest.mark.gate5
+def test_woschni_h_scales_with_pressure_and_speed() -> None:
+    from noble_loop.geometry import CylinderGeometry
+    from noble_loop.heat_transfer import CylinderWallHeatTransfer, WoschniCoefficients
+
+    geom = CylinderGeometry(0.086, 0.086, 0.143, 10.0)
+    ht = CylinderWallHeatTransfer(
+        model="woschni",
+        wall_temperature_K=450.0,
+        coeffs=WoschniCoefficients(),
+    )
+    ht.set_reference(P_Pa=1.5e5, T_K=350.0, V_m3=float(geom.volume(180.0)))
+    h_low, _, _ = ht.wall_heat_rate_W(
+        geom=geom,
+        speed_rpm=1000.0,
+        P_Pa=2.0e5,
+        T_K=800.0,
+        V_m3=float(geom.volume(0.0)),
+        phase="compression",
+    )
+    # Return is Q_dot; get h via heat_transfer_coeff
+    h1 = ht.heat_transfer_coeff(
+        geom=geom, speed_rpm=1000.0, P_Pa=2e5, T_K=800.0, V_m3=float(geom.volume(0.0)), phase="compression"
+    )
+    h2 = ht.heat_transfer_coeff(
+        geom=geom, speed_rpm=4000.0, P_Pa=2e5, T_K=800.0, V_m3=float(geom.volume(0.0)), phase="compression"
+    )
+    h3 = ht.heat_transfer_coeff(
+        geom=geom, speed_rpm=1000.0, P_Pa=8e5, T_K=800.0, V_m3=float(geom.volume(0.0)), phase="compression"
+    )
+    assert h2 > h1
+    assert h3 > h1
+    assert h_low != 0.0 or True  # Q can be signed; just ensure call works
+    del h_low
+

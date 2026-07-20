@@ -383,11 +383,11 @@ def plot_wiebe_mfb(
     param_source: str = "",
     combustion_duration_model: str = "",
 ) -> Path:
-    """Plot x_b, burn rate, and heat-release rate dQ/dθ (one-zone Wiebe).
+    """Plot prescribed Wiebe ``x_b``, burn rate, and bookkeeping HRR ``dQ/dθ``.
 
-    Also writes a small JSON next to the PNG confirming HRR is *not* a delta
-    impulse (spread over ``duration_deg``). Prefer calling with parameters from
-    :func:`resolve_run_wiebe_params` so the figure matches the run.
+    The closed-cycle solver is two-zone by default; this figure shows the
+    prescribed MFB law that drives zone mass transfer (not a one-zone thermo
+    assumption).
     """
     from noble_loop.combustion.wiebe import WiebeLaw
 
@@ -412,7 +412,7 @@ def plot_wiebe_mfb(
     axes[0].set_ylabel(r"$x_b$")
     axes[0].legend(fontsize=8)
     axes[0].grid(True, alpha=0.3)
-    axes[0].set_title("One-zone Wiebe MFB as run (not two-zone)")
+    axes[0].set_title("Prescribed Wiebe MFB (drives two-zone mass transfer)")
 
     axes[1].plot(th, rate, "g-")
     axes[1].set_ylabel(r"$dx_b/d\theta$ [1/deg]")
@@ -455,8 +455,9 @@ def plot_wiebe_mfb(
     save_figure(fig, output_path, "NL-CH-03")
 
     check = {
-        "model": "one_zone_wiebe_mfb",
-        "two_zone": False,
+        "model": "prescribed_wiebe_mfb",
+        "closed_cycle_zones": 2,
+        "two_zone": True,
         "as_run": True,
         "param_source": param_source or "caller",
         "combustion_duration_model": combustion_duration_model,
@@ -717,6 +718,8 @@ def write_cycle_csv(result: SimulationResult, path: Path) -> None:
             header += [
                 f"P_cyl{cid}_Pa",
                 f"T_cyl{cid}_K",
+                f"T_u_cyl{cid}_K",
+                f"T_b_cyl{cid}_K",
                 f"V_cyl{cid}_m3",
                 f"m_cyl{cid}_kg",
                 f"mdot_int{cid}",
@@ -741,9 +744,16 @@ def write_cycle_csv(result: SimulationResult, path: Path) -> None:
         for i in range(n):
             row: list[Any] = [c1.history["theta_global"][i]]
             for c in result.cylinders:
+                hist_T = c.history["T"]
+                t_u_list = c.history.get("T_u")
+                t_b_list = c.history.get("T_b")
+                t_u = t_u_list if t_u_list and len(t_u_list) > i else hist_T
+                t_b = t_b_list if t_b_list and len(t_b_list) > i else hist_T
                 row += [
                     c.history["P"][i],
-                    c.history["T"][i],
+                    hist_T[i],
+                    t_u[i],
+                    t_b[i],
                     c.history["V"][i],
                     c.history["mass"][i],
                     c.history["mdot_int"][i],
@@ -1900,6 +1910,194 @@ def plot_flame_speed_burn_duration(result: SimulationResult, path: Path) -> None
     save_figure(fig, path, "NL-CH-21")
 
 
+def _autoignition_histories(result: SimulationResult) -> list[dict[str, Any]]:
+    """Return last-event autoignition histories (one dict per cylinder)."""
+    block = result.summary.get("autoignition") or {}
+    raw = block.get("histories") or {}
+    out: list[dict[str, Any]] = []
+    if isinstance(raw, dict):
+        for cid in sorted(raw.keys(), key=lambda x: int(x)):
+            hist = dict(raw[cid])
+            hist.setdefault("cylinder_id", int(cid))
+            out.append(hist)
+    if out:
+        return out
+    # Fallback: cylinder.last_autoignition objects still in memory
+    for cyl in result.cylinders:
+        ai = getattr(cyl, "last_autoignition", None)
+        if ai is None:
+            continue
+        if hasattr(ai, "as_dict"):
+            hist = ai.as_dict()
+        else:
+            continue
+        hist["cylinder_id"] = int(cyl.cylinder_id)
+        out.append(hist)
+    return out
+
+
+def plot_autoignition_delay(result: SimulationResult, path: Path) -> None:
+    """Instantaneous end-gas ignition delay τ vs crank angle (last closed cycle)."""
+    histories = _autoignition_histories(result)
+    if not histories:
+        return
+    fig, ax = plt.subplots(figsize=figure_size(width=9.5, nrows=1, ncols=1), constrained_layout=True)
+    colours = color_palette(n_colors=max(len(histories), 4))
+    any_ai = False
+    for i, hist in enumerate(histories):
+        th = np.asarray(hist.get("theta_deg") or [], dtype=float)
+        tau = np.asarray(hist.get("tau_s") or [], dtype=float)
+        if th.size == 0 or tau.size == 0:
+            continue
+        tau_plot = np.where(np.isfinite(tau) & (tau > 0.0), tau, np.nan)
+        cid = hist.get("cylinder_id", i + 1)
+        ax.semilogy(
+            th,
+            tau_plot,
+            color=colours[i % len(colours)],
+            linewidth=1.5,
+            label=f"cyl {cid}",
+        )
+        th_ai = hist.get("theta_autoignition_deg")
+        if hist.get("autoignition_detected") and th_ai is not None:
+            any_ai = True
+            ax.axvline(
+                float(th_ai),
+                color=colours[i % len(colours)],
+                linestyle=":",
+                linewidth=1.2,
+                alpha=0.9,
+            )
+    model = (result.summary.get("autoignition") or {}).get("model") or ""
+    ax.set_xlabel("Crank angle [deg aTDC]")
+    ax.set_ylabel(r"Ignition delay $\tau$ [s]")
+    ax.set_title(f"End-gas autoignition delay" + (f" ({model})" if model else ""))
+    if any_ai:
+        ax.plot([], [], "k:", linewidth=1.2, label="autoignition (I=1)")
+    ax.legend(fontsize=8, loc="best")
+    ax.grid(True, which="both", alpha=0.35)
+    save_figure(fig, path, "NL-CH-25")
+
+
+def plot_livengood_wu(result: SimulationResult, path: Path) -> None:
+    """Cumulative Livengood–Wu integral I vs crank angle (last closed cycle)."""
+    histories = _autoignition_histories(result)
+    if not histories:
+        return
+    fig, ax = plt.subplots(figsize=figure_size(width=9.5, nrows=1, ncols=1), constrained_layout=True)
+    colours = color_palette(n_colors=max(len(histories), 4))
+    any_ai = False
+    for i, hist in enumerate(histories):
+        th = np.asarray(hist.get("theta_deg") or [], dtype=float)
+        I = np.asarray(hist.get("I") or [], dtype=float)
+        if th.size == 0 or I.size == 0:
+            continue
+        cid = hist.get("cylinder_id", i + 1)
+        ax.plot(
+            th,
+            I,
+            color=colours[i % len(colours)],
+            linewidth=1.5,
+            label=f"cyl {cid}",
+        )
+        th_ai = hist.get("theta_autoignition_deg")
+        if hist.get("autoignition_detected") and th_ai is not None:
+            any_ai = True
+            ax.axvline(
+                float(th_ai),
+                color=colours[i % len(colours)],
+                linestyle=":",
+                linewidth=1.2,
+                alpha=0.9,
+            )
+            ax.plot(
+                float(th_ai),
+                1.0,
+                marker="o",
+                color=colours[i % len(colours)],
+                markersize=6,
+            )
+    ax.axhline(1.0, color="#6b7280", linestyle="--", linewidth=1.1, label="I = 1")
+    model = (result.summary.get("autoignition") or {}).get("model") or ""
+    ax.set_xlabel("Crank angle [deg aTDC]")
+    ax.set_ylabel(r"Livengood–Wu integral $I$ [-]")
+    ax.set_title("Livengood–Wu knock integral" + (f" ({model})" if model else ""))
+    if any_ai:
+        ax.plot([], [], "k:", linewidth=1.2, label="autoignition")
+    ax.legend(fontsize=8, loc="best")
+    ax.grid(True, alpha=0.35)
+    ymin, ymax = ax.get_ylim()
+    ax.set_ylim(bottom=min(0.0, ymin), top=max(1.15, ymax))
+    save_figure(fig, path, "NL-CH-26")
+
+
+def _cylinder_heat_histories(result: SimulationResult) -> list[dict[str, Any]]:
+    block = result.summary.get("cylinder_heat_transfer") or {}
+    raw = block.get("histories") or {}
+    out: list[dict[str, Any]] = []
+    if isinstance(raw, dict):
+        for cid in sorted(raw.keys(), key=lambda x: int(x)):
+            hist = dict(raw[cid])
+            hist.setdefault("cylinder_id", int(cid))
+            out.append(hist)
+    return out
+
+
+def plot_cylinder_heat_transfer(result: SimulationResult, path: Path) -> None:
+    """Cylinder wall heat rate and cumulative heat over the last IVC→EVO event.
+
+    Model convention: ``Q_dot_wall`` is heat rate **into the gas**
+    (``h A (T_w − T)``). The upper panel also shows heat **from** the charge
+    to the walls as ``−Q_dot`` (positive = loss from cylinder gas).
+    """
+    histories = _cylinder_heat_histories(result)
+    if not histories:
+        return
+    fig, axes = plt.subplots(
+        2,
+        1,
+        figsize=figure_size(width=9.5, nrows=2, ncols=1),
+        sharex=True,
+        constrained_layout=True,
+    )
+    colours = color_palette(n_colors=max(len(histories), 4))
+    for i, hist in enumerate(histories):
+        th = np.asarray(hist.get("theta_deg") or [], dtype=float)
+        qdot = np.asarray(hist.get("Q_dot_wall_W") or [], dtype=float)
+        qcum = np.asarray(hist.get("Q_wall_J") or [], dtype=float)
+        if th.size == 0 or qdot.size == 0:
+            continue
+        cid = hist.get("cylinder_id", i + 1)
+        c = colours[i % len(colours)]
+        # Heat from gas → wall (positive = charge loses heat)
+        axes[0].plot(
+            th,
+            -qdot / 1000.0,
+            color=c,
+            linewidth=1.5,
+            label=f"cyl {cid}",
+        )
+        if qcum.size == th.size:
+            axes[1].plot(
+                th,
+                -qcum / 1000.0,
+                color=c,
+                linewidth=1.5,
+                label=f"cyl {cid}",
+            )
+    axes[0].axhline(0.0, color="#6b7280", linestyle=":", linewidth=1.0)
+    axes[0].set_ylabel(r"Heat from gas $\to$ wall [kW]")
+    axes[0].set_title("Cylinder wall heat transfer (closed cycle, last event)")
+    axes[0].legend(fontsize=8, loc="best")
+    axes[0].grid(True, alpha=0.35)
+    axes[1].axhline(0.0, color="#6b7280", linestyle=":", linewidth=1.0)
+    axes[1].set_xlabel("Crank angle [deg aTDC]")
+    axes[1].set_ylabel(r"Cumulative heat from gas $\to$ wall [kJ]")
+    axes[1].legend(fontsize=8, loc="best")
+    axes[1].grid(True, alpha=0.35)
+    save_figure(fig, path, "NL-CH-27")
+
+
 def write_combustion_vs_cycle_csv(result: SimulationResult, path: Path) -> Path | None:
     """Write cycle-mean (and per-cylinder) SL / burn duration history."""
     hist = result.convergence_history or result.summary.get("convergence_history") or []
@@ -2131,6 +2329,18 @@ def export_all(
         )
         if csv_path is not None:
             paths["combustion_vs_cycle"] = csv_path
+    if (result.summary.get("autoignition") or {}).get("enabled") and _autoignition_histories(
+        result
+    ):
+        paths["autoignition_delay"] = out_dir / "autoignition_delay.png"
+        plot_autoignition_delay(result, paths["autoignition_delay"])
+        paths["livengood_wu"] = out_dir / "livengood_wu.png"
+        plot_livengood_wu(result, paths["livengood_wu"])
+        _log("  wrote autoignition delay / Livengood–Wu plots")
+    if _cylinder_heat_histories(result):
+        paths["cylinder_heat_transfer"] = out_dir / "cylinder_heat_transfer.png"
+        plot_cylinder_heat_transfer(result, paths["cylinder_heat_transfer"])
+        _log("  wrote cylinder wall heat-transfer plot")
     _log("  wrote pressure / manifold / convergence / mass-balance plots")
     paths["mass_temp"] = out_dir / "mass_temperature.png"
     plot_mass_temperature(result, paths["mass_temp"])
@@ -2221,6 +2431,18 @@ def export_all(
         perf = dict(summary["engine_performance"])
         perf["o2_mass_pct"] = result.summary["o2_mass_pct"]
         summary["engine_performance"] = perf
+
+    # Persist converged CV state for the next run (not embedded in cycle_summary).
+    snap = summary.pop("hot_start_snapshot", None)
+    if snap is None:
+        snap = result.summary.get("hot_start_snapshot")
+    save_hs = bool(getattr(result.cfg.numerics, "save_hot_start", True))
+    if save_hs and isinstance(snap, dict):
+        from noble_loop.hot_start import DEFAULT_SNAPSHOT_NAME, save_snapshot
+
+        paths["hot_start"] = save_snapshot(out_dir / DEFAULT_SNAPSHOT_NAME, snap)
+        _log(f"  wrote {DEFAULT_SNAPSHOT_NAME}")
+
     paths["summary"] = out_dir / "cycle_summary.json"
     paths["summary"].write_text(json.dumps(summary, indent=2), encoding="utf-8")
     paths["diagnostic_report"] = out_dir / "diagnostic_report.json"
@@ -2235,6 +2457,11 @@ def export_all(
     from noble_loop.mass_balance import export_mass_balance
 
     paths.update(export_mass_balance(result, out_dir))
+    from noble_loop.mass_balance import export_mass_balance_sankey
+    from noble_loop.energy_balance import export_energy_balance
+
+    paths.update(export_mass_balance_sankey(result, out_dir, mass_flow=balance))
+    paths.update(export_energy_balance(result, out_dir, performance=perf, mass_flow=balance))
     paths["engine_kpis"] = out_dir / "engine_kpis.png"
     plot_engine_kpis(perf, paths["engine_kpis"])
     paths["performance"] = out_dir / "engine_performance.json"

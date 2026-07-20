@@ -22,6 +22,18 @@ class ControlVolume:
     wall_area_m2: float = 0.0
     wall_temperature_K: float = 400.0
     heat_transfer_coeff_W_m2K: float = 0.0  # 0 = adiabatic unless set
+    # Optional Woschni fields (cylinders); manifolds leave model="constant"
+    ht_model: str = "constant"
+    ht_bore_m: float = 0.0
+    ht_stroke_m: float = 0.0
+    ht_displacement_m3: float = 0.0
+    ht_speed_rpm: float = 0.0
+    ht_woschni_C1_ge: float = 6.18
+    ht_woschni_C1_comp: float = 2.28
+    ht_woschni_gamma: float = 1.30
+    ht_ref_P_Pa: float = 0.0
+    ht_ref_T_K: float = 0.0
+    ht_ref_V_m3: float = 0.0
     fixed_boundaries: bool = False  # True for infinite reservoirs
 
     # Accumulators for conservation checks (per cycle)
@@ -87,11 +99,51 @@ class ControlVolume:
         )
 
     def wall_heat_rate(self) -> float:
-        """Q_dot into the gas [W]."""
+        """Q_dot into the gas [W] (constant-h or Woschni)."""
+        st = self.state
+        if self.ht_model == "woschni" and self.ht_bore_m > 0.0 and self.ht_stroke_m > 0.0:
+            from noble_loop.heat_transfer import (
+                mean_piston_speed_m_s,
+                motored_pressure_Pa,
+                woschni_characteristic_velocity_m_s,
+                woschni_heat_transfer_coeff_W_m2K,
+            )
+
+            A_w = self.wall_area_m2
+            if A_w <= 0.0:
+                return 0.0
+            Cm = mean_piston_speed_m_s(self.ht_stroke_m, self.ht_speed_rpm)
+            Pref = self.ht_ref_P_Pa if self.ht_ref_P_Pa > 0.0 else st.P
+            Tref = self.ht_ref_T_K if self.ht_ref_T_K > 0.0 else st.T
+            Vref = self.ht_ref_V_m3 if self.ht_ref_V_m3 > 0.0 else self.volume_m3
+            P_m = motored_pressure_Pa(
+                P_ref_Pa=Pref,
+                V_ref_m3=Vref,
+                V_m3=self.volume_m3,
+                gamma=self.ht_woschni_gamma,
+            )
+            w = woschni_characteristic_velocity_m_s(
+                mean_piston_speed_m_s=Cm,
+                C1=self.ht_woschni_C1_ge,
+                C2=0.0,
+                P_Pa=st.P,
+                P_motored_Pa=P_m,
+                T_ref_K=Tref,
+                V_d_m3=self.ht_displacement_m3 or self.volume_m3,
+                V_ref_m3=Vref,
+                P_ref_Pa=Pref,
+            )
+            h = woschni_heat_transfer_coeff_W_m2K(
+                bore_m=self.ht_bore_m,
+                P_Pa=st.P,
+                T_K=st.T,
+                velocity_m_s=w,
+            )
+            return h * A_w * (self.wall_temperature_K - st.T)
         if self.heat_transfer_coeff_W_m2K <= 0.0 or self.wall_area_m2 <= 0.0:
             return 0.0
         return self.heat_transfer_coeff_W_m2K * self.wall_area_m2 * (
-            self.wall_temperature_K - self.state.T
+            self.wall_temperature_K - st.T
         )
 
     def apply_flux(

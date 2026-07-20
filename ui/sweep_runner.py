@@ -288,6 +288,8 @@ def apply_operating_point(
     system_pressure_Pa: float | None = None,
     intake_pressure_Pa: float | None = None,
     intake_temperature_K: float | None = None,
+    spark_timing_deg_aTDC: float | None = None,
+    compression_ratio: float | None = None,
     max_cycles: int | None = None,
     ca_step_deg: float | None = None,
     stop_on_convergence: bool | None = None,
@@ -361,6 +363,16 @@ def apply_operating_point(
         num_upd["stop_on_convergence"] = bool(stop_on_convergence)
     if num_upd:
         out.numerics = out.numerics.model_copy(update=num_upd)
+
+    if spark_timing_deg_aTDC is not None:
+        out.combustion_placeholder = out.combustion_placeholder.model_copy(
+            update={"spark_timing_deg_aTDC": float(spark_timing_deg_aTDC)}
+        )
+    if compression_ratio is not None:
+        cr = float(compression_ratio)
+        if cr <= 1.0:
+            raise ValueError(f"compression_ratio must be > 1, got {cr}")
+        out.geometry = out.geometry.model_copy(update={"compression_ratio": cr})
     return out
 
 
@@ -382,8 +394,8 @@ def apply_ui_overrides(
 
     Expected keys (all optional)::
 
-        geometry, condenser, heat_transfer, combustion_placeholder, numerics,
-        valves: {intake: {...}, exhaust: {...}},
+        geometry, condenser, heat_transfer, combustion_placeholder, autoignition,
+        numerics, valves: {intake: {...}, exhaust: {...}},
         injection_temperature_K, exhaust_temperature_K
     """
     if not overrides:
@@ -402,6 +414,8 @@ def apply_ui_overrides(
         out.combustion_placeholder = _section_update(
             out.combustion_placeholder, overrides.get("combustion_placeholder")
         )
+    if "autoignition" in overrides:
+        out.autoignition = _section_update(out.autoignition, overrides.get("autoignition"))
     if "numerics" in overrides:
         out.numerics = _section_update(out.numerics, overrides.get("numerics"))
 
@@ -511,6 +525,7 @@ def _kpi_row(
     )
     row["soc_deg"] = float(wp["soc_deg"])
     row["combustion_duration_deg"] = float(wp["duration_deg"])
+    row["compression_ratio"] = float(result.cfg.geometry.compression_ratio)
     if intake_pressure_Pa is not None:
         row["intake_pressure_Pa"] = float(intake_pressure_Pa)
         row["intake_pressure_bar"] = intake_pressure_bar(intake_pressure_Pa)
@@ -518,6 +533,54 @@ def _kpi_row(
     if intake_temperature_K is not None:
         row["intake_temperature_K"] = float(intake_temperature_K)
         row["intake_temperature_C"] = intake_temperature_celsius(intake_temperature_K)
+
+    try:
+        from noble_loop.combustion.autoignition_runtime import (
+            autoignition_kpis_from_summary,
+        )
+
+        row.update(autoignition_kpis_from_summary(result.summary))
+    except Exception:  # noqa: BLE001
+        pass
+
+    # Cycle-mean P/T for map contours (last recorded cycle)
+    try:
+        from noble_loop.diagnostics import component_cycle_means
+
+        means = component_cycle_means(result)
+        im = means.get("intake_manifold") or {}
+        em = means.get("exhaust_manifold") or {}
+        cd = means.get("condenser") or {}
+        if im:
+            row["P_im_mean_bar"] = float(im.get("P_mean_bar", float("nan")))
+            row["T_im_mean_K"] = float(im.get("T_mean_K", float("nan")))
+        if em:
+            row["P_em_mean_bar"] = float(em.get("P_mean_bar", float("nan")))
+            row["T_em_mean_K"] = float(em.get("T_mean_K", float("nan")))
+        if cd:
+            row["P_cd_mean_bar"] = float(cd.get("P_mean_bar", float("nan")))
+            row["T_cd_mean_K"] = float(cd.get("T_mean_K", float("nan")))
+        cyl_p: list[float] = []
+        cyl_t: list[float] = []
+        for name, m in means.items():
+            if not str(name).startswith("cylinder_"):
+                continue
+            if m.get("P_mean_bar") is not None:
+                cyl_p.append(float(m["P_mean_bar"]))
+            if m.get("T_mean_K") is not None:
+                cyl_t.append(float(m["T_mean_K"]))
+        if cyl_p:
+            row["P_cyl_mean_bar"] = float(np.mean(cyl_p))
+        if cyl_t:
+            row["T_cyl_mean_K"] = float(np.mean(cyl_t))
+        # Convenience aliases for map UI
+        if "P_cyl_mean_bar" in row:
+            row["P_mean_bar"] = row["P_cyl_mean_bar"]
+        if "T_cyl_mean_K" in row:
+            row["T_mean_K"] = row["T_cyl_mean_K"]
+    except Exception:  # noqa: BLE001
+        pass
+
     return row
 
 
@@ -530,6 +593,8 @@ def run_operating_point(
     intake_pressure_Pa: float | None = None,
     intake_temperature_K: float | None = None,
     system_pressure_Pa: float | None = None,
+    spark_timing_deg_aTDC: float | None = None,
+    compression_ratio: float | None = None,
     max_cycles: int | None = None,
     ca_step_deg: float | None = None,
     progress: ProgressFn = None,
@@ -554,6 +619,8 @@ def run_operating_point(
         mdot_o2_g_s=mdot_o2_g_s,
         system_pressure_Pa=P_sys,
         intake_temperature_K=intake_temperature_K,
+        spark_timing_deg_aTDC=spark_timing_deg_aTDC,
+        compression_ratio=compression_ratio,
         max_cycles=max_cycles,
         ca_step_deg=ca_step_deg,
     )
@@ -599,9 +666,11 @@ def effective_sweep_workers(n_points: int, n_workers: int | None = None) -> int:
     """Return worker count for a sweep (≥1, ≤ n_points, ≤ available CPUs)."""
     if n_points <= 1:
         return 1
-    cap = os.cpu_count() or 1
+    # Prefer Slurm allocation when running on Hamilton.
+    slurm = os.environ.get("SLURM_CPUS_PER_TASK") or os.environ.get("NPL_N_WORKERS")
+    cap = int(slurm) if slurm else (os.cpu_count() or 1)
     want = cap if n_workers is None else max(1, int(n_workers))
-    return min(want, n_points)
+    return min(want, n_points, cap)
 
 
 def _failed_sweep_row(
@@ -811,6 +880,549 @@ def run_full_load_curve(
     )
 
 
+
+def run_spark_timing_sweep(
+    cfg: SimulatorConfig,
+    *,
+    spark_timings_deg_aTDC: Sequence[float],
+    speed_rpm: float,
+    mdot_o2_g_s: float = STANDARD_O2_MDOT_G_S,
+    mode: str = "fired",
+    max_cycles: int = 25,
+    ca_step_deg: float = 2.0,
+    intake_pressure_Pa: float | None = None,
+    system_pressure_Pa: float | None = None,
+    intake_temperature_K: float | None = None,
+    n_workers: int | None = None,
+    progress: ProgressFn = None,
+) -> pd.DataFrame:
+    """Fixed speed / O₂ vs spark timing [deg aTDC]."""
+    P_sys = system_pressure_Pa if system_pressure_Pa is not None else intake_pressure_Pa
+    sparks = [float(s) for s in spark_timings_deg_aTDC]
+    if not sparks:
+        raise ValueError("Spark timing list is empty")
+    rpm = float(speed_rpm)
+    o2 = float(mdot_o2_g_s)
+    workers = effective_sweep_workers(len(sparks), n_workers)
+    if workers <= 1:
+        rows: list[dict[str, Any]] = []
+        for i, spark in enumerate(sparks, start=1):
+            if progress:
+                progress(
+                    f"Spark sweep {i}/{len(sparks)}: spark={spark:.1f}° aTDC | "
+                    f"{rpm:.0f} rpm | O₂={o2:.2f} g/s"
+                )
+            try:
+                row, _ = run_operating_point(
+                    cfg,
+                    mode=mode,
+                    speed_rpm=rpm,
+                    mdot_o2_g_s=o2,
+                    spark_timing_deg_aTDC=spark,
+                    system_pressure_Pa=P_sys,
+                    intake_temperature_K=intake_temperature_K,
+                    max_cycles=max_cycles,
+                    ca_step_deg=ca_step_deg,
+                    progress=progress,
+                    log_engine_cycles=False,
+                )
+                row.setdefault("error", "")
+            except Exception as exc:  # noqa: BLE001
+                if progress:
+                    progress(f"Spark point FAILED @ {spark:.1f}°: {exc}")
+                row = _failed_sweep_row(
+                    speed_rpm=rpm, mdot_o2_g_s=o2, error=str(exc)
+                )
+                row["spark_timing_deg_aTDC"] = float(spark)
+            rows.append(row)
+        return pd.DataFrame(rows)
+
+    if progress:
+        progress(f"Parallel spark sweep: {len(sparks)} points on {workers} workers")
+    cfg_dict = cfg.model_dump(mode="python")
+    payloads = [
+        (
+            i,
+            cfg_dict,
+            mode,
+            rpm,
+            o2,
+            float(spark),
+            max_cycles,
+            ca_step_deg,
+            P_sys,
+            intake_temperature_K,
+        )
+        for i, spark in enumerate(sparks)
+    ]
+    rows_out: list[dict[str, Any] | None] = [None] * len(sparks)
+    done = 0
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_spark_sweep_point_job, p) for p in payloads]
+        for fut in as_completed(futures):
+            idx, row = fut.result()
+            rows_out[idx] = row
+            done += 1
+            if progress:
+                spark = sparks[idx]
+                err = str(row.get("error") or "")
+                if err:
+                    progress(
+                        f"Spark sweep {done}/{len(sparks)} ({workers} workers): "
+                        f"spark={spark:.1f}° | FAILED: {err}"
+                    )
+                else:
+                    progress(
+                        f"Spark sweep {done}/{len(sparks)} ({workers} workers): "
+                        f"spark={spark:.1f}° aTDC | {rpm:.0f} rpm | O₂={o2:.2f} g/s"
+                    )
+    return pd.DataFrame([r for r in rows_out if r is not None])
+
+
+def run_compression_ratio_sweep(
+    cfg: SimulatorConfig,
+    *,
+    compression_ratios: Sequence[float],
+    speed_rpm: float,
+    mdot_o2_g_s: float = STANDARD_O2_MDOT_G_S,
+    mode: str = "fired",
+    max_cycles: int = 25,
+    ca_step_deg: float = 2.0,
+    intake_pressure_Pa: float | None = None,
+    system_pressure_Pa: float | None = None,
+    intake_temperature_K: float | None = None,
+    n_workers: int | None = None,
+    progress: ProgressFn = None,
+) -> pd.DataFrame:
+    """Fixed speed / O₂ vs geometric compression ratio."""
+    P_sys = system_pressure_Pa if system_pressure_Pa is not None else intake_pressure_Pa
+    crs = [float(c) for c in compression_ratios]
+    if not crs:
+        raise ValueError("Compression ratio list is empty")
+    if any(c <= 1.0 for c in crs):
+        raise ValueError("All compression ratios must be > 1")
+    rpm = float(speed_rpm)
+    o2 = float(mdot_o2_g_s)
+    workers = effective_sweep_workers(len(crs), n_workers)
+    if workers <= 1:
+        rows: list[dict[str, Any]] = []
+        for i, cr in enumerate(crs, start=1):
+            if progress:
+                progress(
+                    f"CR sweep {i}/{len(crs)}: CR={cr:.2f} | "
+                    f"{rpm:.0f} rpm | O₂={o2:.2f} g/s"
+                )
+            try:
+                row, _ = run_operating_point(
+                    cfg,
+                    mode=mode,
+                    speed_rpm=rpm,
+                    mdot_o2_g_s=o2,
+                    compression_ratio=cr,
+                    system_pressure_Pa=P_sys,
+                    intake_temperature_K=intake_temperature_K,
+                    max_cycles=max_cycles,
+                    ca_step_deg=ca_step_deg,
+                    progress=progress,
+                    log_engine_cycles=False,
+                )
+                row.setdefault("error", "")
+                row["compression_ratio"] = float(cr)
+            except Exception as exc:  # noqa: BLE001
+                if progress:
+                    progress(f"CR point FAILED @ CR={cr:.2f}: {exc}")
+                row = _failed_sweep_row(
+                    speed_rpm=rpm, mdot_o2_g_s=o2, error=str(exc)
+                )
+                row["compression_ratio"] = float(cr)
+            rows.append(row)
+        return pd.DataFrame(rows)
+
+    if progress:
+        progress(f"Parallel CR sweep: {len(crs)} points on {workers} workers")
+    cfg_dict = cfg.model_dump(mode="python")
+    payloads = [
+        (
+            i,
+            cfg_dict,
+            mode,
+            rpm,
+            o2,
+            float(cr),
+            max_cycles,
+            ca_step_deg,
+            P_sys,
+            intake_temperature_K,
+        )
+        for i, cr in enumerate(crs)
+    ]
+    rows_out: list[dict[str, Any] | None] = [None] * len(crs)
+    done = 0
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_cr_sweep_point_job, p) for p in payloads]
+        for fut in as_completed(futures):
+            idx, row = fut.result()
+            rows_out[idx] = row
+            done += 1
+            if progress:
+                cr = crs[idx]
+                err = str(row.get("error") or "")
+                if err:
+                    progress(
+                        f"CR sweep {done}/{len(crs)} ({workers} workers): "
+                        f"CR={cr:.2f} | FAILED: {err}"
+                    )
+                else:
+                    progress(
+                        f"CR sweep {done}/{len(crs)} ({workers} workers): "
+                        f"CR={cr:.2f} | {rpm:.0f} rpm | O₂={o2:.2f} g/s"
+                    )
+    return pd.DataFrame([r for r in rows_out if r is not None])
+
+
+def run_valve_timing_sweep(
+    cfg: SimulatorConfig,
+    *,
+    axis: str,
+    values_deg: Sequence[float],
+    speed_rpm: float,
+    mdot_o2_g_s: float = STANDARD_O2_MDOT_G_S,
+    mode: str = "fired",
+    max_cycles: int = 25,
+    ca_step_deg: float = 2.0,
+    intake_duration_deg: float | None = None,
+    exhaust_duration_deg: float | None = None,
+    intake_pressure_Pa: float | None = None,
+    system_pressure_Pa: float | None = None,
+    intake_temperature_K: float | None = None,
+    n_workers: int | None = None,
+    progress: ProgressFn = None,
+) -> pd.DataFrame:
+    """Fixed speed / O₂ vs one valve event with open duration held fixed.
+
+    ``axis`` is ``ivo`` | ``ivc`` | ``evo`` | ``evc``. The swept angle moves the
+    whole event window; companion open/close is derived from
+    ``intake_duration_deg`` / ``exhaust_duration_deg`` (default = current YAML
+    open period). On Windows, workers are forced to 1 (Cantera spawn safety).
+    """
+    from noble_loop.valve import open_duration_deg, valve_timing_sweep_points
+
+    P_sys = system_pressure_Pa if system_pressure_Pa is not None else intake_pressure_Pa
+    vals = [float(v) for v in values_deg]
+    if not vals:
+        raise ValueError("Valve timing list is empty")
+    axis_l = str(axis).lower()
+    iv = cfg.valves.intake
+    ev = cfg.valves.exhaust
+    dur_in = (
+        float(intake_duration_deg)
+        if intake_duration_deg is not None
+        else open_duration_deg(iv.open_deg, iv.close_deg)
+    )
+    dur_ex = (
+        float(exhaust_duration_deg)
+        if exhaust_duration_deg is not None
+        else open_duration_deg(ev.open_deg, ev.close_deg)
+    )
+    points = valve_timing_sweep_points(
+        vals,
+        axis=axis_l,  # type: ignore[arg-type]
+        intake_open_deg=iv.open_deg,
+        intake_close_deg=iv.close_deg,
+        exhaust_open_deg=ev.open_deg,
+        exhaust_close_deg=ev.close_deg,
+        intake_duration_deg=dur_in,
+        exhaust_duration_deg=dur_ex,
+    )
+    rpm = float(speed_rpm)
+    o2 = float(mdot_o2_g_s)
+    # Windows: Cantera + spawn is unsafe — match valve_timing_map.
+    import sys
+
+    workers = 1 if sys.platform == "win32" else effective_sweep_workers(len(points), n_workers)
+
+    def _one(i: int, pt: dict[str, Any]) -> dict[str, Any]:
+        if progress:
+            progress(
+                f"Valve sweep {i}/{len(points)}: {axis_l.upper()}={pt['sweep_deg']:.1f}° | "
+                f"IVO={pt['IVO_deg']:.1f} IVC={pt['IVC_deg']:.1f} "
+                f"EVO={pt['EVO_deg']:.1f} EVC={pt['EVC_deg']:.1f} | "
+                f"{rpm:.0f} rpm | O₂={o2:.2f} g/s"
+            )
+        point_cfg = apply_ui_overrides(
+            cfg,
+            {
+                "valves": {
+                    "intake": {
+                        "open_deg": float(pt["IVO_deg"]),
+                        "close_deg": float(pt["IVC_deg"]),
+                    },
+                    "exhaust": {
+                        "open_deg": float(pt["EVO_deg"]),
+                        "close_deg": float(pt["EVC_deg"]),
+                    },
+                }
+            },
+        )
+        # Disable seeker so the sweep point is not overwritten mid-run.
+        point_cfg.valve_timing_opt = point_cfg.valve_timing_opt.model_copy(
+            update={"enabled": False}
+        )
+        try:
+            row, _ = run_operating_point(
+                point_cfg,
+                mode=mode,
+                speed_rpm=rpm,
+                mdot_o2_g_s=o2,
+                system_pressure_Pa=P_sys,
+                intake_temperature_K=intake_temperature_K,
+                max_cycles=max_cycles,
+                ca_step_deg=ca_step_deg,
+                progress=progress,
+                log_engine_cycles=False,
+            )
+            row.setdefault("error", "")
+        except Exception as exc:  # noqa: BLE001
+            if progress:
+                progress(f"Valve point FAILED @ {axis_l}={pt['sweep_deg']:.1f}°: {exc}")
+            row = _failed_sweep_row(speed_rpm=rpm, mdot_o2_g_s=o2, error=str(exc))
+        row["valve_axis"] = axis_l
+        row["sweep_deg"] = float(pt["sweep_deg"])
+        row["IVO_deg"] = float(pt["IVO_deg"])
+        row["IVC_deg"] = float(pt["IVC_deg"])
+        row["EVO_deg"] = float(pt["EVO_deg"])
+        row["EVC_deg"] = float(pt["EVC_deg"])
+        row["intake_duration_deg"] = float(pt["intake_duration_deg"])
+        row["exhaust_duration_deg"] = float(pt["exhaust_duration_deg"])
+        return row
+
+    if workers <= 1:
+        return pd.DataFrame([_one(i, pt) for i, pt in enumerate(points, start=1)])
+
+    if progress:
+        progress(f"Parallel valve sweep: {len(points)} points on {workers} workers")
+    cfg_dict = cfg.model_dump(mode="python")
+    payloads = [
+        (
+            i,
+            cfg_dict,
+            mode,
+            rpm,
+            o2,
+            axis_l,
+            dict(pt),
+            max_cycles,
+            ca_step_deg,
+            P_sys,
+            intake_temperature_K,
+        )
+        for i, pt in enumerate(points)
+    ]
+    rows_out: list[dict[str, Any] | None] = [None] * len(points)
+    done = 0
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_valve_sweep_point_job, p) for p in payloads]
+        for fut in as_completed(futures):
+            idx, row = fut.result()
+            rows_out[idx] = row
+            done += 1
+            if progress:
+                err = str(row.get("error") or "")
+                sw = float(row.get("sweep_deg") or points[idx]["sweep_deg"])
+                if err:
+                    progress(
+                        f"Valve sweep {done}/{len(points)} ({workers} workers): "
+                        f"{axis_l.upper()}={sw:.1f}° | FAILED: {err}"
+                    )
+                else:
+                    progress(
+                        f"Valve sweep {done}/{len(points)} ({workers} workers): "
+                        f"{axis_l.upper()}={sw:.1f}° | {rpm:.0f} rpm | O₂={o2:.2f} g/s"
+                    )
+    return pd.DataFrame([r for r in rows_out if r is not None])
+
+
+def _valve_sweep_point_job(
+    payload: tuple[
+        int,
+        dict[str, Any],
+        str,
+        float,
+        float,
+        str,
+        dict[str, Any],
+        int | None,
+        float | None,
+        float | None,
+        float | None,
+    ],
+) -> tuple[int, dict[str, Any]]:
+    """Worker: one fixed-duration valve-timing operating point."""
+    (
+        idx,
+        cfg_dict,
+        mode,
+        rpm,
+        o2_g_s,
+        axis_l,
+        pt,
+        max_cycles,
+        ca_step_deg,
+        system_P,
+        intake_T,
+    ) = payload
+    cfg = SimulatorConfig.model_validate(cfg_dict)
+    point_cfg = apply_ui_overrides(
+        cfg,
+        {
+            "valves": {
+                "intake": {
+                    "open_deg": float(pt["IVO_deg"]),
+                    "close_deg": float(pt["IVC_deg"]),
+                },
+                "exhaust": {
+                    "open_deg": float(pt["EVO_deg"]),
+                    "close_deg": float(pt["EVC_deg"]),
+                },
+            }
+        },
+    )
+    point_cfg.valve_timing_opt = point_cfg.valve_timing_opt.model_copy(
+        update={"enabled": False}
+    )
+    try:
+        row, _ = run_operating_point(
+            point_cfg,
+            mode=mode,
+            speed_rpm=rpm,
+            mdot_o2_g_s=o2_g_s,
+            system_pressure_Pa=system_P,
+            intake_temperature_K=intake_T,
+            max_cycles=max_cycles,
+            ca_step_deg=ca_step_deg,
+            progress=None,
+            log_engine_cycles=False,
+        )
+        row.setdefault("error", "")
+    except Exception as exc:  # noqa: BLE001
+        row = _failed_sweep_row(
+            speed_rpm=float(rpm), mdot_o2_g_s=float(o2_g_s), error=str(exc)
+        )
+    row["valve_axis"] = str(axis_l)
+    row["sweep_deg"] = float(pt["sweep_deg"])
+    row["IVO_deg"] = float(pt["IVO_deg"])
+    row["IVC_deg"] = float(pt["IVC_deg"])
+    row["EVO_deg"] = float(pt["EVO_deg"])
+    row["EVC_deg"] = float(pt["EVC_deg"])
+    row["intake_duration_deg"] = float(pt["intake_duration_deg"])
+    row["exhaust_duration_deg"] = float(pt["exhaust_duration_deg"])
+    return idx, row
+
+
+def _spark_sweep_point_job(
+    payload: tuple[
+        int,
+        dict[str, Any],
+        str,
+        float,
+        float,
+        float,
+        int | None,
+        float | None,
+        float | None,
+        float | None,
+    ],
+) -> tuple[int, dict[str, Any]]:
+    """Worker: one spark-timing operating point."""
+    (
+        idx,
+        cfg_dict,
+        mode,
+        rpm,
+        o2_g_s,
+        spark,
+        max_cycles,
+        ca_step_deg,
+        system_P,
+        intake_T,
+    ) = payload
+    cfg = SimulatorConfig.model_validate(cfg_dict)
+    try:
+        row, _ = run_operating_point(
+            cfg,
+            mode=mode,
+            speed_rpm=rpm,
+            mdot_o2_g_s=o2_g_s,
+            spark_timing_deg_aTDC=spark,
+            system_pressure_Pa=system_P,
+            intake_temperature_K=intake_T,
+            max_cycles=max_cycles,
+            ca_step_deg=ca_step_deg,
+            progress=None,
+            log_engine_cycles=False,
+        )
+        row.setdefault("error", "")
+        row["spark_timing_deg_aTDC"] = float(spark)
+    except Exception as exc:  # noqa: BLE001
+        row = _failed_sweep_row(
+            speed_rpm=float(rpm), mdot_o2_g_s=float(o2_g_s), error=str(exc)
+        )
+        row["spark_timing_deg_aTDC"] = float(spark)
+    return idx, row
+
+
+def _cr_sweep_point_job(
+    payload: tuple[
+        int,
+        dict[str, Any],
+        str,
+        float,
+        float,
+        float,
+        int | None,
+        float | None,
+        float | None,
+        float | None,
+    ],
+) -> tuple[int, dict[str, Any]]:
+    """Worker: one compression-ratio operating point."""
+    (
+        idx,
+        cfg_dict,
+        mode,
+        rpm,
+        o2_g_s,
+        cr,
+        max_cycles,
+        ca_step_deg,
+        system_P,
+        intake_T,
+    ) = payload
+    cfg = SimulatorConfig.model_validate(cfg_dict)
+    try:
+        row, _ = run_operating_point(
+            cfg,
+            mode=mode,
+            speed_rpm=rpm,
+            mdot_o2_g_s=o2_g_s,
+            compression_ratio=cr,
+            system_pressure_Pa=system_P,
+            intake_temperature_K=intake_T,
+            max_cycles=max_cycles,
+            ca_step_deg=ca_step_deg,
+            progress=None,
+            log_engine_cycles=False,
+        )
+        row.setdefault("error", "")
+        row["compression_ratio"] = float(cr)
+    except Exception as exc:  # noqa: BLE001
+        row = _failed_sweep_row(
+            speed_rpm=float(rpm), mdot_o2_g_s=float(o2_g_s), error=str(exc)
+        )
+        row["compression_ratio"] = float(cr)
+    return idx, row
+
+
 def parse_float_list(text: str) -> list[float]:
     """Parse comma/space-separated floats (e.g. '1000, 1500, 2000')."""
     raw = text.replace(";", ",").replace("|", ",")
@@ -896,3 +1508,325 @@ def save_sweep_csv(df: pd.DataFrame, path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(path, index=False)
     return path
+
+
+# ---------------------------------------------------------------------------
+# Unified parameter sweep (x-axis × optional series overlay)
+# ---------------------------------------------------------------------------
+
+PARAMETER_SWEEP_AXES = (
+    "speed_rpm",
+    "mdot_o2_g_s",
+    "spark_timing_deg_aTDC",
+    "compression_ratio",
+    "system_pressure_bar",
+    "valve",
+)
+
+
+def _cfg_with_valve_event(
+    cfg: SimulatorConfig,
+    *,
+    axis: str,
+    sweep_deg: float,
+) -> SimulatorConfig:
+    """Move one valve event angle, holding open duration fixed."""
+    from noble_loop.valve import open_duration_deg, valve_timing_sweep_points
+
+    axis_l = str(axis).lower()
+    iv = cfg.valves.intake
+    ev = cfg.valves.exhaust
+    pts = valve_timing_sweep_points(
+        [float(sweep_deg)],
+        axis=axis_l,  # type: ignore[arg-type]
+        intake_open_deg=iv.open_deg,
+        intake_close_deg=iv.close_deg,
+        exhaust_open_deg=ev.open_deg,
+        exhaust_close_deg=ev.close_deg,
+        intake_duration_deg=open_duration_deg(iv.open_deg, iv.close_deg),
+        exhaust_duration_deg=open_duration_deg(ev.open_deg, ev.close_deg),
+    )
+    pt = pts[0]
+    out = apply_ui_overrides(
+        cfg,
+        {
+            "valves": {
+                "intake": {
+                    "open_deg": float(pt["IVO_deg"]),
+                    "close_deg": float(pt["IVC_deg"]),
+                },
+                "exhaust": {
+                    "open_deg": float(pt["EVO_deg"]),
+                    "close_deg": float(pt["EVC_deg"]),
+                },
+            }
+        },
+    )
+    out.valve_timing_opt = out.valve_timing_opt.model_copy(update={"enabled": False})
+    return out
+
+
+def _axis_column(axis: str) -> str:
+    if axis == "valve":
+        return "sweep_deg"
+    return str(axis)
+
+
+def _stamp_axis_value(row: dict[str, Any], axis: str, value: float) -> None:
+    col = _axis_column(axis)
+    row[col] = float(value)
+    if axis == "system_pressure_bar":
+        row["system_pressure_Pa"] = float(value) * PA_PER_BAR
+        row["system_pressure_bar"] = float(value)
+
+
+def run_parameter_sweep(
+    cfg: SimulatorConfig,
+    *,
+    x_axis: str,
+    x_values: Sequence[float],
+    series_axis: str | None = None,
+    series_values: Sequence[float] | None = None,
+    speed_rpm: float,
+    mdot_o2_g_s: float = STANDARD_O2_MDOT_G_S,
+    spark_timing_deg_aTDC: float | None = None,
+    compression_ratio: float | None = None,
+    system_pressure_Pa: float | None = None,
+    intake_temperature_K: float | None = None,
+    valve_event: str = "ivc",
+    mode: str = "fired",
+    max_cycles: int = 25,
+    ca_step_deg: float = 2.0,
+    n_workers: int | None = None,
+    progress: ProgressFn = None,
+) -> pd.DataFrame:
+    """Sweep ``x_axis``; optionally overlay lines for discrete ``series_axis`` values.
+
+    Non-swept operating-point fields come from the scalar arguments (and the
+    project config when those are ``None``). Parallel on Linux/Hamilton;
+    defaults to sequential on Windows unless ``n_workers`` is set.
+    """
+    x_ax = str(x_axis)
+    if x_ax not in PARAMETER_SWEEP_AXES:
+        raise ValueError(f"Unknown x_axis {x_ax!r}; expected one of {PARAMETER_SWEEP_AXES}")
+    x_vals = [float(v) for v in x_values]
+    if not x_vals:
+        raise ValueError("x_values is empty")
+
+    s_ax = str(series_axis) if series_axis else None
+    if s_ax is not None:
+        if s_ax not in PARAMETER_SWEEP_AXES:
+            raise ValueError(
+                f"Unknown series_axis {s_ax!r}; expected one of {PARAMETER_SWEEP_AXES}"
+            )
+        if s_ax == x_ax:
+            raise ValueError("series_axis must differ from x_axis")
+        s_vals: list[float | None] = [float(v) for v in (series_values or [])]
+        if not s_vals:
+            raise ValueError("series_values is empty when series_axis is set")
+    else:
+        s_vals = [None]
+
+    points: list[tuple[float, float | None]] = [
+        (float(x_val), None if s_val is None else float(s_val))
+        for s_val in s_vals
+        for x_val in x_vals
+    ]
+    n_jobs = len(points)
+    workers = (
+        1
+        if sys.platform == "win32" and n_workers is None
+        else effective_sweep_workers(n_jobs, n_workers)
+    )
+
+    def _one(x_val: float, s_val: float | None, index: int) -> dict[str, Any]:
+        return _parameter_point_job(
+            (
+                index - 1,
+                cfg.model_dump(mode="python"),
+                x_ax,
+                float(x_val),
+                s_ax,
+                None if s_val is None else float(s_val),
+                float(speed_rpm),
+                float(mdot_o2_g_s),
+                spark_timing_deg_aTDC,
+                compression_ratio,
+                system_pressure_Pa,
+                intake_temperature_K,
+                str(valve_event),
+                mode,
+                int(max_cycles),
+                float(ca_step_deg),
+            )
+        )[1]
+
+    if workers <= 1:
+        rows: list[dict[str, Any]] = []
+        for i, (x_val, s_val) in enumerate(points, start=1):
+            if progress:
+                label_s = (
+                    f"{s_ax}={s_val:g}" if s_ax is not None and s_val is not None else "—"
+                )
+                progress(
+                    f"Parameter sweep {i}/{n_jobs}: {x_ax}={x_val:g} | "
+                    f"series {label_s} | {float(speed_rpm):.0f} rpm | "
+                    f"O₂={float(mdot_o2_g_s):.2f} g/s"
+                )
+            rows.append(_one(float(x_val), s_val, i))
+        return pd.DataFrame(rows)
+
+    if progress:
+        progress(f"Parallel parameter sweep: {n_jobs} points on {workers} workers")
+    cfg_dict = cfg.model_dump(mode="python")
+    payloads = [
+        (
+            i,
+            cfg_dict,
+            x_ax,
+            float(x_val),
+            s_ax,
+            None if s_val is None else float(s_val),
+            float(speed_rpm),
+            float(mdot_o2_g_s),
+            spark_timing_deg_aTDC,
+            compression_ratio,
+            system_pressure_Pa,
+            intake_temperature_K,
+            str(valve_event),
+            mode,
+            int(max_cycles),
+            float(ca_step_deg),
+        )
+        for i, (x_val, s_val) in enumerate(points)
+    ]
+    rows_out: list[dict[str, Any] | None] = [None] * n_jobs
+    done = 0
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_parameter_point_job, p) for p in payloads]
+        for fut in as_completed(futures):
+            idx, row = fut.result()
+            rows_out[idx] = row
+            done += 1
+            if progress:
+                x_val, s_val = points[idx]
+                label_s = (
+                    f"{s_ax}={s_val:g}" if s_ax is not None and s_val is not None else "—"
+                )
+                err = str(row.get("error") or "")
+                if err:
+                    progress(
+                        f"Parameter sweep {done}/{n_jobs} ({workers} workers): "
+                        f"{x_ax}={x_val:g} | FAILED: {err}"
+                    )
+                else:
+                    progress(
+                        f"Parameter sweep {done}/{n_jobs} ({workers} workers): "
+                        f"{x_ax}={x_val:g} | series {label_s}"
+                    )
+    return pd.DataFrame([r for r in rows_out if r is not None])
+
+
+def _parameter_point_job(
+    payload: tuple[
+        int,
+        dict[str, Any],
+        str,
+        float,
+        str | None,
+        float | None,
+        float,
+        float,
+        float | None,
+        float | None,
+        float | None,
+        float | None,
+        str,
+        str,
+        int,
+        float,
+    ],
+) -> tuple[int, dict[str, Any]]:
+    (
+        index,
+        cfg_dict,
+        x_ax,
+        x_val,
+        s_ax,
+        s_val,
+        speed_rpm,
+        mdot_o2_g_s,
+        spark_timing_deg_aTDC,
+        compression_ratio,
+        system_pressure_Pa,
+        intake_temperature_K,
+        valve_event,
+        mode,
+        max_cycles,
+        ca_step_deg,
+    ) = payload
+    point_cfg = SimulatorConfig.model_validate(cfg_dict)
+    rpm = float(speed_rpm)
+    o2 = float(mdot_o2_g_s)
+    spark = spark_timing_deg_aTDC
+    cr = compression_ratio
+    P_sys = system_pressure_Pa
+
+    def _apply(axis: str, value: float) -> None:
+        nonlocal point_cfg, rpm, o2, spark, cr, P_sys
+        if axis == "speed_rpm":
+            rpm = float(value)
+        elif axis == "mdot_o2_g_s":
+            o2 = float(value)
+        elif axis == "spark_timing_deg_aTDC":
+            spark = float(value)
+        elif axis == "compression_ratio":
+            cr = float(value)
+        elif axis == "system_pressure_bar":
+            P_sys = float(value) * PA_PER_BAR
+        elif axis == "valve":
+            point_cfg = _cfg_with_valve_event(
+                point_cfg, axis=valve_event, sweep_deg=float(value)
+            )
+        else:
+            raise ValueError(f"Unhandled axis {axis!r}")
+
+    if s_ax is not None and s_val is not None:
+        _apply(s_ax, float(s_val))
+    _apply(x_ax, float(x_val))
+
+    try:
+        row, _ = run_operating_point(
+            point_cfg,
+            mode=mode,
+            speed_rpm=rpm,
+            mdot_o2_g_s=o2,
+            spark_timing_deg_aTDC=spark,
+            compression_ratio=cr,
+            system_pressure_Pa=P_sys,
+            intake_temperature_K=intake_temperature_K,
+            max_cycles=max_cycles,
+            ca_step_deg=ca_step_deg,
+            progress=None,
+            log_engine_cycles=False,
+        )
+        row.setdefault("error", "")
+    except Exception as exc:  # noqa: BLE001
+        row = _failed_sweep_row(speed_rpm=rpm, mdot_o2_g_s=o2, error=str(exc))
+
+    row["x_axis"] = x_ax
+    row["x_value"] = float(x_val)
+    _stamp_axis_value(row, x_ax, float(x_val))
+    if x_ax == "valve":
+        row["valve_axis"] = str(valve_event)
+        row["sweep_deg"] = float(x_val)
+    if s_ax is not None and s_val is not None:
+        row["series_axis"] = s_ax
+        row["series_value"] = float(s_val)
+        _stamp_axis_value(row, s_ax, float(s_val))
+        if s_ax == "valve":
+            row["valve_axis"] = str(valve_event)
+    else:
+        row["series_axis"] = ""
+        row["series_value"] = float("nan")
+    return index, row

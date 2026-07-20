@@ -2,7 +2,7 @@
 Interactive Streamlit UI for the noble-loop gas-exchange simulator.
 
 Three-column shell: Controls · Workspace · Results (sticky Run log at bottom).
-Workspace tabs: Dashboard · Single point · Explore · Full-load curve · Speed–load map
+Workspace tabs: Dashboard · Single point · Explore · Full-load curve · Speed–load map · Valve timing
 
     streamlit run ui/app.py
 """
@@ -62,13 +62,14 @@ def _render_loop_fill_inputs(cfg) -> tuple[float, float]:
     # Defaults live in session_state only — do not also pass value= (Streamlit warns/conflicts).
     P_bar = st.number_input(
         "System pressure [bar abs]",
-        min_value=0.5,
+        min_value=0.05,
         max_value=5.0,
         step=0.05,
         key="system_P_bar",
         help=(
             "Uniform initial fill pressure for the sealed closed loop "
             "(manifolds, condenser, cylinders). Default ~1.013 bar. "
+            "Sub-atmospheric values are allowed. "
             "Initial composition is pure argon; O₂/H₂ enter via injectors."
         ),
     )
@@ -197,6 +198,32 @@ def _render_solver_numerics_inputs(cfg) -> tuple[int, float]:
             f"May finish in fewer than {int(max_cycles)} cycles when "
             f"state change < **{float(tol):g}**."
         )
+
+    # Hot-start: resume from last exported CV snapshot in the results folder.
+    if "hot_start_from_snapshot" not in st.session_state:
+        # Default on: repeated fired runs reuse results/*/hot_start_state.json when present.
+        st.session_state["hot_start_from_snapshot"] = True
+    if "save_hot_start_snapshot" not in st.session_state:
+        st.session_state["save_hot_start_snapshot"] = bool(
+            getattr(cfg.numerics, "save_hot_start", True)
+        )
+    hs1, hs2 = st.columns(2)
+    with hs1:
+        st.checkbox(
+            "Hot-start from snapshot",
+            key="hot_start_from_snapshot",
+            help=(
+                "Load masses/U/Y for IM/EM/CD/cylinders from "
+                "`hot_start_state.json` in the results folder (skips cold warmup). "
+                "Falls back to cold start if missing or species layout changed."
+            ),
+        )
+    with hs2:
+        st.checkbox(
+            "Save snapshot on completion",
+            key="save_hot_start_snapshot",
+            help="Write `hot_start_state.json` after export for the next run.",
+        )
     return int(max_cycles), float(ca_step)
 
 
@@ -204,6 +231,7 @@ def _init_valve_timing_opt_defaults(cfg) -> None:
     v = cfg.valve_timing_opt
     defaults: dict[str, Any] = {
         "vto_enabled": bool(v.enabled),
+        "vto_mode": str(getattr(v, "mode", "fixed_duration")),
         "vto_objective": str(getattr(v, "objective", "brake_efficiency")),
         "vto_warmup": int(v.warmup_cycles),
         "vto_avg": int(v.average_cycles),
@@ -229,6 +257,7 @@ def _valve_timing_opt_snapshot() -> dict[str, Any]:
     """UI values to apply on the next run (queued in pending job payloads)."""
     return {
         "enabled": bool(st.session_state.get("vto_enabled", False)),
+        "mode": str(st.session_state.get("vto_mode", "fixed_duration")),
         "objective": str(
             st.session_state.get("vto_objective", "brake_efficiency")
         ),
@@ -256,9 +285,23 @@ def _render_valve_timing_opt_inputs(cfg) -> None:
     st.checkbox(
         "Enable IVC/EVO optimisation",
         key="vto_enabled",
-        help="After warmup, seek valve phase for max η (open duration stays fixed).",
+        help="After warmup, seek valve phase for max η.",
     )
     with st.expander("Limits & search settings", expanded=bool(st.session_state.get("vto_enabled"))):
+        st.selectbox(
+            "Timing mode",
+            options=["fixed_duration", "independent_events"],
+            format_func=lambda x: (
+                "Fixed open duration (shift whole window)"
+                if x == "fixed_duration"
+                else "Independent IVC/EVO (duration may change)"
+            ),
+            key="vto_mode",
+            help=(
+                "fixed_duration: IVO follows IVC and EVC follows EVO. "
+                "independent_events: only IVC and EVO move."
+            ),
+        )
         st.selectbox(
             "Objective",
             options=["brake_efficiency", "indicated_efficiency"],
@@ -270,12 +313,20 @@ def _render_valve_timing_opt_inputs(cfg) -> None:
             key="vto_objective",
             help="KPI maximised by the IVC/EVO seeker / timing map.",
         )
-        st.caption(
-            "Bounds apply to **IVC** and **EVO**. IVO/EVC shift with them "
-            f"(intake {cfg.valves.intake.open_deg:.0f}→{cfg.valves.intake.close_deg:.0f}°, "
-            f"exhaust {cfg.valves.exhaust.open_deg:.0f}→{cfg.valves.exhaust.close_deg:.0f}° in YAML). "
-            "Coarse map uses step × {1,2}; later rounds + polish use fine step."
-        )
+        mode_now = str(st.session_state.get("vto_mode", "fixed_duration"))
+        if mode_now == "fixed_duration":
+            st.caption(
+                "Bounds apply to **IVC** and **EVO**. IVO/EVC shift with them "
+                f"(intake {cfg.valves.intake.open_deg:.0f}→{cfg.valves.intake.close_deg:.0f}°, "
+                f"exhaust {cfg.valves.exhaust.open_deg:.0f}→{cfg.valves.exhaust.close_deg:.0f}° in YAML). "
+                "Coarse map uses step × {1,2}; later rounds + polish use fine step."
+            )
+        else:
+            st.caption(
+                "Bounds apply to **IVC** and **EVO** only — IVO/EVC stay at baseline "
+                "(open duration can change). Coarse map uses step × {1,2}; later "
+                "rounds + polish use fine step."
+            )
         r1, r2 = st.columns(2)
         with r1:
             st.number_input(
@@ -459,6 +510,20 @@ def _init_tuning_param_defaults(cfg) -> None:
         "tun_flame_fallback": bool(
             getattr(comb, "flame_speed_fallback_to_fixed_duration", True)
         ),
+        "tun_ai_enabled": bool(getattr(cfg.autoignition, "enabled", False)),
+        "tun_ai_model": str(getattr(cfg.autoignition, "model", "lookup_table")),
+        "tun_ai_table": str(
+            getattr(
+                cfg.autoignition,
+                "table_path",
+                "data/autoignition/h2_o2_ar_h2o_autoignition_delay.npz",
+            )
+            or "data/autoignition/h2_o2_ar_h2o_autoignition_delay.npz"
+        ),
+        "tun_ai_start": str(
+            getattr(cfg.autoignition, "integral_start", "intake_valve_closure")
+        ),
+        "tun_ai_oor": str(getattr(cfg.autoignition, "out_of_range", "error")),
         "tun_ivo": float(iv.open_deg),
         "tun_ivc": float(iv.close_deg),
         "tun_evo": float(ev.open_deg),
@@ -539,6 +604,22 @@ def _ui_overrides_snapshot() -> dict[str, Any]:
             "flame_speed_fallback_to_fixed_duration": bool(
                 st.session_state.get("tun_flame_fallback", True)
             ),
+        },
+        "autoignition": {
+            "enabled": bool(st.session_state.get("tun_ai_enabled", False)),
+            "model": str(st.session_state.get("tun_ai_model", "lookup_table")),
+            "table_path": str(
+                st.session_state.get(
+                    "tun_ai_table",
+                    "data/autoignition/h2_o2_ar_h2o_autoignition_delay.npz",
+                )
+            ),
+            "integral_start": str(
+                st.session_state.get("tun_ai_start", "intake_valve_closure")
+            ),
+            "out_of_range": str(st.session_state.get("tun_ai_oor", "error")),
+            "no_ignition_policy": "infinite_delay",
+            "diagnostics": True,
         },
         "valves": {
             "intake": {
@@ -753,6 +834,42 @@ def _render_tuning_param_inputs(cfg) -> None:
             "H2 + O2 are always stoichiometric (phi = 1; mole H2:O2 = 2:1). "
             "Injection uses mdot_H2 = mdot_O2 / 8 by mass."
         )
+
+        st.markdown("**Autoignition model**")
+        st.checkbox(
+            "Enable end-gas autoignition (Livengood–Wu)",
+            key="tun_ai_enabled",
+            help=(
+                "Optional knock integral on unburned T_u / P. "
+                "Does not change Wiebe combustion."
+            ),
+        )
+        st.selectbox(
+            "Autoignition model",
+            options=["lookup_table", "douaud_eyzat"],
+            key="tun_ai_model",
+            format_func=lambda m: {
+                "lookup_table": "Lookup table (H2/O2/Ar/H2O chemistry τ)",
+                "douaud_eyzat": "Douaud–Eyzat (gasoline, comparison only)",
+            }.get(m, m),
+            help="Delay τ(T_u, p, …) used by the Livengood–Wu integral.",
+        )
+        if st.session_state.get("tun_ai_enabled"):
+            a1, a2 = st.columns(2)
+            with a1:
+                st.selectbox(
+                    "Integral start",
+                    options=["intake_valve_closure", "spark_timing"],
+                    key="tun_ai_start",
+                )
+                if st.session_state.get("tun_ai_model") == "lookup_table":
+                    st.text_input("τ table path", key="tun_ai_table")
+            with a2:
+                st.selectbox(
+                    "Out of table range",
+                    options=["error", "clamp"],
+                    key="tun_ai_oor",
+                )
 
         if st.session_state.get("tun_comb_duration_model") == "hydrogen_scaled_wiebe":
             _DEFAULT_FLAME_CSV = (
@@ -1362,7 +1479,7 @@ def _inspector(comp, cfg, out_dir: Path) -> None:
             st.dataframe(rows, use_container_width=True, hide_index=True)
             st.caption(
                 "Edit injector T / rates in **Controls → Parameters** (and O₂ [g/s] load), then re-run. "
-                "Default mechanism is Burke H₂ (`mechanisms/burke_h2/`); AR is included."
+                "Default mechanism is Wang H₂ (`mechanisms/wang_h2/`); AR is included."
             )
 
     with tabs[1]:
@@ -1395,12 +1512,14 @@ def _inspector(comp, cfg, out_dir: Path) -> None:
                         cyl_id = int(comp.id.split("_", 1)[1])
                     except ValueError:
                         cyl_id = None
+                _, _, _, explore_summary = _load_summary(out_dir)
                 fig = fig_component_series(
                     df,
                     available,
                     title=f"{comp.label} — last recorded cycle",
                     cfg=cfg,
                     cylinder_id=cyl_id,
+                    summary=explore_summary or None,
                 )
                 if fig is not None:
                     render_chart(
@@ -1441,6 +1560,9 @@ def _inspector(comp, cfg, out_dir: Path) -> None:
             "engine_kpis.png": "Efficiency & power KPIs",
             "wiebe_mfb.png": "Wiebe HRR as run",
             "flame_speed_burn_duration.png": "S_L and burn duration vs cycle",
+            "autoignition_delay.png": "End-gas ignition delay tau",
+            "livengood_wu.png": "Livengood-Wu knock integral",
+            "cylinder_heat_transfer.png": "Cylinder wall heat transfer",
             "engine_layout.png": "Layout",
             "four_cylinder_event_diagram.png": "Events",
         }
@@ -1883,6 +2005,7 @@ _WORKSPACE_TABS = (
     "Explore",
     "Full-load curve",
     "Speed–load map",
+    "Valve timing",
 )
 
 
@@ -1895,6 +2018,8 @@ def _select_workspace_tab() -> str:
         st.session_state["workspace_tab"] = "Full-load curve"
     elif st.session_state.get("_pending_load_map"):
         st.session_state["workspace_tab"] = "Speed–load map"
+    elif st.session_state.get("_pending_valve_sweep"):
+        st.session_state["workspace_tab"] = "Valve timing"
     elif st.session_state.get("_pending_single"):
         st.session_state["workspace_tab"] = "Single point"
     choice = st.segmented_control(
@@ -1928,10 +2053,16 @@ def _render_main_workspace(
 
         pending_fl = bool(st.session_state.get("_pending_full_load"))
         pending_map = bool(st.session_state.get("_pending_load_map"))
+        pending_valve = bool(st.session_state.get("_pending_valve_sweep"))
         pending_single = bool(st.session_state.get("_pending_single"))
 
-        if pending_fl or pending_map:
-            kind = "Full-load curve" if pending_fl else "Speed–load map"
+        if pending_fl or pending_map or pending_valve:
+            if pending_fl:
+                kind = "Full-load curve"
+            elif pending_map:
+                kind = "Speed–load map"
+            else:
+                kind = "Valve timing"
             st.caption(f"**{kind}** running — progress in the **Run log** below.")
         elif pending_single:
             st.caption(
@@ -1951,6 +2082,8 @@ def _render_main_workspace(
             _tab_full_load(cfg, mode, mdot_o2_g_s, max_cycles, ca_step_deg)
         elif tab == "Speed–load map":
             _tab_load_map(cfg, mode, mdot_o2_g_s, max_cycles, ca_step_deg)
+        elif tab == "Valve timing":
+            _tab_valve_timing(cfg, mode, mdot_o2_g_s, max_cycles, ca_step_deg)
 
     return live_slots, None
 
@@ -2016,7 +2149,7 @@ def _tab_dashboard(cfg, out_dir: Path, mdot_o2_g_s: float) -> None:
     if not perf:
         st.info(
             "No single-point results yet. Use **Single point** to run one case, "
-            "or jump to **Full-load curve** / **Speed–load map** for sweeps."
+            "or jump to **Full-load curve** / **Speed–load map** / **Valve timing** for sweeps."
         )
         return
 
@@ -2033,6 +2166,8 @@ def _tab_dashboard(cfg, out_dir: Path, mdot_o2_g_s: float) -> None:
         ("NL-CH-19", "Total system mass"),
         ("NL-CH-12", "Condenser effectiveness"),
         ("NL-CH-14", "Engine KPIs"),
+        ("NL-CH-15S", "Mass balance Sankey"),
+        ("NL-CH-24", "Energy balance Sankey"),
         ("NL-CH-09", "p–V (last cycle)"),
     ]
     # Expanders keep the three-column shell compact: Streamlit equalizes
@@ -2092,9 +2227,10 @@ def _tab_dashboard(cfg, out_dir: Path, mdot_o2_g_s: float) -> None:
 
     fl = st.session_state.get("full_load_df")
     mp = st.session_state.get("load_map_df")
-    if fl is not None or mp is not None:
+    vt = st.session_state.get("valve_timing_df")
+    if fl is not None or mp is not None or vt is not None:
         st.markdown("##### Cached sweeps (this session)")
-        c_a, c_b = st.columns(2)
+        c_a, c_b, c_c = st.columns(3)
         with c_a:
             if fl is not None:
                 st.caption("Full-load curve")
@@ -2103,6 +2239,10 @@ def _tab_dashboard(cfg, out_dir: Path, mdot_o2_g_s: float) -> None:
             if mp is not None:
                 st.caption("Speed–load map")
                 st.dataframe(mp, use_container_width=True, hide_index=True)
+        with c_c:
+            if vt is not None:
+                st.caption("Valve timing")
+                st.dataframe(vt, use_container_width=True, hide_index=True)
 
 
 
@@ -2181,6 +2321,12 @@ def _tab_single_point(
             "max_cycles": int(max_cycles),
             "ca_step_deg": float(ca_step_deg),
             "stop_on_convergence": not bool(st.session_state.get("run_to_max_cycles", False)),
+            "hot_start_from_snapshot": bool(
+                st.session_state.get("hot_start_from_snapshot", True)
+            ),
+            "save_hot_start_snapshot": bool(
+                st.session_state.get("save_hot_start_snapshot", True)
+            ),
             "valve_timing_opt": _valve_timing_opt_snapshot(),
             "ui_overrides": _ui_overrides_snapshot(),
         }
@@ -2581,6 +2727,195 @@ def _tab_load_map(
         )
 
 
+def _tab_valve_timing(
+    cfg,
+    mode: str,
+    mdot_o2_g_s: float,
+    max_cycles: int,
+    ca_step_deg: float,
+) -> None:
+    from noble_loop.valve import open_duration_deg
+    from ui.sweep_runner import linspace_or_list
+
+    speed_now = float(st.session_state.get("sp_speed", cfg.engine.speed_rpm))
+    iv = cfg.valves.intake
+    ev = cfg.valves.exhaust
+    ivo0 = float(st.session_state.get("tun_ivo", iv.open_deg))
+    ivc0 = float(st.session_state.get("tun_ivc", iv.close_deg))
+    evo0 = float(st.session_state.get("tun_evo", ev.open_deg))
+    evc0 = float(st.session_state.get("tun_evc", ev.close_deg))
+    dur_in0 = open_duration_deg(ivo0, ivc0)
+    dur_ex0 = open_duration_deg(evo0, evc0)
+
+    st.caption(
+        f"Valve open/close sweep at fixed **{speed_now:.0f} rpm** and "
+        f"**{mdot_o2_g_s:.1f} g/s O₂** (Controls). "
+        "Sweeps one event angle while holding that valve's **open duration** fixed "
+        "(close = open + duration, with 720° wrap). H₂ = O₂/8."
+    )
+
+    axis = st.radio(
+        "Sweep axis",
+        ["ivo", "ivc", "evo", "evc"],
+        horizontal=True,
+        format_func=lambda a: {
+            "ivo": "IVO (intake open)",
+            "ivc": "IVC (intake close)",
+            "evo": "EVO (exhaust open)",
+            "evc": "EVC (exhaust close)",
+        }[a],
+        key="vt_axis",
+        help="Companion open/close is derived so open duration stays constant.",
+    )
+    baseline = {"ivo": ivo0, "ivc": ivc0, "evo": evo0, "evc": evc0}[axis]
+
+    d1, d2 = st.columns(2)
+    with d1:
+        if "vt_dur_in" not in st.session_state:
+            st.session_state["vt_dur_in"] = float(dur_in0)
+        st.number_input(
+            "Intake open duration [deg]",
+            min_value=1.0,
+            max_value=719.0,
+            step=1.0,
+            key="vt_dur_in",
+            help="Default = current IVC − IVO from Controls / YAML.",
+        )
+    with d2:
+        if "vt_dur_ex" not in st.session_state:
+            st.session_state["vt_dur_ex"] = float(dur_ex0)
+        st.number_input(
+            "Exhaust open duration [deg]",
+            min_value=1.0,
+            max_value=719.0,
+            step=1.0,
+            key="vt_dur_ex",
+            help="Default = current EVC − EVO from Controls / YAML.",
+        )
+
+    c1, c2 = st.columns(2)
+    with c1:
+        st.metric("Speed", f"{speed_now:.0f} rpm", help="From Single point / config")
+        st.metric("O₂ injection", f"{mdot_o2_g_s:.1f} g/s", help="Set in Controls")
+        grid_mode = st.radio(
+            "Angle grid",
+            ["range", "list"],
+            horizontal=True,
+            key="vt_grid_mode",
+        )
+    with c2:
+        if grid_mode == "range":
+            a_min = st.number_input(
+                f"{axis.upper()} min [deg]",
+                value=float(baseline - 20.0),
+                step=1.0,
+                key="vt_amin",
+            )
+            a_max = st.number_input(
+                f"{axis.upper()} max [deg]",
+                value=float(baseline + 20.0),
+                step=1.0,
+                key="vt_amax",
+            )
+            a_pts = st.number_input(
+                "Points", min_value=2, max_value=41, value=9, key="vt_apts"
+            )
+            list_text = ""
+        else:
+            a_min, a_max, a_pts = baseline - 20.0, baseline + 20.0, 9
+            list_text = st.text_input(
+                f"{axis.upper()} angles [deg]",
+                value=", ".join(
+                    f"{v:.0f}" for v in (baseline - 20.0, baseline, baseline + 20.0)
+                ),
+                key="vt_list",
+            )
+
+    st.caption(
+        f"Solver: max cycles **{max_cycles}**, CA step **{ca_step_deg:.2f}°** per point (Controls). "
+        f"Baseline window IVO→IVC {ivo0:.0f}→{ivc0:.0f}° ({dur_in0:.0f}°), "
+        f"EVO→EVC {evo0:.0f}→{evc0:.0f}° ({dur_ex0:.0f}°)."
+    )
+    if st.button("Run valve timing sweep", type="primary", key="vt_run"):
+        try:
+            angles = linspace_or_list(
+                grid_mode,
+                list_text=list_text,
+                n_min=float(a_min),
+                n_max=float(a_max),
+                n_points=int(a_pts),
+            )
+        except Exception as exc:
+            st.error(str(exc))
+            return
+        st.session_state["_pending_valve_sweep"] = {
+            "mode": mode,
+            "axis": axis,
+            "values_deg": angles,
+            "intake_duration_deg": float(st.session_state.get("vt_dur_in", dur_in0)),
+            "exhaust_duration_deg": float(st.session_state.get("vt_dur_ex", dur_ex0)),
+            "speed_rpm": float(speed_now),
+            "mdot_o2_g_s": float(mdot_o2_g_s),
+            "system_pressure_Pa": float(st.session_state["system_boundary_Pa"]),
+            "intake_temperature_K": float(st.session_state["system_boundary_T_K"]),
+            "max_cycles": int(max_cycles),
+            "ca_step_deg": float(ca_step_deg),
+            "stop_on_convergence": not bool(st.session_state.get("run_to_max_cycles", False)),
+            "valve_timing_opt": {**_valve_timing_opt_snapshot(), "enabled": False},
+            "ui_overrides": _ui_overrides_snapshot(),
+        }
+        st.session_state["run_log"] = [
+            f"[idle] Queued valve timing sweep | {axis.upper()} × {len(angles)} | "
+            f"{speed_now:.0f} rpm | O₂={mdot_o2_g_s:.1f} g/s | "
+            f"dur_in={st.session_state.get('vt_dur_in', dur_in0):.0f}° "
+            f"dur_ex={st.session_state.get('vt_dur_ex', dur_ex0):.0f}°"
+        ]
+        st.rerun()
+
+    df = st.session_state.get("valve_timing_df")
+    if df is None:
+        csv_p = ROOT / "results" / "sweeps" / "valve_timing_sweep.csv"
+        if csv_p.exists():
+            import pandas as pd
+
+            df = pd.read_csv(csv_p)
+            st.session_state["valve_timing_df"] = df
+    if df is not None and len(df):
+        from ui.interactive_charts import fig_valve_timing_curves, render_chart
+
+        fig = fig_valve_timing_curves(df)
+        if fig is not None:
+            ax_lab = (
+                str(df["valve_axis"].iloc[0]).upper()
+                if "valve_axis" in df.columns
+                else "valve"
+            )
+            lab = (
+                f"{ax_lab} · {float(df['speed_rpm'].iloc[0]):.0f} rpm · "
+                f"{float(df['mdot_o2_g_s'].iloc[0]):.1f} g/s O2"
+                if "speed_rpm" in df.columns and "mdot_o2_g_s" in df.columns
+                else "valve sweep"
+            )
+            rev = int(st.session_state.get("valve_timing_chart_rev", 0))
+            render_chart(
+                st,
+                fig,
+                "NL-CH-23",
+                subtitle=lab,
+                width=SWEEP_CHART_WIDTH_PX,
+                key=f"tab_valve_timing_r{rev}",
+            )
+        rev = int(st.session_state.get("valve_timing_chart_rev", 0))
+        st.dataframe(df, use_container_width=True, hide_index=True, key=f"vt_table_r{rev}")
+        st.download_button(
+            "Download CSV",
+            data=df.to_csv(index=False).encode("utf-8"),
+            file_name="valve_timing_sweep.csv",
+            mime="text/csv",
+            key=f"vt_dl_r{rev}",
+        )
+
+
 def main() -> None:
     st.set_page_config(
         page_title="Noble Loop Simulator",
@@ -2646,6 +2981,7 @@ def _has_pending_jobs() -> bool:
         st.session_state.get("_pending_single")
         or st.session_state.get("_pending_full_load")
         or st.session_state.get("_pending_load_map")
+        or st.session_state.get("_pending_valve_sweep")
     )
 
 
@@ -2660,7 +2996,8 @@ def _execute_pending_jobs(
     pending_single = st.session_state.pop("_pending_single", None)
     pending_fl = st.session_state.pop("_pending_full_load", None)
     pending_map = st.session_state.pop("_pending_load_map", None)
-    if not (pending_single or pending_fl or pending_map):
+    pending_valve = st.session_state.pop("_pending_valve_sweep", None)
+    if not (pending_single or pending_fl or pending_map or pending_valve):
         return
 
     def on_progress(msg: str) -> None:
@@ -2690,6 +3027,15 @@ def _execute_pending_jobs(
                 ca_step_deg=p["ca_step_deg"],
                 stop_on_convergence=p.get("stop_on_convergence"),
             )
+            use_hs = bool(p.get("hot_start_from_snapshot", False))
+            save_hs = bool(p.get("save_hot_start_snapshot", True))
+            hs_path = out_dir / "hot_start_state.json"
+            point_cfg.numerics = point_cfg.numerics.model_copy(
+                update={
+                    "hot_start_path": str(hs_path) if use_hs else None,
+                    "save_hot_start": save_hs,
+                }
+            )
             P_sys = float(
                 p.get("system_pressure_Pa", p.get("intake_pressure_Pa", cfg.thermo.intake_pressure_Pa))
             )
@@ -2702,6 +3048,11 @@ def _execute_pending_jobs(
                 f"loop {P_bar:.3f} bar abs / {T_C:.0f} °C -> {out_dir}",
                 log_box,
             )
+            if use_hs:
+                _append_log(
+                    f"Hot-start {'ON' if hs_path.is_file() else 'requested (no file yet)'} | {hs_path.name}",
+                    log_box,
+                )
             if vto.enabled:
                 _append_log(
                     f"Valve timing seeker ON | IVC [{vto.ivc_min_deg:.0f},{vto.ivc_max_deg:.0f}] "
@@ -2735,6 +3086,7 @@ def _execute_pending_jobs(
                     ca_step_deg=p["ca_step_deg"],
                     progress=on_progress,
                     on_cycle=on_cycle if live_slots else None,
+                    hot_start_path=str(hs_path) if use_hs else None,
                 )
                 result.summary["mdot_o2_g_s"] = float(p["mdot_o2_g_s"])
                 result.summary["load_pct"] = float(p["mdot_o2_g_s"])
@@ -2856,6 +3208,64 @@ def _execute_pending_jobs(
             _append_log(f"Saved {out}", log_box)
             st.success(f"Finished {len(df)} map points")
             st.rerun()
+
+        if pending_valve:
+            from ui.sweep_runner import (
+                apply_ui_overrides,
+                apply_valve_timing_opt,
+                run_valve_timing_sweep,
+                save_sweep_csv,
+            )
+
+            p = pending_valve
+            run_cfg = apply_ui_overrides(cfg, p.get("ui_overrides"))
+            run_cfg = apply_valve_timing_opt(run_cfg, p.get("valve_timing_opt"))
+            if p.get("stop_on_convergence") is not None:
+                run_cfg.numerics = run_cfg.numerics.model_copy(
+                    update={"stop_on_convergence": bool(p["stop_on_convergence"])}
+                )
+            angles = list(p["values_deg"])
+            axis = str(p["axis"])
+            P_sys = float(
+                p.get("system_pressure_Pa", p.get("intake_pressure_Pa", cfg.thermo.intake_pressure_Pa))
+            )
+            P_bar = P_sys / 1.0e5
+            T_C = float(p.get("intake_temperature_K", cfg.thermo.intake_temperature_K)) - 273.15
+            _append_log(
+                f"Valve timing sweep | {axis.upper()} × {len(angles)} | 1 worker | "
+                f"{p['speed_rpm']:.0f} rpm | O₂={p['mdot_o2_g_s']:.1f} g/s | "
+                f"dur_in={float(p.get('intake_duration_deg', 0)):.0f}° "
+                f"dur_ex={float(p.get('exhaust_duration_deg', 0)):.0f}° | "
+                f"loop {P_bar:.3f} bar / {T_C:.0f} °C",
+                log_box,
+            )
+            with st.spinner(f"Valve timing sweep | {len(angles)} points..."):
+                df = run_valve_timing_sweep(
+                    run_cfg,
+                    axis=axis,
+                    values_deg=angles,
+                    intake_duration_deg=p.get("intake_duration_deg"),
+                    exhaust_duration_deg=p.get("exhaust_duration_deg"),
+                    speed_rpm=float(p["speed_rpm"]),
+                    mdot_o2_g_s=float(p["mdot_o2_g_s"]),
+                    mode=p["mode"],
+                    max_cycles=p["max_cycles"],
+                    ca_step_deg=p["ca_step_deg"],
+                    system_pressure_Pa=p.get("system_pressure_Pa", p.get("intake_pressure_Pa")),
+                    intake_temperature_K=p.get("intake_temperature_K"),
+                    n_workers=1,
+                    progress=on_progress,
+                )
+            st.session_state["valve_timing_df"] = df
+            st.session_state["valve_timing_chart_rev"] = (
+                int(st.session_state.get("valve_timing_chart_rev", 0)) + 1
+            )
+            out = ROOT / "results" / "sweeps" / "valve_timing_sweep.csv"
+            save_sweep_csv(df, out)
+            _append_log(f"Saved {out}", log_box)
+            st.success(f"Finished {len(df)} valve-timing points")
+            st.rerun()
+
     except Exception as exc:
         _append_log(f"ERROR: {exc}", log_box)
         st.exception(exc)

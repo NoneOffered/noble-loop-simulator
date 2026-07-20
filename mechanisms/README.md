@@ -1,22 +1,18 @@
 # Mechanism / thermo files
 #
-# Engine thermo default: **Burke 2011 H₂** (Cantera YAML), with Argon (`AR`) included.
+# Engine thermo default: **Wang–Slavinskaya–Haidn 2022 H₂** (Cantera YAML).
 #
 #   thermo:
-#     mechanism: burke_h2_AR.yaml
-#     mechanism_path: mechanisms/burke_h2/burke_h2_AR.yaml
-#     tracked_species: [O2, AR, CO2, H2, H2O, HO2, N2]
+#     mechanism: wang_h2.yaml
+#     mechanism_path: mechanisms/wang_h2/wang_h2.yaml
+#     tracked_species: [O2, H2, H2O, HO2, N2, AR]
 #
-# Files in `burke_h2/`:
-#   - burke_h2_AR.yaml  — AR bath-gas rate set (recommended default; species include AR)
-#   - burke_h2_N2.yaml  — N2 bath-gas rate set (also lists AR as species)
-#   - burke_h2.yaml     — alias of the N2 set
-#   - chem.inp / chem_AR.inp — Chemkin sources used to build the YAML
+# Files in `wang_h2/`:
+#   - wang_h2.yaml — Cantera YAML (ck2yaml from Chemkin)
+#   - chem.inp / thermo.dat / transport.dat — Chemkin sources
 #
-# Citation: Burke, Chaos, Ju, Dryer, Klippenstein, Combust. Flame (2011/12).
+# Citation: H. Wang, N. Slavinskaya, O. Haidn, Fuel 319 (2022) 123705.
+# See `wang_h2/README.md` (not-for-profit research licence note).
 #
-# Species (typical): H, H2, O, OH, H2O, O2, HO2, H2O2, N2, AR, HE, CO, CO2
-# There is no CH4 — use H2 as fuel.
-#
-# Offline laminar flame-speed tables: **Wang–Slavinskaya–Haidn 2022** in `wang_h2/`.
-# See `wang_h2/README.md`.
+# Species: H2, O2, H2O, H2O2, H, O, OH, HO2, N2, AR, HE
+# There is no CH4 / CO2 — use H2 as fuel; AR is the noble-loop bath gas.

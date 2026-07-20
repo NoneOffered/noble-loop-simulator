@@ -220,19 +220,33 @@ def _timing_eval_job(
     """Worker: hot-started short run at fixed valve phase (IVC/EVO)."""
     from noble_loop.diagnostics import engine_performance
     from noble_loop.engine import Engine
-    from noble_loop.valve import shift_events_fixed_duration
+    from noble_loop.valve import apply_independent_ivc_evo, shift_events_fixed_duration
 
     cfg_dict, mode, label, ivc, evo, max_cycles, ca_step, avg_n, objective_raw = payload
     objective = resolve_objective(objective_raw)
     cfg = SimulatorConfig.model_validate(cfg_dict)
-    ivo, ivc_a, evo_a, evc = shift_events_fixed_duration(
-        intake_open_deg=cfg.valves.intake.open_deg,
-        intake_close_deg=cfg.valves.intake.close_deg,
-        exhaust_open_deg=cfg.valves.exhaust.open_deg,
-        exhaust_close_deg=cfg.valves.exhaust.close_deg,
-        new_ivc_deg=float(ivc),
-        new_evo_deg=float(evo),
+    timing_mode = str(
+        getattr(getattr(cfg, "valve_timing_opt", None), "mode", "fixed_duration")
+        or "fixed_duration"
     )
+    if timing_mode == "independent_events":
+        ivo, ivc_a, evo_a, evc = apply_independent_ivc_evo(
+            intake_open_deg=cfg.valves.intake.open_deg,
+            intake_close_deg=cfg.valves.intake.close_deg,
+            exhaust_open_deg=cfg.valves.exhaust.open_deg,
+            exhaust_close_deg=cfg.valves.exhaust.close_deg,
+            new_ivc_deg=float(ivc),
+            new_evo_deg=float(evo),
+        )
+    else:
+        ivo, ivc_a, evo_a, evc = shift_events_fixed_duration(
+            intake_open_deg=cfg.valves.intake.open_deg,
+            intake_close_deg=cfg.valves.intake.close_deg,
+            exhaust_open_deg=cfg.valves.exhaust.open_deg,
+            exhaust_close_deg=cfg.valves.exhaust.close_deg,
+            new_ivc_deg=float(ivc),
+            new_evo_deg=float(evo),
+        )
     cfg.valves.intake.open_deg = ivo
     cfg.valves.intake.close_deg = ivc_a
     cfg.valves.exhaust.open_deg = evo_a

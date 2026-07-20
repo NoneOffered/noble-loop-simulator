@@ -17,3 +17,11 @@ htmlcov/
 *.so
 *.o
 .DS_Store
+frontend/node_modules/
+frontend/dist/
+
+# Local secrets — never commit
+pw.txt
+*.pem
+.env
+.env.*

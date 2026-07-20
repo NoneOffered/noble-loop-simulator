@@ -41,7 +41,12 @@ from noble_loop.manifold import ControlVolume
 from noble_loop.ode_system import GasExchangeODE, OdeNumerics, sample_boundary_ports
 from noble_loop.runner import LumpedRunner
 from noble_loop.thermo import ThermoBackend
-from noble_loop.valve import CylinderValves, Valve, shift_events_fixed_duration
+from noble_loop.valve import (
+    CylinderValves,
+    Valve,
+    apply_independent_ivc_evo,
+    shift_events_fixed_duration,
+)
 from noble_loop.valve_timing_map import (
     run_parallel_timing_map,
     snapshot_hot_start_thermo,
@@ -411,6 +416,10 @@ class Engine:
                 composition=self.intake_X,
                 wall_temperature_K=ht.cylinder_Tw_K,
                 heat_transfer_coeff_W_m2K=ht.cylinder_h_W_m2K,
+                ht_model=ht.cylinder_model,
+                ht_speed_rpm=float(cfg.engine.speed_rpm),
+                ht_woschni_C1_ge=ht.woschni_C1_gas_exchange,
+                ht_woschni_gamma=ht.woschni_polytropic_gamma,
             )
             # Start at correct volume for global 0
             local0 = float(self.crank.local_angle(cid, 0.0))
@@ -440,7 +449,22 @@ class Engine:
         if closed_cycle is not None:
             self.closed_cycle = closed_cycle
         elif mode == "fired":
+            from noble_loop.heat_transfer import CylinderWallHeatTransfer, WoschniCoefficients
+
             cp = cfg.combustion_placeholder
+            ht = cfg.heat_transfer
+            wall_heat = CylinderWallHeatTransfer(
+                model=ht.cylinder_model,
+                wall_temperature_K=ht.cylinder_Tw_K,
+                constant_h_W_m2K=ht.cylinder_h_W_m2K,
+                coeffs=WoschniCoefficients(
+                    C1_gas_exchange=ht.woschni_C1_gas_exchange,
+                    C1_compression=ht.woschni_C1_compression,
+                    C1_combustion=ht.woschni_C1_combustion,
+                    C2_combustion=ht.woschni_C2_combustion,
+                ),
+                polytropic_gamma=ht.woschni_polytropic_gamma,
+            )
             common = dict(
                 wiebe_a=cp.wiebe_a,
                 wiebe_m=cp.wiebe_m,
@@ -452,8 +476,10 @@ class Engine:
                 LHV_J_per_kg=cp.LHV_J_per_kg,
                 stoichiometric_AFR=cp.stoichiometric_AFR,
                 ca_step_deg=max(1.0, cfg.numerics.ca_step_deg),
-                heat_transfer_coeff_W_m2K=cfg.heat_transfer.cylinder_h_W_m2K,
-                wall_temperature_K=cfg.heat_transfer.cylinder_Tw_K,
+                heat_transfer_coeff_W_m2K=ht.cylinder_h_W_m2K,
+                wall_temperature_K=ht.cylinder_Tw_K,
+                wall_heat=wall_heat,
+                combustion_zones=cp.combustion_zones,
             )
             if cp.combustion_duration_model == "hydrogen_scaled_wiebe":
                 from noble_loop.combustion.flame_speed_lookup import (
@@ -530,8 +556,27 @@ class Engine:
         self._cycle_mass_in = 0.0
         self._cycle_mass_out = 0.0
         self._cycle_condensate_kg = 0.0
+        self._cycle_h2_in_kg = 0.0
+        self._cycle_o2_in_kg = 0.0
+        self._cycle_recycle_kg = 0.0
+        self._cycle_recycle_o2_kg = 0.0
+        self._cycle_recycle_h2_kg = 0.0
+        self._cycle_H_inject_J = 0.0
+        self._cycle_H_condensate_J = 0.0
         self._cycle_combustion_events: list[dict[str, Any]] = []
         self._cycle_energy_res_parts: dict[str, float] = {}
+        # Last closed-cycle wall-heat time series per cylinder (for plots)
+        self._cylinder_heat_histories: dict[int, dict[str, Any]] = {}
+        self._autoignition_events: list[dict[str, Any]] = []
+        # Last closed-cycle autoignition time series per cylinder (for plots)
+        self._autoignition_histories: dict[int, dict[str, Any]] = {}
+
+        from noble_loop.combustion.autoignition_runtime import AutoignitionRuntime
+
+        self.autoignition_runtime = AutoignitionRuntime.from_config(
+            cfg.autoignition,
+            repo_root=Path(__file__).resolve().parents[2],
+        )
 
     def _empty_injection_hist(self) -> dict[str, Any]:
         hist: dict[str, Any] = {"theta": []}
@@ -867,15 +912,32 @@ class Engine:
         return self._cycle_indicated_efficiency(n_steps=n_steps)
 
     def _apply_valve_timing(self, ivc_deg: float, evo_deg: float, ode: GasExchangeODE | None = None) -> None:
-        """Shift whole intake/exhaust events (fixed open duration) and refresh LUTs/ODE."""
-        ivo, ivc, evo, evc = shift_events_fixed_duration(
-            intake_open_deg=self.cfg.valves.intake.open_deg,
-            intake_close_deg=self.cfg.valves.intake.close_deg,
-            exhaust_open_deg=self.cfg.valves.exhaust.open_deg,
-            exhaust_close_deg=self.cfg.valves.exhaust.close_deg,
-            new_ivc_deg=ivc_deg,
-            new_evo_deg=evo_deg,
-        )
+        """Apply IVC/EVO and refresh LUTs/ODE.
+
+        ``valve_timing_opt.mode``:
+        - ``fixed_duration``: shift whole events (IVO/EVC follow; duration fixed).
+        - ``independent_events``: change only IVC and EVO (duration may change).
+        """
+        opt = getattr(self.cfg, "valve_timing_opt", None)
+        mode = str(getattr(opt, "mode", "fixed_duration") or "fixed_duration")
+        if mode == "independent_events":
+            ivo, ivc, evo, evc = apply_independent_ivc_evo(
+                intake_open_deg=self.cfg.valves.intake.open_deg,
+                intake_close_deg=self.cfg.valves.intake.close_deg,
+                exhaust_open_deg=self.cfg.valves.exhaust.open_deg,
+                exhaust_close_deg=self.cfg.valves.exhaust.close_deg,
+                new_ivc_deg=ivc_deg,
+                new_evo_deg=evo_deg,
+            )
+        else:
+            ivo, ivc, evo, evc = shift_events_fixed_duration(
+                intake_open_deg=self.cfg.valves.intake.open_deg,
+                intake_close_deg=self.cfg.valves.intake.close_deg,
+                exhaust_open_deg=self.cfg.valves.exhaust.open_deg,
+                exhaust_close_deg=self.cfg.valves.exhaust.close_deg,
+                new_ivc_deg=ivc_deg,
+                new_evo_deg=evo_deg,
+            )
         self.cfg.valves.intake.open_deg = ivo
         self.cfg.valves.intake.close_deg = ivc
         self.cfg.valves.exhaust.open_deg = evo
@@ -940,6 +1002,7 @@ class Engine:
             evo.diagnostic_limits["P_mismatch"] = float(cyl.cv.state.P - evo.pressure_Pa)
         cyl.indicated_work_closed_J += evo.indicated_work_J
         cyl.fuel_consumed_kg += evo.fuel_consumed_kg
+        cyl.wall_heat_into_gas_J += float(evo.wall_heat_transfer_J)
         q = float((evo.diagnostic_limits or {}).get("Q_comb_J", 0.0) or 0.0)
         cyl.heat_release_J += q
         diag = evo.diagnostic_limits or {}
@@ -1085,6 +1148,8 @@ class Engine:
         lite_logging: bool = False,
         progress: Callable[[str], None] | None = None,
         on_cycle: Callable[[list[dict[str, Any]]], None] | None = None,
+        initial_state: dict[str, Any] | None = None,
+        hot_start_path: str | Path | None = None,
     ) -> SimulationResult:
         cfg = self.cfg
         max_cycles = max_cycles or cfg.numerics.max_cycles
@@ -1103,6 +1168,9 @@ class Engine:
             f"Start {self.mode} run | {cfg.engine.n_cylinders} cyl | "
             f"{cfg.engine.speed_rpm:.0f} rpm | CA step {dtheta} deg | max {max_cycles} cycles"
         )
+        self._autoignition_events = []
+        self._autoignition_histories = {}
+        self._cylinder_heat_histories = {}
 
         # Lite: skip boundary-port hist + species / composition traj (keep P–T–V for KPIs)
         prev_comp = getattr(self.closed_cycle, "record_composition", None)
@@ -1123,6 +1191,8 @@ class Engine:
                 lite_logging=lite_logging,
                 _log=_log,
                 on_cycle=on_cycle,
+                initial_state=initial_state,
+                hot_start_path=hot_start_path,
             )
         finally:
             if lite_logging and prev_comp is not None:
@@ -1143,6 +1213,8 @@ class Engine:
         lite_logging: bool,
         _log: Callable[[str], None],
         on_cycle: Callable[[list[dict[str, Any]]], None] | None,
+        initial_state: dict[str, Any] | None = None,
+        hot_start_path: str | Path | None = None,
     ) -> SimulationResult:
         # Open-loop O₂ target from configured injector baselines (dry-recycle setpoint).
         # Absolute-ṁ load holds injector rates; skip fraction retargeting.
@@ -1250,6 +1322,22 @@ class Engine:
                 f"avg {timing_opt.average_cycles} | step {timing_opt.state.step_deg:.1f} deg"
             )
 
+        from noble_loop.hot_start import try_apply_hot_start
+
+        path_arg = hot_start_path
+        if path_arg is None and initial_state is None:
+            path_arg = getattr(cfg.numerics, "hot_start_path", None)
+        if initial_state is not None or path_arg:
+            ok, hs_msg = try_apply_hot_start(
+                self, initial_state=initial_state, hot_start_path=path_arg
+            )
+            _log(hs_msg)
+            if ok:
+                # Rebuild ODE frozen-cp anchors after CV overwrite.
+                ode.sync_cantera_anchors()
+                if self._uses_mass_balanced_injection():
+                    ode.set_mass_balance_mdot(self._mass_balance_mdot_kg_s)
+
         for cycle in range(max_cycles):
             _log(f"Cycle {cycle + 1}/{max_cycles} …")
             # Live IVC/EVO (may be updated by the seeker between cycles)
@@ -1262,6 +1350,7 @@ class Engine:
                 cyl.indicated_work_closed_J = 0.0
                 cyl.fuel_consumed_kg = 0.0
                 cyl.heat_release_J = 0.0
+                cyl.wall_heat_into_gas_J = 0.0
                 # Do not clear closed_pending / ivc_latched: IVC→EVO crosses 720°.
             self.intake_manifold.reset_accumulators()
             self.exhaust_manifold.reset_accumulators()
@@ -1282,6 +1371,9 @@ class Engine:
             self._cycle_recycle_kg = 0.0
             self._cycle_recycle_o2_kg = 0.0
             self._cycle_recycle_h2_kg = 0.0
+            self._cycle_H_inject_J = 0.0
+            self._cycle_H_condensate_J = 0.0
+            self._cycle_energy_res_parts = {}
 
             m_cyl_start = sum(c.cv.mass_kg for c in self.cylinders)
             m_im_start = self.intake_manifold.mass_kg
@@ -1312,19 +1404,76 @@ class Engine:
                     loc1 = float(self.crank.local_angle(cyl.cylinder_id, theta_next))
                     if _crossed(loc0, loc1, ivc) and not cyl.ivc_latched:
                         cyl.set_volume(ivc % 720.0)
-                        cyl.closed_pending = self.closed_cycle.integrate(self._ivc_state(cyl))
+                        ivc_state = self._ivc_state(cyl)
+                        cyl.closed_pending = self.closed_cycle.integrate(ivc_state)
                         traj = getattr(self.closed_cycle, "last_trajectory", None)
                         if traj:
                             cyl.closed_trajectory = {}
                             for k, v in traj.items():
-                                if k == "Y":
-                                    if lite_logging:
+                                if k in ("Y", "Y_u", "Y_b"):
+                                    if lite_logging and k == "Y":
                                         continue
-                                    cyl.closed_trajectory[k] = [dict(item) for item in v]
+                                    cyl.closed_trajectory[k] = [
+                                        dict(item) if item is not None else {} for item in v
+                                    ]
                                 else:
                                     cyl.closed_trajectory[k] = list(v)
                         else:
                             cyl.closed_trajectory = None
+                        if traj and traj.get("Q_dot_wall_W"):
+                            th_key = (
+                                "theta_tdc"
+                                if traj.get("theta_tdc")
+                                else ("theta_local" if traj.get("theta_local") else "theta_path")
+                            )
+                            self._cylinder_heat_histories[int(cyl.cylinder_id)] = {
+                                "cylinder_id": int(cyl.cylinder_id),
+                                "theta_deg": list(map(float, traj[th_key])),
+                                "Q_dot_wall_W": list(map(float, traj["Q_dot_wall_W"])),
+                                "Q_wall_J": list(
+                                    map(float, traj.get("Q_wall_J") or [])
+                                ),
+                                "h_W_m2K": list(
+                                    map(float, traj.get("h_W_m2K") or [])
+                                ),
+                            }
+                        if self.autoignition_runtime is not None and traj:
+                            from noble_loop.combustion.autoignition_runtime import (
+                                evaluate_trajectory_autoignition,
+                                result_summary_dict,
+                            )
+
+                            ai = evaluate_trajectory_autoignition(
+                                self.autoignition_runtime,
+                                traj,
+                                speed_rpm=float(self.cfg.engine.speed_rpm),
+                                spark_timing_deg_aTDC=(
+                                    self.cfg.combustion_placeholder.spark_timing_deg_aTDC
+                                ),
+                                species_masses_kg=ivc_state.species_masses_kg,
+                            )
+                            cyl.last_autoignition = ai
+                            # Persist histories on the closed trajectory for export
+                            if cyl.closed_trajectory is not None:
+                                cyl.closed_trajectory["tau_s"] = list(map(float, ai.tau_s))
+                                cyl.closed_trajectory["dI_knock"] = list(map(float, ai.dI))
+                                cyl.closed_trajectory["I_knock"] = list(map(float, ai.I))
+                            event = result_summary_dict(ai)
+                            event["cylinder_id"] = cyl.cylinder_id
+                            event["theta_global_ivc"] = float(theta_g)
+                            self._autoignition_events.append(event)
+                            # Keep full last-event histories for export plots
+                            hist = ai.as_dict()
+                            hist["cylinder_id"] = cyl.cylinder_id
+                            self._autoignition_histories[int(cyl.cylinder_id)] = hist
+                            if self.cfg.autoignition.diagnostics and ai.autoignition_detected:
+                                _log(
+                                    f"  autoignition cyl{cyl.cylinder_id} at "
+                                    f"{ai.theta_autoignition_deg:.2f} deg "
+                                    f"(I_max={float(ai.I.max()):.3f}, model={ai.model})"
+                                )
+                        else:
+                            cyl.last_autoignition = None
                         cyl.ivc_latched = True
                         intake_events += 1
                     if _crossed(loc0, loc1, evo):
@@ -1378,6 +1527,20 @@ class Engine:
                 self._cycle_condensate_kg += max(m_cond, 0.0) * dt
                 self._cycle_h2_in_kg += max(m_h2, 0.0) * dt
                 self._cycle_o2_in_kg += max(m_o2, 0.0) * dt
+                # Enthalpy streams (absolute Cantera reference) for first-law ledger
+                for inj in self.injector_runtime:
+                    if not inj.enabled:
+                        continue
+                    mj = float(ode.last_injection_mdot.get(inj.id, 0.0))
+                    if mj > 0.0:
+                        self._cycle_H_inject_J += mj * float(inj.h_J_per_kg) * dt
+                if m_cond > 0.0 and self.condenser is not None:
+                    h_rm = float(
+                        self.condenser_model.enthalpy_removed_J_per_kg(
+                            float(self.condenser.state.T)
+                        )
+                    )
+                    self._cycle_H_condensate_J += max(m_cond, 0.0) * h_rm * dt
                 if m_rec > 0.0 and self.condenser is not None:
                     Y_cd = self.condenser.state.Y
                     self._cycle_recycle_kg += m_rec * dt
@@ -1492,6 +1655,26 @@ class Engine:
             W_closed = sum(c.indicated_work_closed_J for c in self.cylinders)
             energy_residual = (U_end - U_start) - (H_net + Q_net + W_net)
             energy_scale = max(abs(H_net) + abs(Q_net) + abs(W_net) + abs(W_closed), 1.0)
+            # Resolved energy parts for Sankey / ledger (last cycle wins in summary)
+            Q_wall_into = float(sum(c.wall_heat_into_gas_J for c in self.cylinders))
+            Q_wall_loss = max(0.0, -Q_wall_into)  # heat from charge → walls
+            # Condenser cooling estimate: latent heat of vaporisation of drained H2O
+            # (absolute Cantera H_condensate is not comparable to LHV Q_released)
+            _H_FG_J_PER_KG = 2.257e6
+            Q_condenser_latent = max(0.0, float(self._cycle_condensate_kg) * _H_FG_J_PER_KG)
+            dU = float(U_end - U_start)
+            self._cycle_energy_res_parts = {
+                "Q_wall_into_gas_J": Q_wall_into,
+                "Q_wall_loss_J": Q_wall_loss,
+                "Q_condenser_latent_est_J": Q_condenser_latent,
+                "H_inject_J": float(self._cycle_H_inject_J),
+                "H_condensate_J": float(self._cycle_H_condensate_J),
+                "dU_J": dU,
+                "H_net_est_J": float(H_net),
+                "Q_net_cv_J": float(Q_net),
+                "W_net_cv_J": float(W_net),
+                "energy_residual_J": float(energy_residual),
+            }
             throughput = max(self._cycle_mass_in + self._cycle_mass_out, 1e-9)
             residuals.append(
                 CycleResiduals(
@@ -1771,7 +1954,42 @@ class Engine:
         summary["ode_method"] = cfg.numerics.ode_method
         summary["condensate_kg_last_cycle"] = float(self._cycle_condensate_kg)
         summary["condenser_enabled"] = self.condenser is not None
+        summary["energy_ports"] = dict(self._cycle_energy_res_parts)
+        summary["H_inject_J_last_cycle"] = float(
+            self._cycle_energy_res_parts.get("H_inject_J", 0.0)
+        )
+        summary["H_condensate_J_last_cycle"] = float(
+            self._cycle_energy_res_parts.get("H_condensate_J", 0.0)
+        )
+        summary["Q_wall_loss_J"] = float(
+            self._cycle_energy_res_parts.get("Q_wall_loss_J", 0.0)
+        )
+        summary["Q_condenser_latent_est_J"] = float(
+            self._cycle_energy_res_parts.get("Q_condenser_latent_est_J", 0.0)
+        )
+        summary["dU_J_last_cycle"] = float(self._cycle_energy_res_parts.get("dU_J", 0.0))
         summary["convergence_history"] = convergence_history
+        summary["autoignition"] = {
+            "enabled": bool(cfg.autoignition.enabled),
+            "model": cfg.autoignition.model if cfg.autoignition.enabled else None,
+            "events": list(self._autoignition_events),
+            "n_autoignition": sum(
+                1 for e in self._autoignition_events if e.get("autoignition_detected")
+            ),
+            "histories": {
+                str(cid): hist for cid, hist in self._autoignition_histories.items()
+            },
+        }
+        summary["cylinder_heat_transfer"] = {
+            "histories": {
+                str(cid): hist for cid, hist in self._cylinder_heat_histories.items()
+            },
+            "convention": (
+                "Q_dot_wall_W is heat rate into the gas (Woschni/constant-h); "
+                "negative values mean heat loss from the charge to the walls. "
+                "Q_wall_J is the cumulative integral of that rate over IVC→EVO."
+            ),
+        }
         summary["convergence_tol"] = float(cfg.numerics.convergence_rel_tol)
         summary["max_cycles_limit"] = int(max_cycles)
         summary["stop_on_convergence"] = bool(
@@ -1806,6 +2024,13 @@ class Engine:
                 f"Finished converged | cycles={len(residuals)} | "
                 f"condensate={self._cycle_condensate_kg:.4e} kg/cycle"
             )
+
+        try:
+            from noble_loop.hot_start import capture_engine_snapshot
+
+            summary["hot_start_snapshot"] = capture_engine_snapshot(self)
+        except Exception as exc:  # noqa: BLE001
+            _log(f"hot-start snapshot capture skipped: {exc}")
 
         return SimulationResult(
             cfg=cfg,

@@ -1,13 +1,18 @@
 # Closed-loop H2 / O2 noble-loop I4 — argon working fluid
+# Block geometry: Mercedes-Benz M274 DE20 LA 2.0 L (1991 cc, 83×92 mm bore×stroke).
+# Gas exchange is naturally aspirated (no turbo, no boost control, no intercooler).
+# Ref: https://www.motorreviewer.com/engine.php?engine_id=176
 # Units: SI. Angles in crank-angle degrees on the local cylinder cycle.
 # Firing TDC of cylinder 1 is global 0°.
 # Path: IM → cylinders → EM → condenser → IM (recycle). No ambient reservoirs.
 # Stoich H2 + O2 injected into the intake manifold; liquid H2O knocked out.
 
 meta:
-  name: noble_loop_i4
-  description: Closed argon-loop I4 with stoich H2/O2 injection and condenser recycle
-  version: "0.3.0"
+  name: mercedes_m274_de20_noble_loop
+  description: >-
+    Closed argon-loop I4 (M274 2.0 L block geometry, NA gas exchange) with stoich H2/O2
+    injection and condenser recycle
+  version: "0.3.3"
 
 closed_loop: true
 stoich_injection: true
@@ -24,47 +29,58 @@ engine:
   cycle_degrees: 720.0
 
 geometry:
-  bore_m: 0.086
-  stroke_m: 0.086
-  conrod_m: 0.143
-  compression_ratio: 10.0
+  bore_m: 0.083
+  stroke_m: 0.092
+  conrod_m: 0.1386
+  compression_ratio: 9.8
 
+# Gas-exchange geometry — M274 DE20 LA 2.0 L, full-load / high-lift nominal point.
+# Local crank angle: 0° = firing TDC; 360° = exhaust TDC; 540° = intake BDC.
+# Real engine has Camtronic (3.8 mm part-load cam) and ±40° VVT — not modelled here.
+# Valve Ø: MotorReviewer per-valve 31.5 / 25.0 mm ×2 → equivalent single-valve
+#   D_eq = d_single × sqrt(2) for the lumped curtain-area model.
+# Lift: high Camtronic / standard cam ≈ 9.0 mm intake (MTZ / enginetechspecs M270 family).
+# Timing: typical turbo full-load nominal (VVT mid-trim), ~250° intake / ~244° exhaust events.
 valves:
   intake:
-    open_deg: 350.0
-    close_deg: 570.0
+    open_deg: 345.0   # IVO 15° BTDC (overlap TDC @ 360°)
+    close_deg: 592.0  # IVC 52° ABDC (540° + 52°)
     max_lift_m: 0.009
-    diameter_m: 0.034
-    discharge_coefficient: 0.7
+    diameter_m: 0.04455  # 31.5 mm × sqrt(2), twin intake valves
+    discharge_coefficient: 0.72
     lift_model: ohc_cycloidal
-    lash_m: 0.0002
-    open_ramp_fraction: 0.42
-    dwell_fraction: 0.16
+    lash_m: 0.0          # hydraulic lash adjusters (roller rockers)
+    open_ramp_fraction: 0.38
+    dwell_fraction: 0.18
   exhaust:
-    open_deg: 150.0
-    close_deg: 370.0
-    max_lift_m: 0.009
-    diameter_m: 0.030
-    discharge_coefficient: 0.7
+    open_deg: 128.0   # EVO 52° BBDC (180° − 52°)
+    close_deg: 372.0  # EVC 12° ATDC (360° + 12°)
+    max_lift_m: 0.0085
+    diameter_m: 0.03536  # 25.0 mm × sqrt(2), twin exhaust valves
+    discharge_coefficient: 0.68
     lift_model: ohc_cycloidal
-    lash_m: 0.00025
-    open_ramp_fraction: 0.42
+    lash_m: 0.0
+    open_ramp_fraction: 0.38
     dwell_fraction: 0.16
 
+# Manifold / runner lumped geometry (0-D plenum + L/A runner to each cylinder).
+# M274: plastic charge-air plenum on rear of head; exhaust integrated in head + close-coupled turbo.
+# Intake runner length ≈ post-IC duct + head port (~400 mm effective).
+# Exhaust runner in code uses 0.8×L, 0.9×D vs intake (engine.py).
 pipes:
-  intake_manifold_volume_m3: 0.002
-  exhaust_manifold_volume_m3: 0.003
-  runner_length_m: 0.35
-  runner_diameter_m: 0.035
-  roughness_m: 5.0e-5
-  minor_loss_K: 1.5
-  recycle_diameter_m: 0.045
+  intake_manifold_volume_m3: 0.0022   # ~2.2 L plenum (typ. 2.0T charge-air distributor)
+  exhaust_manifold_volume_m3: 0.0012  # ~1.2 L integrated head collector → turbine inlet
+  runner_length_m: 0.40
+  runner_diameter_m: 0.038            # ~38 mm IM→port (≈0.85 × D_eq,intake)
+  roughness_m: 3.0e-5                   # cast Al / plastic charge-air tract
+  minor_loss_K: 1.8
+  recycle_diameter_m: 0.042           # noble-loop return orifice (≈ intake tract scale)
 
 thermo:
-  mechanism: burke_h2_AR.yaml
-  mechanism_path: mechanisms/burke_h2/burke_h2_AR.yaml
-  # Balance species last (AR bath)
-  tracked_species: [O2, H2, H2O, HO2, CO2, N2, AR]
+  mechanism: wang_h2.yaml
+  mechanism_path: mechanisms/wang_h2/wang_h2.yaml
+  # Wang H₂ species (no CO2 in this mechanism); AR bath
+  tracked_species: [O2, H2, H2O, HO2, N2, AR]
   # Standard oxidizer 20% O2 / 80% Ar by mass (H2 injected separately)
   intake_composition:
     AR: 0.762134
@@ -114,8 +130,15 @@ injections:
     angle_basis: global
 
 heat_transfer:
+  # cylinder_model: constant | woschni
+  cylinder_model: woschni
   cylinder_Tw_K: 450.0
   cylinder_h_W_m2K: 200.0
+  woschni_C1_gas_exchange: 6.18
+  woschni_C1_compression: 2.28
+  woschni_C1_combustion: 2.28
+  woschni_C2_combustion: 3.24e-3
+  woschni_polytropic_gamma: 1.30
   intake_manifold_Tw_K: 350.0
   intake_manifold_h_W_m2K: 50.0
   exhaust_manifold_Tw_K: 500.0
@@ -129,6 +152,8 @@ combustion_placeholder:
   # combustion_duration_model: fixed_wiebe | hydrogen_scaled_wiebe
   # (legacy aliases: model: wiebe | flame_speed_wiebe)
   combustion_duration_model: hydrogen_scaled_wiebe
+  # combustion_zones: 2 (unburned+burned, default) | 1 (legacy well-mixed)
+  combustion_zones: 2
   wiebe_a: 5.0
   wiebe_m: 2.0
   start_of_combustion_deg: -10.0
@@ -165,6 +190,17 @@ combustion_placeholder:
   turbulence_relaxation_factor: 0.5
   turbulence_max_iterations: 20
   turbulence_convergence_tol_degCA: 0.01
+
+# Livengood–Wu end-gas autoignition overlay (does not change Wiebe burn)
+autoignition:
+  enabled: true
+  model: lookup_table   # lookup_table | douaud_eyzat
+  table_path: data/autoignition/h2_o2_ar_h2o_autoignition_delay.npz
+  integral_start: intake_valve_closure  # or spark_timing
+  out_of_range: clamp                   # or error
+  no_ignition_policy: infinite_delay    # or error
+  diagnostics: true
+  # octane_number: 90.0                 # douaud_eyzat only
 
 numerics:
   ca_step_deg: 1.0

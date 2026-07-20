@@ -1,22 +1,26 @@
 """Wiebe mass-fraction-burned closed-cycle model (IVC → EVO).
 
 Uses :class:`noble_loop.combustion.wiebe.WiebeLaw` for prescribed burned-mass
-fraction and heat release. Chemistry is not integrated — heat is deposited
-as an energy source with Cantera properties for the cylinder state.
+fraction. Default thermodynamics are **two-zone** (unburned + burned at equal
+pressure). A legacy one-zone path remains for regression.
 
-Two duration treatments are available:
+Chemistry is not kinetically integrated — burning converts a parcel of
+unburned mixture to products; chemical energy appears via Cantera
+``u(Y)`` at fixed zone internal energy (same bookkeeping as the one-zone path).
+
+Wall heat uses constant ``h`` or a Woschni correlation
+(:class:`noble_loop.heat_transfer.CylinderWallHeatTransfer`).
+
+Two duration treatments:
 
 - :class:`SimpleWiebeClosedCycleModel` — fixed ``duration_deg``
-- :class:`FlameSpeedWiebeClosedCycleModel` — once-per-event duration from the
-  offline H2/O2/Ar/H2O laminar flame-speed table, scaled against a gasoline–air
-  reference flame speed
-
-This is an engineering MFB model, not experimental combustion validation.
+- :class:`FlameSpeedWiebeClosedCycleModel` — once-per-event H2 flame-speed + TKE
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 
@@ -38,7 +42,8 @@ from noble_loop.combustion.stoich_burn import apply_burn_masses, masses_to_Y, st
 from noble_loop.combustion.tke_ratio import TKERatioParams
 from noble_loop.combustion.wiebe import WiebeLaw
 from noble_loop.geometry import CylinderGeometry
-from noble_loop.thermo import ThermoBackend
+from noble_loop.heat_transfer import CylinderWallHeatTransfer
+from noble_loop.thermo import ThermoBackend, ThermoState
 
 
 def _angle_relative_to_firing_tdc(theta_local_deg: float) -> float:
@@ -92,6 +97,62 @@ def estimate_fuel_mass_kg(
     return float(max(0.0, cap))
 
 
+def _merge_masses(a: dict[str, float], b: dict[str, float]) -> dict[str, float]:
+    out = {sp: float(m) for sp, m in a.items() if m > 0.0}
+    for sp, m in b.items():
+        if m > 0.0:
+            out[sp] = out.get(sp, 0.0) + float(m)
+    return {sp: m for sp, m in out.items() if m > 1e-16}
+
+
+def _equal_pressure_volumes(
+    backend: ThermoBackend,
+    *,
+    m_u: float,
+    U_u: float,
+    Y_u: dict[str, float],
+    m_b: float,
+    U_b: float,
+    Y_b: dict[str, float],
+    V_cyl: float,
+    P_guess: float,
+    T_u_guess: float,
+    T_b_guess: float,
+) -> tuple[float, float, float, ThermoState, ThermoState | None]:
+    """Find common ``P`` so ``V_u + V_b = V_cyl``. Returns ``(P, V_u, V_b, st_u, st_b)``."""
+    if m_u <= 1e-14:
+        st_b = backend.set_density_u_X(m_b / V_cyl, U_b / m_b, Y_b, basis="mass")
+        return st_b.P, 0.0, V_cyl, st_b, st_b
+    if m_b <= 1e-14:
+        st_u = backend.set_density_u_X(m_u / V_cyl, U_u / m_u, Y_u, basis="mass")
+        return st_u.P, V_cyl, 0.0, st_u, None
+
+    u_u = U_u / m_u
+    u_b = U_b / m_b
+    P_lo = max(1.0e4, 0.2 * P_guess)
+    P_hi = max(P_lo * 1.5, min(5.0e7, 5.0 * P_guess))
+    st_u = backend.set_uP_X(u_u, P_guess, Y_u, basis="mass", T_guess_K=T_u_guess)
+    st_b = backend.set_uP_X(u_b, P_guess, Y_b, basis="mass", T_guess_K=T_b_guess)
+    P = float(P_guess)
+    for _ in range(45):
+        P = float(np.sqrt(P_lo * P_hi))
+        st_u = backend.set_uP_X(u_u, P, Y_u, basis="mass", T_guess_K=st_u.T)
+        st_b = backend.set_uP_X(u_b, P, Y_b, basis="mass", T_guess_K=st_b.T)
+        V_sum = m_u / max(st_u.density, 1e-12) + m_b / max(st_b.density, 1e-12)
+        if V_sum > V_cyl:
+            P_lo = P
+        else:
+            P_hi = P
+        if abs(V_sum - V_cyl) / V_cyl < 1e-5:
+            break
+    V_u = m_u / max(st_u.density, 1e-12)
+    V_b = max(V_cyl - V_u, 0.0)
+    if V_b > 1e-12:
+        st_b = backend.set_density_u_X(m_b / V_b, u_b, Y_b, basis="mass")
+        P = 0.5 * (st_u.P + st_b.P)
+    return P, V_u, V_b, st_u, st_b
+
+
 class SimpleWiebeClosedCycleModel(ClosedCycleModel):
     """Closed-cycle compression / Wiebe burn / expansion (fixed burn duration)."""
 
@@ -113,6 +174,8 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
         ca_step_deg: float = 0.25,
         heat_transfer_coeff_W_m2K: float = 300.0,
         wall_temperature_K: float = 450.0,
+        wall_heat: CylinderWallHeatTransfer | None = None,
+        combustion_zones: Literal[1, 2] = 2,
         record_trajectory: bool = True,
         record_composition: bool = True,
     ) -> None:
@@ -132,6 +195,12 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
         self.ca_step_deg = ca_step_deg
         self.h_ht = heat_transfer_coeff_W_m2K
         self.Tw = wall_temperature_K
+        self.combustion_zones = int(combustion_zones)
+        self.wall_heat = wall_heat or CylinderWallHeatTransfer(
+            model="constant",
+            wall_temperature_K=wall_temperature_K,
+            constant_h_W_m2K=heat_transfer_coeff_W_m2K,
+        )
         self.record_trajectory = record_trajectory
         self.record_composition = record_composition
         self.last_trajectory: dict[str, list[float]] = {}
@@ -149,15 +218,27 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
         self.last_duration_correction = None
         return self.wiebe
 
+    def _ht_phase(
+        self, th_tdc: float, wiebe: WiebeLaw
+    ) -> Literal["gas_exchange", "compression", "combustion"]:
+        soc = float(wiebe.soc_deg)
+        eoc = soc + float(wiebe.duration_deg)
+        if soc <= th_tdc <= eoc:
+            return "combustion"
+        return "compression"
+
     def _event_diagnostics(self, wiebe: WiebeLaw) -> dict:
         diag: dict = {
             "model": "wiebe_mfb",
+            "zones": int(self.combustion_zones),
+            "two_zone": bool(self.combustion_zones == 2),
             "wiebe_a": wiebe.a,
             "wiebe_m": wiebe.m,
             "soc_deg": wiebe.soc_deg,
             "duration_deg": wiebe.duration_deg,
             "combustion_efficiency": wiebe.combustion_efficiency,
             "xb_final": float(wiebe.xb_at_eoc()),
+            "heat_transfer_model": self.wall_heat.model,
         }
         corr = self.last_duration_correction
         if corr is not None:
@@ -185,6 +266,277 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
         return diag
 
     def integrate(self, ivc: IVCState) -> EVOState:
+        if self.combustion_zones == 1:
+            return self._integrate_one_zone(ivc)
+        return self._integrate_two_zone(ivc)
+
+    def _integrate_two_zone(self, ivc: IVCState) -> EVOState:
+        geom = CylinderGeometry(
+            bore_m=ivc.geometry.bore_m,
+            stroke_m=ivc.geometry.stroke_m,
+            conrod_m=ivc.geometry.conrod_m,
+            compression_ratio=ivc.geometry.compression_ratio,
+        )
+        mass = float(ivc.mass_kg)
+        masses_u = {sp: float(m) for sp, m in ivc.species_masses_kg.items() if m > 0.0}
+        Y_u = masses_to_Y(masses_u)
+        U_u = float(ivc.total_internal_energy_J)
+        m_u = mass
+        masses_b: dict[str, float] = {}
+        Y_b: dict[str, float] = {}
+        U_b = 0.0
+        m_b = 0.0
+        V = float(ivc.volume_m3)
+
+        wiebe = self._resolve_wiebe_law(ivc, masses=masses_u, Y=Y_u)
+        fuel_mass = self.fuel_mass_kg
+        if fuel_mass is None:
+            fuel_mass = estimate_fuel_mass_kg(
+                trapped_mass_kg=mass,
+                Y=Y_u,
+                species_masses_kg=masses_u,
+                equivalence_ratio=self.equivalence_ratio,
+                stoichiometric_AFR=self.stoichiometric_AFR,
+                fuel_species=self.fuel_species,
+            )
+
+        self.wall_heat.set_reference(
+            P_Pa=float(ivc.pressure_Pa),
+            T_K=float(ivc.temperature_K),
+            V_m3=float(ivc.volume_m3),
+        )
+
+        omega_deg_s = ivc.engine_speed_rpm * 360.0 / 60.0
+        start = ivc.ivc_deg_local
+        end = ivc.evo_deg_local
+        if end <= start:
+            end += 720.0
+
+        theta = start
+        W_fluid = 0.0
+        Q_wall = 0.0
+        Q_comb = 0.0
+        xb_prev = 0.0
+        fuel_burned = 0.0
+        dtheta = self.ca_step_deg
+        p_max = 0.0
+        t_max = 0.0
+        t_u_max = 0.0
+        t_b_max = 0.0
+        P = float(ivc.pressure_Pa)
+        T_u = float(ivc.temperature_K)
+        T_b = float(ivc.temperature_K)
+        V_u = V
+        V_b = 0.0
+        h_last = float(self.wall_heat.constant_h_W_m2K)
+
+        traj: dict[str, list[float]] = {
+            "theta_local": [],
+            "theta_path": [],
+            "theta_tdc": [],
+            "P": [],
+            "T": [],
+            "T_u": [],
+            "T_b": [],
+            "V": [],
+            "V_u": [],
+            "V_b": [],
+            "mass": [],
+            "m_u": [],
+            "m_b": [],
+            "xb": [],
+            "dxb_dtheta": [],
+            "dQ_comb_J": [],
+            "dQ_dtheta_J_per_deg": [],
+            "h_W_m2K": [],
+            "Q_dot_wall_W": [],
+            "Q_wall_J": [],
+            "Y": [],
+            "Y_u": [],
+            "Y_b": [],
+        }
+
+        while theta < end - 1e-12:
+            step = min(dtheta, end - theta)
+            V_old = float(geom.volume(theta % 720.0)) if abs(theta - start) > 1e-12 else V
+            V_new = float(geom.volume((theta + step) % 720.0))
+            dt = step / omega_deg_s
+
+            if m_b <= 1e-14:
+                st_u = self.backend.set_density_u_X(m_u / V_old, U_u / m_u, Y_u, basis="mass")
+                P, T_u, T_b = st_u.P, st_u.T, st_u.T
+                V_u, V_b = V_old, 0.0
+            elif m_u <= 1e-14:
+                st_b = self.backend.set_density_u_X(m_b / V_old, U_b / m_b, Y_b, basis="mass")
+                P, T_u, T_b = st_b.P, st_b.T, st_b.T
+                V_u, V_b = 0.0, V_old
+            else:
+                P, V_u, V_b, st_u, st_b = _equal_pressure_volumes(
+                    self.backend,
+                    m_u=m_u,
+                    U_u=U_u,
+                    Y_u=Y_u,
+                    m_b=m_b,
+                    U_b=U_b,
+                    Y_b=Y_b,
+                    V_cyl=V_old,
+                    P_guess=P,
+                    T_u_guess=T_u,
+                    T_b_guess=T_b,
+                )
+                T_u = st_u.T
+                T_b = st_b.T if st_b is not None else T_u
+
+            p_max = max(p_max, P)
+            t_u_max = max(t_u_max, T_u)
+            t_b_max = max(t_b_max, T_b)
+            T_bulk = (m_u * T_u + m_b * T_b) / max(m_u + m_b, 1e-15)
+            t_max = max(t_max, T_bulk, T_b)
+
+            th_mid = _angle_relative_to_firing_tdc(theta + 0.5 * step)
+            phase = self._ht_phase(th_mid, wiebe)
+            Q_dot_tot, h_last, A_w = self.wall_heat.wall_heat_rate_W(
+                geom=geom,
+                speed_rpm=ivc.engine_speed_rpm,
+                P_Pa=P,
+                T_K=T_bulk,
+                V_m3=V_old,
+                phase=phase,
+            )
+            Tw = self.wall_heat.wall_temperature_K
+            if V_old > 1e-15:
+                Q_dot_u = h_last * A_w * (V_u / V_old) * (Tw - T_u)
+                Q_dot_b = h_last * A_w * (V_b / V_old) * (Tw - T_b)
+            else:
+                Q_dot_u = Q_dot_tot
+                Q_dot_b = 0.0
+
+            xb = float(wiebe.mass_fraction_burned(th_mid))
+            dxb_dtheta = float(wiebe.burn_rate_per_deg(th_mid))
+            dxb = max(0.0, xb - xb_prev)
+            xb_prev = xb
+
+            dm_fuel_target = float(fuel_mass) * dxb
+            dm_fuel_actual = 0.0
+            dQ_book = 0.0
+            if dm_fuel_target > 1e-16 and m_u > 1e-14:
+                y_fuel = float(Y_u.get(self.fuel_species, 0.0))
+                if y_fuel > 1e-15:
+                    dm_parcel = min(dm_fuel_target / y_fuel, 0.999 * m_u)
+                    u_u = U_u / m_u
+                    parcel = {
+                        sp: float(masses_u.get(sp, 0.0)) / m_u * dm_parcel for sp in masses_u
+                    }
+                    fuel_in_parcel = float(parcel.get(self.fuel_species, 0.0))
+                    parcel_before = dict(parcel)
+                    parcel = apply_burn_masses(
+                        parcel,
+                        fuel_species=self.fuel_species,
+                        fuel_burned_kg=fuel_in_parcel,
+                    )
+                    dm_fuel_actual = max(
+                        0.0,
+                        parcel_before.get(self.fuel_species, 0.0)
+                        - parcel.get(self.fuel_species, 0.0),
+                    )
+                    for sp, m_sp in parcel_before.items():
+                        masses_u[sp] = max(0.0, float(masses_u.get(sp, 0.0)) - m_sp)
+                    masses_u = {sp: m for sp, m in masses_u.items() if m > 1e-16}
+                    m_u = max(0.0, m_u - dm_parcel)
+                    U_u = u_u * m_u
+                    Y_u = masses_to_Y(masses_u) if m_u > 1e-14 else {}
+                    for sp, m_sp in parcel.items():
+                        masses_b[sp] = float(masses_b.get(sp, 0.0)) + float(m_sp)
+                    masses_b = {sp: m for sp, m in masses_b.items() if m > 1e-16}
+                    m_b += dm_parcel
+                    U_b += u_u * dm_parcel
+                    Y_b = masses_to_Y(masses_b)
+                    fuel_burned += dm_fuel_actual
+                    dQ_book = wiebe.combustion_efficiency * dm_fuel_actual * self.LHV
+                    Q_comb += dQ_book
+
+            dV = V_new - V_old
+            frac_u = V_u / V_old if V_old > 1e-15 else 1.0
+            frac_b = V_b / V_old if V_old > 1e-15 else 0.0
+            if m_u > 1e-14:
+                U_u += -P * frac_u * dV + Q_dot_u * dt
+            if m_b > 1e-14:
+                U_b += -P * frac_b * dV + Q_dot_b * dt
+            elif m_u > 1e-14:
+                U_u += -P * (1.0 - frac_u) * dV + Q_dot_b * dt
+
+            V = V_new
+            W_fluid += -P * dV
+            Q_wall += (Q_dot_u + Q_dot_b) * dt
+            Q_dot_wall = float(Q_dot_u + Q_dot_b)
+
+            if self.record_trajectory:
+                traj["theta_local"].append(theta % 720.0)
+                traj["theta_path"].append(theta)
+                traj["theta_tdc"].append(th_mid)
+                traj["P"].append(P)
+                traj["T"].append(T_bulk)
+                traj["T_u"].append(T_u)
+                traj["T_b"].append(T_b)
+                traj["V"].append(V_old)
+                traj["V_u"].append(V_u)
+                traj["V_b"].append(V_b)
+                traj["mass"].append(mass)
+                traj["m_u"].append(m_u)
+                traj["m_b"].append(m_b)
+                traj["xb"].append(xb)
+                traj["dxb_dtheta"].append(dxb_dtheta)
+                traj["dQ_comb_J"].append(dQ_book)
+                traj["dQ_dtheta_J_per_deg"].append(
+                    (dQ_book / step) if step > 0.0 else 0.0
+                )
+                traj["h_W_m2K"].append(h_last)
+                traj["Q_dot_wall_W"].append(Q_dot_wall)
+                traj["Q_wall_J"].append(Q_wall)
+                if self.record_composition:
+                    traj["Y"].append(masses_to_Y(_merge_masses(masses_u, masses_b)))
+                    traj["Y_u"].append(dict(Y_u))
+                    traj["Y_b"].append(dict(Y_b))
+
+            theta += step
+
+        masses = _merge_masses(masses_u, masses_b)
+        U = U_u + U_b
+        Y = masses_to_Y(masses)
+        fuel_burned = min(fuel_burned, float(fuel_mass) + 1e-15)
+        st = self.backend.set_density_u_X(mass / V, U / mass, Y, basis="mass")
+        self.last_trajectory = traj
+
+        diag = self._event_diagnostics(wiebe)
+        diag.update(
+            {
+                "Q_comb_J": Q_comb,
+                "fuel_mass_kg": fuel_mass,
+                "fuel_species": self.fuel_species,
+                "P_max_Pa": p_max,
+                "T_max_K": t_max,
+                "T_u_max_K": t_u_max,
+                "T_b_max_K": t_b_max,
+                "note": (
+                    "Two-zone Wiebe: unburned/burned equal-P; stoich parcel burn; "
+                    "Q_comb is eta_c*m_fuel*LHV bookkeeping only (not double-added to U)"
+                ),
+            }
+        )
+
+        return EVOState(
+            mass_kg=mass,
+            species_masses_kg={sp: float(m) for sp, m in masses.items() if m > 0.0},
+            pressure_Pa=st.P,
+            temperature_K=st.T,
+            total_internal_energy_J=U,
+            indicated_work_J=-W_fluid,
+            wall_heat_transfer_J=Q_wall,
+            fuel_consumed_kg=fuel_burned,
+            diagnostic_limits=diag,
+        )
+
+    def _integrate_one_zone(self, ivc: IVCState) -> EVOState:
         geom = CylinderGeometry(
             bore_m=ivc.geometry.bore_m,
             stroke_m=ivc.geometry.stroke_m,
@@ -197,9 +549,7 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
         U = ivc.total_internal_energy_J
         V = ivc.volume_m3
 
-        # Once per combustion event: resolve duration (fixed or flame-speed).
         wiebe = self._resolve_wiebe_law(ivc, masses=masses, Y=Y)
-
         fuel_mass = self.fuel_mass_kg
         if fuel_mass is None:
             fuel_mass = estimate_fuel_mass_kg(
@@ -210,6 +560,12 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
                 stoichiometric_AFR=self.stoichiometric_AFR,
                 fuel_species=self.fuel_species,
             )
+
+        self.wall_heat.set_reference(
+            P_Pa=float(ivc.pressure_Pa),
+            T_K=float(ivc.temperature_K),
+            V_m3=float(ivc.volume_m3),
+        )
 
         omega_deg_s = ivc.engine_speed_rpm * 360.0 / 60.0
         start = ivc.ivc_deg_local
@@ -239,6 +595,9 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
             "dxb_dtheta": [],
             "dQ_comb_J": [],
             "dQ_dtheta_J_per_deg": [],
+            "h_W_m2K": [],
+            "Q_dot_wall_W": [],
+            "Q_wall_J": [],
             "Y": [],
         }
 
@@ -255,10 +614,17 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
             p_max = max(p_max, P)
             t_max = max(t_max, T)
 
-            wall_area = np.pi * geom.bore_m * geom.stroke_m + 2.0 * geom.piston_area_m2
-            Q_dot_w = self.h_ht * wall_area * (self.Tw - T)
-
             th_mid = _angle_relative_to_firing_tdc(theta + 0.5 * step)
+            phase = self._ht_phase(th_mid, wiebe)
+            Q_dot_w, h_now, _A = self.wall_heat.wall_heat_rate_W(
+                geom=geom,
+                speed_rpm=ivc.engine_speed_rpm,
+                P_Pa=P,
+                T_K=T,
+                V_m3=V_old,
+                phase=phase,
+            )
+
             xb = float(wiebe.mass_fraction_burned(th_mid))
             dxb_dtheta = float(wiebe.burn_rate_per_deg(th_mid))
             dxb = max(0.0, xb - xb_prev)
@@ -301,6 +667,9 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
                 traj["dQ_dtheta_J_per_deg"].append(
                     (dQ_book / step) if step > 0.0 else 0.0
                 )
+                traj["h_W_m2K"].append(h_now)
+                traj["Q_dot_wall_W"].append(float(Q_dot_w))
+                traj["Q_wall_J"].append(Q_wall)
                 if self.record_composition:
                     traj["Y"].append(dict(Y))
 
@@ -321,7 +690,7 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
                 "P_max_Pa": p_max,
                 "T_max_K": t_max,
                 "note": (
-                    "Stoich composition update releases chem energy via Cantera; "
+                    "One-zone stoich composition update releases chem energy via Cantera; "
                     "Q_comb is eta_c*m_fuel*LHV bookkeeping only (not double-added to U)"
                 ),
             }
@@ -341,20 +710,7 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
 
 
 class FlameSpeedWiebeClosedCycleModel(SimpleWiebeClosedCycleModel):
-    """Wiebe MFB with once-per-event hydrogen flame-speed + TKE duration scaling.
-
-    At IVC the trapped-charge mole fractions are mapped to table axes
-    ``(X_O2_dry, X_H2O_wet)``. Ambient H2 flame speed is looked up (not solved
-    online). Duration is then::
-
-        Δθ = Δθ_gas · (S_L,gas / S_L,H2)^α · √(k_ref / k_H2)
-
-    with fixed-point iteration because ``k_H2`` depends on the early-burn
-    effective angle. Wiebe ``a`` and ``m`` are not rescaled.
-
-    The ambient table flame speed is a composition scaling property, not the
-    in-cylinder flame speed.
-    """
+    """Wiebe MFB with once-per-event hydrogen flame-speed + TKE duration scaling."""
 
     def __init__(
         self,
@@ -474,7 +830,6 @@ class FlameSpeedWiebeClosedCycleModel(SimpleWiebeClosedCycleModel):
             self.last_duration_correction = None
             if self.fallback_to_fixed_duration:
                 self.last_gasoline_fallback = True
-                # Prominent diagnostic on the fixed Wiebe event that follows
                 self._fallback_warning = (
                     "GASOLINE FALLBACK ACTIVATED: hydrogen duration lookup/solve "
                     f"failed ({exc}). Using fixed gasoline reference Wiebe duration "
@@ -488,7 +843,6 @@ class FlameSpeedWiebeClosedCycleModel(SimpleWiebeClosedCycleModel):
         self.last_gasoline_fallback = False
         self._fallback_warning = ""
         if stoich_warn:
-            # Preserve immutability of diagnostics dataclass via replace-like copy
             from dataclasses import replace
 
             msgs = list(diag.warning_messages) + [stoich_warn]
@@ -496,7 +850,6 @@ class FlameSpeedWiebeClosedCycleModel(SimpleWiebeClosedCycleModel):
 
         self._lookup_count += 1
         self.last_hydrogen_duration = diag
-        # Populate legacy correction field for older diagnostics readers
         self.last_duration_correction = WiebeDurationCorrectionResult(
             gasoline_reference_laminar_flame_speed_m_per_s=(
                 diag.gasoline_reference_laminar_flame_speed_m_per_s

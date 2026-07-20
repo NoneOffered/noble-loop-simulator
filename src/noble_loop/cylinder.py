@@ -23,17 +23,22 @@ class Cylinder:
     phase_deg: float
     closed_pending: object | None = None
     closed_trajectory: dict[str, list[float]] | None = None
+    last_autoignition: object | None = None
     ivc_latched: bool = False
     evo_applied: bool = False
     indicated_work_closed_J: float = 0.0
     fuel_consumed_kg: float = 0.0
     heat_release_J: float = 0.0
+    # Closed-cycle wall heat into the gas [J] (Woschni); negative ⇒ heat loss from charge
+    wall_heat_into_gas_J: float = 0.0
     history: dict[str, list[float]] = field(
         default_factory=lambda: {
             "theta_global": [],
             "theta_local": [],
             "P": [],
             "T": [],
+            "T_u": [],
+            "T_b": [],
             "mass": [],
             "V": [],
             "mdot_int": [],
@@ -66,12 +71,13 @@ class Cylinder:
     ) -> None:
         st = self.cv.state
         P, T, mass, V = st.P, st.T, self.cv.mass_kg, self.cv.volume_m3
+        T_u, T_b = T, T
         Y_src = dict(self.cv.Y) if record_species else {}
         # During IVC→EVO, prefer closed-cycle trajectory (includes Wiebe burn).
         if self.ivc_latched and self.closed_trajectory and ivc_deg is not None and evo_deg is not None:
             hit = _sample_closed_trajectory(self.closed_trajectory, theta_l, ivc_deg, evo_deg)
             if hit is not None:
-                P, T, V, Y_hit = hit
+                P, T, V, Y_hit, T_u, T_b = hit
                 if record_species and Y_hit:
                     Y_src = dict(Y_hit)
                 if self.closed_trajectory.get("mass"):
@@ -80,6 +86,8 @@ class Cylinder:
         self.history["theta_local"].append(theta_l)
         self.history["P"].append(P)
         self.history["T"].append(T)
+        self.history["T_u"].append(T_u)
+        self.history["T_b"].append(T_b)
         self.history["mass"].append(mass)
         self.history["V"].append(V)
         self.history["mdot_int"].append(mdot_i)
@@ -106,8 +114,8 @@ def _sample_closed_trajectory(
     local_deg: float,
     ivc_deg: float,
     evo_deg: float,
-) -> tuple[float, float, float, dict[str, float] | None] | None:
-    """Interpolate P, T, V (and Y) on the unwrapped IVC→EVO path."""
+) -> tuple[float, float, float, dict[str, float] | None, float, float] | None:
+    """Interpolate P, T, V, T_u, T_b (and Y) on the unwrapped IVC→EVO path."""
     path = traj.get("theta_path")
     if not path or "P" not in traj or "T" not in traj:
         return None
@@ -130,6 +138,14 @@ def _sample_closed_trajectory(
         V = float(np.interp(query, th_path, np.asarray(traj["V"], dtype=float)))
     else:
         V = float("nan")
+    if "T_u" in traj and traj["T_u"]:
+        T_u = float(np.interp(query, th_path, np.asarray(traj["T_u"], dtype=float)))
+    else:
+        T_u = T
+    if "T_b" in traj and traj["T_b"]:
+        T_b = float(np.interp(query, th_path, np.asarray(traj["T_b"], dtype=float)))
+    else:
+        T_b = T
     Y_hit: dict[str, float] | None = None
     y_list = traj.get("Y")
     if y_list:
@@ -138,7 +154,7 @@ def _sample_closed_trajectory(
         raw = y_list[idx]
         if isinstance(raw, dict):
             Y_hit = {sp: float(v) for sp, v in raw.items()}
-    return P, T, V, Y_hit
+    return P, T, V, Y_hit, T_u, T_b
 
 
 def make_cylinder(
@@ -153,6 +169,10 @@ def make_cylinder(
     *,
     wall_temperature_K: float = 450.0,
     heat_transfer_coeff_W_m2K: float = 200.0,
+    ht_model: str = "constant",
+    ht_speed_rpm: float = 0.0,
+    ht_woschni_C1_ge: float = 6.18,
+    ht_woschni_gamma: float = 1.30,
 ) -> Cylinder:
     V = float(geometry.volume(0.0))
     wall_area = float(
@@ -169,6 +189,16 @@ def make_cylinder(
         wall_area_m2=wall_area,
         wall_temperature_K=wall_temperature_K,
         heat_transfer_coeff_W_m2K=heat_transfer_coeff_W_m2K,
+        ht_model=ht_model,
+        ht_bore_m=float(geometry.bore_m),
+        ht_stroke_m=float(geometry.stroke_m),
+        ht_displacement_m3=float(geometry.displacement_m3),
+        ht_speed_rpm=float(ht_speed_rpm),
+        ht_woschni_C1_ge=float(ht_woschni_C1_ge),
+        ht_woschni_gamma=float(ht_woschni_gamma),
+        ht_ref_P_Pa=float(P),
+        ht_ref_T_K=float(T),
+        ht_ref_V_m3=float(V),
     )
     return Cylinder(
         cylinder_id=cylinder_id,

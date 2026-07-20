@@ -1,0 +1,1014 @@
+%% =============================================================================
+%% Manuscript: Zero-dimensional modelling of a closed-loop argon–hydrogen–
+%%             oxygen noble-gas engine with condensate recycle
+%%
+%% Target venues (illustrative): International Journal of Engine Research,
+%% Applied Energy, Energy Conversion and Management, Int. J. Hydrogen Energy.
+%%
+%% Compile with:
+%%   pdflatex noble_loop_model
+%%   bibtex   noble_loop_model
+%%   pdflatex noble_loop_model
+%%   pdflatex noble_loop_model
+%%
+%% Or: latexmk -pdf noble_loop_model.tex
+%% =============================================================================
+\documentclass[11pt,a4paper]{article}
+
+%% ---- Encoding / fonts -------------------------------------------------------
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+
+%% ---- Layout -----------------------------------------------------------------
+\usepackage[margin=25mm]{geometry}
+\usepackage{setspace}
+\onehalfspacing
+\setlength{\parskip}{0.35em}
+\setlength{\parindent}{1.2em}
+
+%% ---- Maths / graphics / tables ---------------------------------------------
+\usepackage{amsmath,amssymb,amsfonts,bm}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,fit}
+
+%% ---- Captions / floats ------------------------------------------------------
+\usepackage{caption}
+\usepackage{subcaption}
+\captionsetup{font=small,labelfont=bf}
+
+%% ---- Citations / hyperlinks -------------------------------------------------
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+
+%% ---- Theorem-like environments ---------------------------------------------
+\usepackage{amsthm}
+\newtheorem{assumption}{Assumption}
+\newtheorem{definition}{Definition}
+
+%% ---- Title block ------------------------------------------------------------
+\title{%
+  A zero-dimensional thermo-fluid model of a closed-loop\\
+  argon--hydrogen--oxygen ``noble loop'' reciprocating engine\\
+  with condensate recycle and prescribed-Wiebe combustion%
+}
+
+\author{%
+  % Replace with author list / affiliations before submission
+  Author Name\textsuperscript{1}%
+  \thanks{Corresponding author. E-mail: author@institution.edu.}%
+  \\[0.6em]
+  \small\textsuperscript{1}Department / Institution, Address, Country
+}
+
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A closed thermodynamic cycle that replaces nitrogen-diluted air with an argon
+bath and stoichiometric hydrogen--oxygen reactants---often termed a
+\textit{noble loop} or argon power cycle---offers a route to elevated thermal
+efficiency and near-zero nitrogen-oxide emissions while retaining reciprocating
+machinery. Quantitative assessment of such systems requires a plant-level model
+that couples multi-cylinder gas exchange, water knockout, reactant top-up, and
+closed-period combustion under a consistent thermodynamic state representation.
+This paper presents a complete zero-dimensional formulation of that coupled
+system. The architecture comprises an intake manifold, four phased cylinders, an
+exhaust manifold, and a condenser control volume in a sealed recycle path with
+no ambient reservoirs. Compressible valve and orifice flows follow isentropic
+nozzle relations; duct inertia is represented by lumped runners; mixture
+properties are obtained from an ideal-gas Cantera backend with a validated
+H$_2$/O$_2$/Ar mechanism. Combustion during the intake-valve-closed to
+exhaust-valve-open interval is modelled by a single-Wiebe mass-fraction-burned
+law whose duration is scaled from an offline laminar flame-speed table and a
+relative turbulent kinetic energy profile. Chemical energy release enters the
+internal-energy balance solely through stoichiometric composition updates and
+the equation of state, avoiding double-counting of lower-heating-value heat
+addition. The gas-exchange ordinary differential equations are integrated with a
+fixed-step Runge--Kutta scheme in crank angle, with explicit handover of trapped
+states at valve events. Analytical nozzle benchmarks, species mass conservation
+on the closed loop, and cycle-to-cycle residual monitoring verify the numerical
+implementation. The model is intended as a transparent, publication-grade
+reference for parametric studies of noble-loop engines; it is not a substitute
+for experimental validation of indicated performance.
+\end{abstract}
+
+\noindent\textbf{Keywords:}
+noble-gas engine; argon power cycle; hydrogen combustion; closed-loop recycle;
+zero-dimensional modelling; Wiebe function; Cantera; gas exchange
+
+\tableofcontents
+\newpage
+
+%% =============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Hydrogen-fuelled reciprocating engines remain an active research theme because
+they can deliver high specific power with carbon-free reactants when oxygen is
+supplied independently of air~\citep{Verhelst2014,White2006,Das1990}. When the inert
+bath is argon rather than nitrogen, the ratio of specific heats of the working
+fluid increases, raising the theoretical Otto efficiency for a given compression
+ratio and suppressing thermal NO$_x$ formation associated with N$_2$
+oxidation~\citep{Killingsworth2011,Kuroki2010,Wang2023APCReview}. In a fully closed
+\textit{noble loop}, combustion products are not rejected to the atmosphere:
+water is condensed and removed, argon is retained, and stoichiometric H$_2$ and
+O$_2$ are reinjected to replace the condensed mass. The resulting plant is a
+sealed thermo-chemical network whose steady operation hinges on simultaneous
+satisfaction of mass, energy, and composition balances around the engine and
+condenser.
+
+A substantial experimental and theoretical literature now exists on argon power
+cycle (APC) engines, hydrogen combustion modelling, and gas-exchange simulation;
+Section~\ref{sec:litreview} reviews that body of work in detail. What remains
+scarce is a fully specified, numerically closed zero-dimensional (0-D) plant
+model that (i)~treats multi-cylinder gas exchange without ambient boundary
+reservoirs, (ii)~couples a condenser knockout to reactant injection under
+stoichiometric closure, and (iii)~hands cylinder states to a closed-period
+combustion model with thermodynamically consistent energy accounting. Filling
+that gap is the purpose of the present work.
+
+The contributions of this paper are fourfold.
+\begin{enumerate}
+  \item A control-volume formulation of a four-cylinder noble-loop engine with
+        intake manifold (IM), exhaust manifold (EM), condenser (CD), and recycle
+        orifice, including continuous H$_2$/O$_2$ injection and perfect-dryer
+        condensation.
+  \item Governing equations for open and closed periods, valve lift and
+        compressible orifice flow, lumped runner momentum, and Newton wall heat
+        transfer, all in SI units with an explicit crank-angle convention.
+  \item A closed-cycle Wiebe combustion model with hydrogen burn-duration
+        scaling from laminar flame speed and relative turbulence, and with
+        chemical energy realised through Cantera internal energy after
+        stoichiometric species updates rather than as an exogenous heat source.
+  \item A numerical method and verification strategy---analytical nozzle checks,
+        loop mass balances, and cycle residuals---that makes the model suitable
+        as a reproducible reference implementation.
+\end{enumerate}
+
+The remainder of the paper is organised as follows.
+Section~\ref{sec:litreview} reviews related research.
+Section~\ref{sec:architecture} defines the plant architecture and modelling
+assumptions.
+Section~\ref{sec:formulation} derives the governing equations.
+Section~\ref{sec:combustion} details combustion and duration scaling.
+Section~\ref{sec:numerics} describes the numerical scheme and handover.
+Section~\ref{sec:verification} summarises verification.
+Section~\ref{sec:discussion} discusses limitations and intended use.
+Section~\ref{sec:conclusions} concludes.
+
+%% =============================================================================
+\section{Literature review}
+\label{sec:litreview}
+
+This section situates the noble-loop formulation within four intersecting
+research strands: (i)~hydrogen reciprocating engines; (ii)~argon / noble-gas
+power cycles and their experimental realisation; (iii)~knock mitigation and
+closed-loop recycle hardware; and (iv)~thermo-fluid modelling hierarchies from
+0-D Wiebe closures to one-dimensional gas dynamics and detailed kinetics. The
+review closes by stating the modelling gap addressed here.
+
+\subsection{Hydrogen as a reciprocating-engine fuel}
+\label{sec:lit-h2}
+
+Hydrogen has long been recognised as a high-flame-speed, wide-flammability,
+carbon-free fuel for spark-ignition and dual-fuel engines~\citep{Das1990,White2006}.
+Comprehensive surveys by Verhelst and Wallner~\citep{Verhelst2014} and subsequent
+updates~\citep{Verhelst2012Update} document the combustion, mixture-preparation and
+abnormal-combustion challenges of H$_2$ ICEs: rapid heat release, high wall-heat
+flux, backfire risk with port injection, and a strong sensitivity of NO$_x$ to
+equivalence ratio when air is the oxidizer. Early optimisation studies
+emphasised lean operation and ignition timing as primary levers for efficiency
+and emissions~\citep{VerhelstSierens2001,Shudo2001}. Industrial demonstrators such
+as the Ford P2000 programme illustrated packaging and control issues for
+vehicle-scale H$_2$ SI engines~\citep{Tang2019H2ICE}.
+
+From a modelling perspective, hydrogen SI engines have been treated with the
+full hierarchy of approaches: single-zone thermodynamic models with empirical
+burn laws, quasi-dimensional turbulent flame-speed models, and three-dimensional
+CFD with reduced or tabulated chemistry~\citep{Verhelst2005Flame,Knop2008,Oliveira2025H2Review}.
+Quasi-dimensional models that transport a flame kernel and consume mixture at a
+turbulent burning velocity remain attractive for calibration against pressure
+traces, whereas CFD is preferred when mixture stratification from direct
+injection must be resolved~\citep{Knop2008,Maio2025LES}. The present work remains
+at the plant-level 0-D end of this hierarchy, but inherits hydrogen-specific
+burn-duration scaling ideas from laminar flame-speed data
+(Section~\ref{sec:duration}).
+
+\subsection{Origin and thermodynamics of the argon power cycle}
+\label{sec:lit-apc-concept}
+
+Ideal Otto-cycle efficiency increases monotonically with the ratio of specific
+heats $\gamma$ at fixed compression ratio. Monatomic argon ($\gamma\approx 1.67$)
+therefore offers a thermodynamically motivated replacement for diatomic nitrogen
+in air ($\gamma\approx 1.40$). Laumann and Reynolds patented a hydrogen-fuelled
+engine that uses an inert noble-gas bath, condenses water from the exhaust, and
+recycles the inert gas in a closed loop~\citep{Laumann1978}---the conceptual
+ancestor of both ``argon power cycle'' and ``noble loop'' terminology. Shortly
+thereafter, de~Boer and Hulet demonstrated a hydrogen--oxygen--noble-gas engine
+experimentally and confirmed efficiency gains at high noble-gas mole fractions,
+while also identifying knock as the principal barrier to high compression
+ratios~\citep{DeBoer1980}. Ikegami and co-workers pursued compression-ignition
+operation with monoatomic dilution, reporting stable CI behaviour together with
+elevated cycle temperatures, pressures, and consequently larger heat-transfer and
+friction losses~\citep{Ikegami1980}.
+
+Modern APC reviews synthesise these foundations and frame APC as a route toward
+the thermodynamic efficiency limit of reciprocating
+machinery~\citep{Wang2023APCReview,DibbleIronFuelCell}. Variable-$\gamma$ Otto /
+Miller analyses that include composition change and chemical equilibrium
+(sometimes termed VKO/VKM) predict APC thermodynamic-efficiency ceilings of
+order 70\% under representative argon ratios and compression ratios, compared
+with substantially lower ceilings for air-breathing hydrogen engines at the same
+geometric compression ratio~\citep{Wang2023APCReview,Wang2023Boundary}. Johansson-style
+decomposition of brake efficiency into combustion, thermodynamic, gas-exchange
+and mechanical factors~\citep{Johansson2016Efficiency} is frequently used in this
+literature to show that APC gains appear primarily in the thermodynamic factor,
+while heat transfer and mechanical losses can offset much of the brake-level
+benefit if not managed~\citep{Ikegami1980,Killingsworth2011,Liu2020Heat}.
+
+\subsection{Experimental argon power cycle programmes}
+\label{sec:lit-apc-exp}
+
+\textbf{Lawrence Livermore / UC programmes.}
+Killingsworth, Dibble and collaborators operated stoichiometric H$_2$/O$_2$/Ar
+mixtures in a variable-compression-ratio CFR engine and reported indicated
+thermal efficiencies exceeding those of lean hydrogen--air operation at matched
+low loads, with a knock-limited optimum near compression ratio
+5.5~\citep{Killingsworth2011,Killingsworth2010Knock}. Their companion knock study
+emphasised that APC knock occurs at lower pressures but higher temperatures than
+conventional gasoline knock, and that auto-ignition can precede spark at elevated
+compression ratios~\citep{Killingsworth2010Knock}. Three-zone thermodynamic
+post-processing was used to argue that part of the APC efficiency benefit at low
+compression ratio arises because a larger fraction of the charge resides in the
+adiabatic core rather than in cold crevices and boundary layers~\citep{Killingsworth2011}.
+
+\textbf{Toyota closed-loop demonstration.}
+Kuroki et al.\ implemented a vehicle-relevant APC layout with a condenser-based
+argon recycle path and demonstrated closed-loop operation for tens of
+minutes~\citep{Kuroki2010}. Combustion efficiency approached unity under lean
+conditions ($\lambda>1.2$), but abnormal combustion constrained geometric
+compression ratio, and accumulation of CO$_2$ from lubricant oxidation highlighted
+the need for impurity management beyond simple water knockout.
+
+\textbf{Tongji University and related prototypes.}
+A sustained experimental programme has explored SI APC hydrogen engines with
+port and direct injection, water injection, intake boosting and alternative
+fuels~\citep{Deng2017APC,Jin2021WaterDI,Jin2023WaterKnock,Wang2023Boundary,Wang2023APCReview}.
+Without dedicated knock control, SI hydrogen APC engines are typically limited to
+compression ratios below $\approx 10$, with early CFR optima near 5.5--7
+~\citep{DeBoer1980,Killingsworth2011}. Water port injection has enabled knock-free
+operation at compression ratio 9.6 with only modest indicated-efficiency
+penalties relative to the knocking baseline~\citep{Jin2023WaterKnock}. Combined
+hydrogen direct injection, boost and port water injection has pushed gross
+indicated thermal efficiency above 59\% in reported boundary-expansion
+studies~\citep{Wang2023Boundary}. Parallel work with methane and other
+knock-resistant fuels trades some APC thermodynamic benefit for easier ignition
+control, at the cost of carbon-bearing products that complicate argon
+purification~\citep{Shi2019CH4APC,Wang2023APCReview}. Direct-injection APC builds
+have reported indicated efficiencies approaching 55\% at high compression
+ratio~\citep{Cech2021DI}. Optical and LES studies of H$_2$ jets in Ar--O$_2$
+atmospheres further show that APC compression temperatures are markedly higher
+than in air, promoting pre-ignition and extremely rapid early heat
+release~\citep{Maio2025LES}.
+
+\subsection{Knock mitigation, water management and recycle hardware}
+\label{sec:lit-knock-recycle}
+
+APC knock-mitigation strategies reviewed by Wang et al.~\citep{Wang2023APCReview}
+include increasing argon dilution, lean operation, intake cooling, substitution
+of CH$_4$ or NH$_3$ for H$_2$, homogeneous-charge or spark-assisted compression
+ignition concepts, and water injection (port or direct). Water addition lengthens
+ignition delay and reduces peak temperature, but also lowers the working-fluid
+$\gamma$ and therefore the thermodynamic-efficiency ceiling; four-quadrant maps
+of efficiency change versus ignition-delay change are used to visualise that
+trade-off~\citep{Wang2023APCReview}. From a plant perspective, water is
+simultaneously a knock suppressant, a combustion product, and the species that
+must be removed to close the argon loop. Kuroki's condenser-centred recycle
+system is the clearest published hardware precedent for the knockout path
+adopted in the present model~\citep{Kuroki2010}. Longer-term industrialisation
+discussions emphasise multi-component membrane separation to reject CO$_2$ and
+other impurities that accumulate from lubricant combustion or non-hydrogen
+fuels~\citep{Wang2023APCReview,AguirreAPC}. The perfect-dryer condenser in
+Section~\ref{sec:condense} is an idealised limit of Kuroki-type knockout: it
+enforces species closure for computational studies while deferring detailed
+condenser heat-exchanger and membrane design.
+
+\subsection{Zero-dimensional and quasi-dimensional combustion modelling}
+\label{sec:lit-0d}
+
+Single-zone thermodynamic engine models remain the workhorses of parametric
+design because they couple naturally to gas-exchange networks and execute in
+seconds per cycle~\citep{Heywood1988,FergusonKirkpatrick2015}. Combustion closure
+is commonly supplied by the Wiebe mass-fraction-burned
+function~\citep{Wiebe1956,Ghojel2010}, optionally with regression models that map
+Wiebe parameters to speed, load, equivalence ratio and laminar flame
+speed~\citep{Giglio2020Wiebe}. For hydrogen and hydrogen blends, single- and
+double-Wiebe forms have been calibrated against measured heat-release
+rates~\citep{Yildiz2017Wiebe,Zambalov2025WiebeH2}, and a recent review finds that
+roughly half of published 0-D H$_2$ SI models still use Wiebe-type MFB laws, with
+most of the remainder adopting turbulent flame-speed / fractal
+formulations~\citep{Oliveira2025H2Review}. Wall heat transfer in these models is
+dominated by Woschni, Annand or Hohenberg correlations~\citep{Woschni1967,Annand1963,Hohenberg1979};
+the same review notes Woschni's prevalence despite arguments that hydrogen's heat
+flux may be better captured by alternative correlations. Multi-zone
+extensions improve crevice and boundary-layer accounting at moderate extra
+cost~\citep{Rakopoulos2010,Killingsworth2011}.
+
+The combustion sub-model in the present paper follows the Wiebe tradition but
+differs in two respects emphasised by closed-loop APC operation: burn duration
+is scaled from an offline H$_2$/O$_2$/Ar/H$_2$O laminar flame-speed
+table~\citep{Wang2022} rather than held fixed, and chemical energy enters the
+energy equation through stoichiometric composition updates evaluated with a
+Cantera backend~\citep{Goodwin2022,Burke2012}, not as an additional LHV source term.
+That energy-accounting choice is especially important when condensate and
+reactant streams must close a sealed mass balance.
+
+\subsection{Gas-exchange modelling: from orifices to wave action}
+\label{sec:lit-gasx}
+
+Breathing predictions span a spectrum from algebraic volumetric-efficiency maps,
+through 0-D manifold filling-and-emptying models with quasi-steady valve orifices,
+to one-dimensional unsteady gas-dynamic treatments of ducts based on the method
+of characteristics or modern finite-volume schemes~\citep{Benson1982,Winterbone2000,Galindo2008OpenWAM}.
+Commercial and research 1-D codes remain the industry standard when acoustic
+tuning, turbocharger matching or high-speed volumetric efficiency must be
+predicted accurately~\citep{Winterbone2000,Onorati2021}. Valve boundary conditions
+and junction models are still active research topics because they dominate
+accuracy at pipe ends~\citep{Benson1982,Winterbone2000}. The noble-loop model
+adopted here uses NASA isentropic orifice relations~\citep{NASAGlennFlow} for
+valves and recycle ports, 0-D manifolds, and lumped runner inertance with Darcy
+friction~\citep{Haaland1983}---a filling-and-emptying description appropriate for
+sealed-loop mass accounting and moderate speeds, but not a substitute for wave
+action when runner acoustics matter. The IVC/EVO split between gas exchange and
+closed-cycle combustion mirrors the architecture of many industrial toolchains,
+in which a detailed cylinder model is embedded in a network of ducts and
+volumes.
+
+\subsection{Chemical kinetics and flame-speed data for H$_2$/O$_2$/Ar}
+\label{sec:lit-kinetics}
+
+Reliable thermodynamic and kinetic property evaluation for hydrogen--oxygen
+systems with argon dilution rests on mechanisms such as Burke et
+al.~\citep{Burke2012}, which underpin the Cantera backend used here. Laminar flame
+speeds of H$_2$/O$_2$/Ar and H$_2$/O$_2$/N$_2$ mixtures, including steam dilution,
+have been measured and correlated for propulsion and engine-relevant
+compositions~\citep{Wang2022}. Those data justify composition-based duration
+scaling in engineering MFB models, while reminding the modeller that table
+conditions (often near ambient temperature and pressure) differ from
+in-cylinder thermodynamic states. High-fidelity LES of hydrogen DI into Ar--O$_2$
+chambers~\citep{Maio2025LES} illustrates the next modelling tier when injection
+and ignition must be resolved spatially---outside the scope of the present plant
+model, but relevant to future closed-cycle adapters.
+
+\subsection{Research gap and positioning of the present work}
+\label{sec:lit-gap}
+
+Across the literature surveyed above, experimental APC research has established
+the thermodynamic opportunity, the knock constraint, and the feasibility of
+condenser-based argon recycle~\citep{Laumann1978,DeBoer1980,Killingsworth2011,Kuroki2010,Wang2023APCReview}.
+Theoretical cycle analyses have quantified efficiency ceilings and the
+trade-offs of water dilution and Miller timing~\citep{Wang2023Boundary}. Separately,
+0-D/1-D engine modelling is mature for air-breathing hydrogen engines and for
+conventional gas exchange~\citep{Oliveira2025H2Review,Winterbone2000}. What is still
+under-represented is an openly specified, multi-cylinder, fully closed 0-D plant
+model in which:
+\begin{itemize}
+  \item manifolds, cylinders and condenser form a sealed network with no ambient
+        reservoirs;
+  \item condensate removal and stoichiometric H$_2$/O$_2$ top-up are coupled in
+        the governing ODEs;
+  \item closed-period combustion uses energy-consistent Cantera accounting; and
+  \item verification rests on analytical orifice identities and loop mass
+        conservation suitable for peer review and reproduction.
+\end{itemize}
+The formulation in Sections~\ref{sec:architecture}--\ref{sec:numerics} is
+intended to fill that niche as a reference model for noble-loop parametric
+studies, complementary to---not a replacement for---the experimental APC
+literature.
+
+%% =============================================================================
+\section{Plant architecture and modelling assumptions}
+\label{sec:architecture}
+
+\subsection{System layout}
+\label{sec:layout}
+
+Figure~\ref{fig:layout} shows the noble-loop plant considered here. Four
+four-stroke cylinders are phased on a flat crank with firing order $1$--$3$--$4$--$2$
+and phases $\phi_i\in\{0^\circ,180^\circ,360^\circ,540^\circ\}$ relative to firing
+top dead centre (TDC) of cylinder~1. Intake runners connect the IM to each
+cylinder; exhaust runners connect each cylinder to the EM. Exhaust gas passes
+from the EM into the CD through an orifice; dried recycle gas returns from the
+CD to the IM through a second orifice. Stoichiometric H$_2$ and O$_2$ are
+injected into the IM. There are \emph{no} ambient intake or exhaust reservoirs:
+the working fluid is confined to the closed network.
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}[
+    font=\footnotesize,
+    box/.style={draw, rounded corners=2pt, align=center, minimum height=1.1cm,
+                minimum width=2.0cm, inner sep=4pt},
+    cyl/.style={box, minimum width=1.15cm, minimum height=0.9cm},
+    arr/.style={-{Latex}, thick},
+    lab/.style={font=\scriptsize\itshape}
+  ]
+    \node[box, fill=black!5] (im) at (0,2.2) {Intake\\manifold};
+    \node[cyl] (c1) at (-2.6,0) {Cyl~1};
+    \node[cyl] (c2) at (-0.9,0) {Cyl~2};
+    \node[cyl] (c3) at (0.8,0) {Cyl~3};
+    \node[cyl] (c4) at (2.5,0) {Cyl~4};
+    \node[box, fill=black!5] (em) at (0,-2.2) {Exhaust\\manifold};
+    \node[box, fill=black!8] (cd) at (5.2,-2.2) {Condenser};
+    \node[align=center] (inj) at (0,3.6) {H$_2$/O$_2$\\injection};
+    \draw[arr] (inj) -- (im);
+    \draw[arr] (im) -- ++(0,-0.55) -| (c1);
+    \draw[arr] (im) -- ++(0,-0.55) -| (c2);
+    \draw[arr] (im) -- ++(0,-0.55) -| (c3);
+    \draw[arr] (im) -- ++(0,-0.55) -| (c4);
+    \draw[arr] (c1) |- ([xshift=-8pt]em.north);
+    \draw[arr] (c2) -- (em);
+    \draw[arr] (c3) -- (em);
+    \draw[arr] (c4) |- ([xshift=8pt]em.north);
+    \draw[arr] (em) -- (cd);
+    \draw[arr] (cd.north) -- ++(0,2.6) -| node[pos=0.25,above,lab]{recycle} (im);
+    \node[lab, below=2pt of cd] {H$_2$O knockout};
+  \end{tikzpicture}
+  \caption{Schematic of the closed noble-loop architecture. Gas exchange couples
+  the intake manifold, cylinders, exhaust manifold and condenser; condensate is
+  removed in the condenser and stoichiometric reactants are topped up in the
+  intake manifold.}
+  \label{fig:layout}
+\end{figure}
+
+\subsection{Split-domain solution strategy}
+\label{sec:split}
+
+Each cylinder alternates between an \emph{open} (gas-exchange) period, when at
+least one valve communicates with a manifold, and a \emph{closed} period between
+intake valve closing (IVC) and exhaust valve opening (EVO). During gas exchange
+the IM, EM, CD and all open cylinders form a coupled ordinary differential
+equation (ODE) system. During the closed period the cylinder is integrated by a
+separate closed-cycle adapter that returns the state at EVO; the gas-exchange
+integrator does not advance piston work on a latched closed cylinder. This split
+mirrors industrial practice in which a high-fidelity closed-cycle combustion
+solver may later replace the present Wiebe adapter without altering the
+gas-exchange assembly.
+
+\subsection{Principal assumptions}
+\label{sec:assumptions}
+
+\begin{assumption}[Well-mixed control volumes]
+Each manifold, the condenser and each open cylinder is spatially uniform
+(0-D). Spatial wave dynamics in ducts are not resolved; runners are represented
+by a lumped inertance with friction and minor loss.
+\end{assumption}
+
+\begin{assumption}[Ideal-gas thermo-chemistry]
+Mixture thermodynamic properties follow an ideal-gas equation of state with
+NASA-polynomial species data evaluated through Cantera~\citep{Goodwin2022}
+using the Burke H$_2$/O$_2$/Ar mechanism~\citep{Burke2012}.
+\end{assumption}
+
+\begin{assumption}[Isentropic orifice gas exchange]
+Valve and recycle flows obey quasi-steady isentropic nozzle relations with a
+constant discharge coefficient. Upstream static pressure and temperature are
+used as stagnation quantities (standard 0-D closure).
+\end{assumption}
+
+\begin{assumption}[Prescribed combustion progress]
+Closed-period combustion is a one-zone prescribed mass-fraction-burned (MFB)
+model. Finite-rate kinetics are not integrated on the cycle time scale.
+\end{assumption}
+
+\begin{assumption}[Perfect dryer]
+The condenser removes water vapour at a prescribed efficiency without retaining
+a saturation residual in the gas-phase control volume (engineering knockout
+model).
+\end{assumption}
+
+\begin{assumption}[Constant heat-transfer coefficients]
+Wall heat transfer uses Newton's law with fixed wall temperature and heat
+transfer coefficient. Correlation-based laws such as Woschni or
+Annand~\citep{Woschni1967,Annand1963} are not employed in the baseline model.
+\end{assumption}
+
+%% =============================================================================
+\section{Governing equations}
+\label{sec:formulation}
+
+Unless noted, angles in configuration and reporting are in crank-angle degrees;
+analytical geometric derivatives use radians. All other quantities are SI
+(m, Pa, K, kg, J, W).
+
+\subsection{Crank phasing and cylinder geometry}
+\label{sec:geometry}
+
+Let $\theta_g\in[0,720)$ be the global crank angle with firing TDC of
+cylinder~1 at $\theta_g=0$. The local angle of cylinder $i$ is
+\begin{equation}
+  \theta_i = (\theta_g - \phi_i)\bmod 720.
+  \label{eq:phasing}
+\end{equation}
+With half-stroke $R=S/2$, connecting-rod length $L$, and $\lambda=R/L$, the
+piston displacement from firing TDC and the instantaneous volume are~\citep{Heywood1988}
+\begin{align}
+  s(\theta)
+  &= R\bigl(1-\cos\theta\bigr)
+     + L\Bigl(1-\sqrt{1-\lambda^2\sin^2\theta}\Bigr),
+  \label{eq:piston}\\
+  V(\theta)
+  &= V_c + \tfrac{\pi B^2}{4}\, s(\theta),
+  \label{eq:volume}
+\end{align}
+where $B$ is the bore, $S$ the stroke, $V_d=\pi B^2 S/4$ the displaced volume,
+and $V_c=V_d/(r_c-1)$ the clearance volume at compression ratio $r_c$. The
+volume derivative needed by the energy equation is
+\begin{equation}
+  \frac{\mathrm{d}V}{\mathrm{d}\theta}
+  = \frac{\pi B^2}{4}
+    \left(
+      R\sin\theta
+      + \frac{R^2\sin\theta\cos\theta}{\sqrt{L^2-R^2\sin^2\theta}}
+    \right),
+  \label{eq:dVdtheta}
+\end{equation}
+with conversion to a per-degree form
+$\mathrm{d}V/\mathrm{d}\theta^\circ=(\mathrm{d}V/\mathrm{d}\theta)\,(\pi/180)$
+when the integrator marches in degrees.
+
+\subsection{Valve lift and effective area}
+\label{sec:valves}
+
+Valve events are specified on the local cycle. For opening and closing angles
+$\theta_o$ and $\theta_c$, the valve is open on $[\theta_o,\theta_c)$ when
+$\theta_o<\theta_c$, or on the wrap-around union
+$[\theta_o,720)\cup[0,\theta_c)$ when $\theta_c<\theta_o$. Closing is treated as
+instantaneously shut (zero lift).
+
+The baseline lift uses a cycloidal overhead-cam profile~\citep{Norton2009}.
+With maximum lift $h$, flank duration $\beta$ and cam coordinate $\varphi$, the
+opening flank is
+\begin{equation}
+  s_{\mathrm{cam}}(\varphi)
+  = h\left[
+      \frac{\varphi}{\beta}
+      - \frac{\sin(2\pi\varphi/\beta)}{2\pi}
+    \right],
+  \label{eq:cycloid}
+\end{equation}
+with a constant-lift nose and a symmetric closing flank. After lash $\delta$,
+\begin{equation}
+  \ell = \max\bigl(0,\, s_{\mathrm{cam}}-\delta\bigr).
+  \label{eq:lift}
+\end{equation}
+Curtain, geometric and effective areas are
+\begin{equation}
+  A_{\mathrm{curtain}}=\pi D_v \ell,\qquad
+  A_{\mathrm{geom}}=\min\bigl(A_{\mathrm{curtain}},\,\pi D_v^2/4\bigr),\qquad
+  A_{\mathrm{eff}}=C_d\, A_{\mathrm{geom}},
+  \label{eq:Aeff}
+\end{equation}
+where $D_v$ is the valve head diameter and $C_d$ the discharge coefficient.
+
+\subsection{Compressible orifice flow}
+\label{sec:orifice}
+
+Mass flow through valves and recycle orifices follows the NASA isentropic
+nozzle relations~\citep{NASAGlennFlow}. With upstream stagnation
+$(P_0,T_0)$, downstream pressure $P_d$, specific gas constant $R_s$ and heat
+capacity ratio $\gamma$, the critical pressure ratio is
+\begin{equation}
+  \Pi_c
+  = \left(\frac{2}{\gamma+1}\right)^{\gamma/(\gamma-1)}.
+  \label{eq:prcrit}
+\end{equation}
+Defining $\Pi=P_d/P_0$ and
+$\dot{m}_*=A_{\mathrm{eff}} P_0/\sqrt{R_s T_0}$, the unsigned mass flow is
+\begin{equation}
+  |\dot{m}|
+  =
+  \begin{cases}
+    \displaystyle
+    \dot{m}_*
+    \sqrt{\dfrac{2\gamma}{\gamma-1}
+      \Bigl(\Pi^{2/\gamma}-\Pi^{(\gamma+1)/\gamma}\Bigr)},
+    & \Pi_c < \Pi \le 1,\\[1.4em]
+    \displaystyle
+    \dot{m}_*
+    \sqrt{\gamma}\,
+    \left(\dfrac{2}{\gamma+1}\right)^{(\gamma+1)/(2(\gamma-1))},
+    & \Pi \le \Pi_c.
+  \end{cases}
+  \label{eq:mdot}
+\end{equation}
+Bidirectional flow is obtained by orienting the upstream state with the
+pressure difference and applying a smooth sign weight
+$w=\tanh(\Delta P/P_{\mathrm{ref}})$ to suppress chatter at $\Delta P\to 0$.
+
+\subsection{Open control-volume balances}
+\label{sec:openCV}
+
+Each gas-phase control volume carries total mass $m$, internal energy $U$, and
+species masses $m_k$ for the tracked set
+$\mathcal{S}=\{\mathrm{O_2},\mathrm{H_2},\mathrm{H_2O},\mathrm{HO_2},\mathrm{CO_2},\mathrm{N_2},\mathrm{Ar}\}$,
+with mass fractions $Y_k=m_k/\sum_j m_j$. For an open cylinder,
+\begin{align}
+  \frac{\mathrm{d}m}{\mathrm{d}t}
+  &= \dot{m}_{\mathrm{in}} - \dot{m}_{\mathrm{out}}
+     + \dot{m}_{\mathrm{inj}} - \dot{m}_{c},
+  \label{eq:dm}\\
+  \frac{\mathrm{d}U}{\mathrm{d}t}
+  &= -P\frac{\mathrm{d}V}{\mathrm{d}t}
+     + \dot{m}_{\mathrm{in}} h_{\mathrm{in}}
+     - \dot{m}_{\mathrm{out}} h
+     + \dot{m}_{\mathrm{inj}} h_{\mathrm{inj}}
+     - \dot{m}_{c}\, h_{\mathrm{H_2O(g)}}
+     + \dot{Q}_{w},
+  \label{eq:dU}\\
+  \frac{\mathrm{d}m_k}{\mathrm{d}t}
+  &= \dot{m}_{\mathrm{in}} Y_{k,\mathrm{in}}
+     - \dot{m}_{\mathrm{out}} Y_k
+     + \dot{m}_{\mathrm{inj}} Y_{k,\mathrm{inj}}
+     - \dot{m}_{c}\, \delta_{k,\mathrm{H_2O}},
+  \label{eq:dmk}
+\end{align}
+where $\dot{m}_{c}$ is the condensation rate (non-zero only in the CD),
+$\delta_{k,\mathrm{H_2O}}$ is the Kronecker symbol, and wall heat transfer is
+\begin{equation}
+  \dot{Q}_{w} = h_w A_w (T_w - T).
+  \label{eq:Qwall}
+\end{equation}
+Fixed-volume manifolds and the condenser omit the $P\,\mathrm{d}V/\mathrm{d}t$
+term. Pressure and temperature are recovered from $(m,U,Y_k)$ by setting the
+Cantera state at density $\rho=m/V$ and specific internal energy $u=U/m$.
+
+\subsection{Lumped runners}
+\label{sec:runners}
+
+Each runner state is a mass-flow rate $\dot{m}_r$ obeying
+\begin{equation}
+  \frac{L_r}{A_r}\frac{\mathrm{d}\dot{m}_r}{\mathrm{d}t}
+  = (P_{\mathrm{up}}-P_{\mathrm{down}})
+    - \left(f\frac{L_r}{D_r}+K\right)
+      \frac{\rho u |u|}{2},
+  \label{eq:runner}
+\end{equation}
+with $u=\dot{m}_r/(\rho A_r)$, Darcy friction $f$ from the Haaland
+correlation~\citep{Haaland1983} (laminar $64/\mathrm{Re}$ at low Reynolds
+number), and minor-loss coefficient $K$. Stream enthalpy is corrected by an
+effectiveness--NTU wall exchange,
+\begin{equation}
+  \varepsilon = 1-\exp\!\left(-\frac{h_w A_w}{|\dot{m}_r| c_p}\right),\qquad
+  h_{\mathrm{out}} = h_{\mathrm{in}} + c_p\,\varepsilon\,(T_w-T_{\mathrm{in}}).
+  \label{eq:entu}
+\end{equation}
+
+\subsection{Condensation and reactant top-up}
+\label{sec:condense}
+
+In the condenser the water removal rate is modelled as a perfect dryer,
+\begin{equation}
+  \dot{m}_{c}
+  = \eta_c
+    \left(
+      \frac{m_{\mathrm{H_2O}}}{\tau}
+      + \dot{m}_{\mathrm{out}}\, Y_{\mathrm{H_2O}}
+    \right),
+  \label{eq:mdotc}
+\end{equation}
+capped by a maximum specific rate times $m_{\mathrm{H_2O}}$. The energy removed
+with condensate is the \emph{vapour} specific enthalpy
+$h_{\mathrm{H_2O(g)}}(T)$ on the Cantera reference---not a liquid sensible
+enthalpy---so that the thermodynamic reference remains consistent with the
+mixture $U$.
+
+Stoichiometric injection into the IM replaces condensed water according to
+\begin{equation}
+  2\,\mathrm{H_2}+\mathrm{O_2}\rightarrow 2\,\mathrm{H_2O}
+  \quad\Rightarrow\quad
+  1\,\mathrm{kg\,H_2}+8\,\mathrm{kg\,O_2}\rightarrow 9\,\mathrm{kg\,H_2O}.
+  \label{eq:stoich}
+\end{equation}
+In mass-balanced operating mode the reactant mass-flow rates satisfy
+$\dot{m}_{\mathrm{H_2}}+\dot{m}_{\mathrm{O_2}}=\dot{m}_{c}$ with the $1{:}8$
+ratio; otherwise prescribed continuous rates may be used for load studies.
+
+\subsection{Friction mean effective pressure}
+\label{sec:fmep}
+
+Indicated work is obtained by integrating $P\,\mathrm{d}V$ over the cycle.
+Mechanical losses are post-processed with a Chen--Flynn correlation~\citep{ChenFlynn1965},
+\begin{equation}
+  \mathrm{FMEP}
+  = c_0 + c_1 \bar{U}_p + c_2 \bar{U}_p^2,\qquad
+  \bar{U}_p = 2 S N/60,
+  \label{eq:fmep}
+\end{equation}
+where $N$ is engine speed in revolutions per minute. Brake quantities follow by
+subtracting FMEP from indicated mean effective pressure; friction does not enter
+the gas-phase ODEs.
+
+%% =============================================================================
+\section{Closed-cycle combustion}
+\label{sec:combustion}
+
+\subsection{Wiebe mass-fraction burned}
+\label{sec:wiebe}
+
+Between IVC and EVO the cylinder mass and composition evolve only through
+combustion. The cumulative burned mass fraction follows the single-Wiebe
+law~\citep{Wiebe1956,Heywood1988,Ghojel2010},
+\begin{equation}
+  x_b(\theta)
+  =
+  \begin{cases}
+    0, & \theta < \theta_{\mathrm{SOC}},\\[0.3em]
+    1-\exp\!\Bigl[
+      -a
+      \bigl(
+        (\theta-\theta_{\mathrm{SOC}})/\Delta\theta_b
+      \bigr)^{m+1}
+    \Bigr],
+    & \theta_{\mathrm{SOC}}\le\theta\le\theta_{\mathrm{EOC}},\\[0.8em]
+    1-\mathrm{e}^{-a}, & \theta > \theta_{\mathrm{EOC}},
+  \end{cases}
+  \label{eq:wiebe}
+\end{equation}
+where $\theta$ is measured from firing TDC, $\Delta\theta_b=\theta_{\mathrm{EOC}}-\theta_{\mathrm{SOC}}$
+is the burn duration, $a$ is the efficiency parameter (default $a=5$ yields
+$\approx 99.3\%$ burned at end of combustion), and $m$ is the form factor.
+Differentiating gives
+\begin{equation}
+  \frac{\mathrm{d}x_b}{\mathrm{d}\theta}
+  = \frac{a(m+1)}{\Delta\theta_b}\,
+    \xi^{m}\,(1-x_b),\qquad
+  \xi=\frac{\theta-\theta_{\mathrm{SOC}}}{\Delta\theta_b}.
+  \label{eq:dxbdtheta}
+\end{equation}
+
+Fuel available to burn is charge-limited: it is the minimum of trapped H$_2$
+and the stoichiometric partner O$_2$ implied by~\eqref{eq:stoich}. No fuel is
+inferred from a prescribed equivalence ratio when reactants are absent.
+
+\subsection{Energy-consistent heat release}
+\label{sec:energyConsistent}
+
+A diagnostic cumulative heat release
+\begin{equation}
+  Q_{\mathrm{comb}}(\theta)
+  = \eta_{\mathrm{comb}}\, m_{\mathrm{fuel}}\, \mathrm{LHV}\, x_b(\theta)
+  \label{eq:Qcomb}
+\end{equation}
+is recorded for reporting. Critically, this term is \emph{not} added to the
+internal-energy ODE. Instead, at each crank-angle step the burned increment
+updates species masses by~\eqref{eq:stoich}; the Cantera state is then reset at
+the new $(\rho,u,Y_k)$. The chemical energy appears as the change in mixture
+internal energy associated with the composition shift at fixed
+$(\rho,u)$-setting policy used by the integrator---equivalently, the model
+advances
+\begin{equation}
+  \mathrm{d}U = -P\,\mathrm{d}V + \dot{Q}_{w}\,\mathrm{d}t
+  \label{eq:closedU}
+\end{equation}
+while $Y_k(\theta)$ follows $x_b(\theta)$. Adding both~\eqref{eq:Qcomb} and the
+composition-driven $\Delta u$ would double-count heat release. This accounting
+is essential for closed-loop mass and energy diagnostics.
+
+\subsection{Hydrogen burn-duration scaling}
+\label{sec:duration}
+
+When flame-speed scaling is enabled, $\Delta\theta_b$ is not held fixed.
+An offline table provides laminar flame speed $S_{L,\mathrm{H_2}}$ for
+stoichiometric H$_2$/O$_2$/Ar/H$_2$O mixtures at ambient table conditions
+($298.15\,\mathrm{K}$, $1\,\mathrm{atm}$), parameterised by dry oxygen mole
+fraction and wet water mole fraction~\citep{Wang2022}. Relative to a gasoline
+calibration reference $(S_{L,\mathrm{ref}},\Delta\theta_{\mathrm{ref}})$,
+\begin{equation}
+  F_{S_L}
+  = \left(
+      \frac{S_{L,\mathrm{ref}}}{S_{L,\mathrm{H_2}}}
+    \right)^{\alpha},\qquad
+  \Delta\theta_{\mathrm{base}}
+  = \Delta\theta_{\mathrm{ref}}\, F_{S_L}.
+  \label{eq:FSL}
+\end{equation}
+A relative turbulent kinetic energy (TKE) factor further corrects the duration,
+\begin{equation}
+  f_{k}
+  = \sqrt{\frac{k_{\mathrm{ref}}}{k_{\mathrm{H_2}}}},\qquad
+  \Delta\theta_b
+  = \Delta\theta_{\mathrm{base}}\, f_{k},
+  \label{eq:fk}
+\end{equation}
+where $k(\theta)$ is a prescribed two-sided exponential profile peaking near
+TDC. Because the hydrogen evaluation angle depends on $\Delta\theta_b$,
+equations~\eqref{eq:FSL}--\eqref{eq:fk} are solved by relaxed fixed-point
+iteration once per combustion event. The resulting duration is clamped to a
+userable band (default $[3^\circ,120^\circ]$ CA). The table $S_L$ is a
+composition scaling property at ambient conditions, not an in-cylinder flame
+speed; $\alpha$ and the TKE shape are calibration parameters.
+
+%% =============================================================================
+\section{Numerical method}
+\label{sec:numerics}
+
+\subsection{Gas-exchange integration}
+\label{sec:rk4}
+
+The coupled gas-exchange state vector---manifold and condenser $(m,U,m_k)$,
+open-cylinder states, and runner mass flows---is advanced with classical
+fourth-order Runge--Kutta at a fixed crank-angle step (default
+$1^\circ$~CA). Optional Euler and adaptive SciPy RK23/RK45 integrators are
+available for sensitivity checks. Within each sample, Cantera synchronisation
+recovers $(P,T,h,\gamma,R_s)$; between Runge--Kutta stages a frozen-$c_p$ fast
+state reduces property-evaluation cost.
+
+Valve effective areas are pre-tabulated on a fine lift grid
+($0.25^\circ$~CA) and interpolated, avoiding repeated cycloidal evaluations in
+the right-hand side.
+
+\subsection{Closed-cycle handover}
+\label{sec:handover}
+
+At IVC the open-cylinder ODE state is packed into an intake-valve-closed state
+(trapped mass, $U$, $Y_k$, local angle). The closed-cycle model integrates from
+IVC to EVO on its own crank-angle mesh (often finer, e.g.\ $0.25^\circ$). At EVO
+the returned state overwrites the cylinder entry in the gas-exchange vector, and
+the exhaust valve may open into the EM. This interface is deliberately narrow so
+that a future higher-fidelity closed-cycle solver can replace the Wiebe adapter
+without reformulating manifolds or valves.
+
+\subsection{Convergence and residuals}
+\label{sec:convergence}
+
+Cyclic steady state is declared when the maximum relative difference of selected
+states between successive $720^\circ$ cycles falls below a tolerance (default
+$5\times 10^{-3}$). Diagnostic residuals on the sealed loop include
+\begin{align}
+  \mathcal{R}_{\mathrm{H_2}}
+  &= m_{\mathrm{H_2,in}} + \Delta m_{\mathrm{H_2}} - m_{\mathrm{fuel,burned}},
+  \label{eq:RH2}\\
+  \mathcal{R}_{\mathrm{O_2}}
+  &= m_{\mathrm{O_2,in}} + \Delta m_{\mathrm{O_2}} - 8\, m_{\mathrm{fuel,burned}},
+  \label{eq:RO2}\\
+  \mathcal{R}_{\mathrm{H_2O}}
+  &= m_{\mathrm{H_2O,from\,comb}} + \Delta m_{\mathrm{H_2O}} - m_{\mathrm{condensate}},
+  \label{eq:RH2O}
+\end{align}
+which vanish (to numerical noise) when injection, combustion and condensation
+are consistent.
+
+%% =============================================================================
+\section{Reference configuration and verification}
+\label{sec:verification}
+
+\subsection{Nominal geometry and operating point}
+\label{sec:nominal}
+
+Table~\ref{tab:nominal} lists the baseline naturally aspirated inline-four
+configuration used for verification and illustrative fired runs. The oxidizer
+bath is approximately $20\%$ O$_2$ / $80\%$ Ar by mass in the IM; H$_2$ is
+injected separately at the stoichiometric partner rate when mass-balanced mode
+is active.
+
+\begin{table}[t]
+  \centering
+  \caption{Baseline noble-loop engine parameters.}
+  \label{tab:nominal}
+  \begin{tabular}{@{}lc@{}}
+    \toprule
+    Parameter & Value \\
+    \midrule
+    Cylinders / firing order & 4 / $1$--$3$--$4$--$2$ \\
+    Speed & $2000\,\mathrm{rpm}$ \\
+    Bore $\times$ stroke & $86\times 86\,\mathrm{mm}$ \\
+    Connecting rod & $143\,\mathrm{mm}$ \\
+    Compression ratio & $10$ \\
+    IM / EM / CD volumes & $0.002$ / $0.003$ / $0.002\,\mathrm{m^3}$ \\
+    Intake / exhaust valve diameter & $34$ / $30\,\mathrm{mm}$ \\
+    Max lift / $C_d$ & $9\,\mathrm{mm}$ / $0.7$ \\
+    IVO--IVC / EVO--EVC & $350$--$570^\circ$ / $150$--$370^\circ$ CA \\
+    Wiebe $(a,m,\theta_{\mathrm{SOC}},\Delta\theta_{\mathrm{ref}})$
+      & $(5,\,2,\,{-}10^\circ,\,40^\circ)$ \\
+    H$_2$ LHV / $\eta_{\mathrm{comb}}$ & $120\,\mathrm{MJ\,kg^{-1}}$ / $0.98$ \\
+    Flame-speed exponent $\alpha$ & $0.70$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Analytical and conservation checks}
+\label{sec:checks}
+
+The orifice implementation was verified against the NASA nondimensional mass-flow
+parameter $\Phi(\Pi)$ for a perfect gas with $\gamma=1.4$; the maximum relative
+error is of order $10^{-15}$, and $\dot{m}(\Pi=1)=0$ by construction. Cantera
+round-trips on density--internal-energy--composition recover thermodynamic
+states to solver precision. Motored multi-cylinder runs converge in
+$\mathcal{O}(10)$ cycles at $1^\circ$~CA resolution with relative cycle mass
+residuals at machine-epsilon levels ($\sim 10^{-15}$). Relative energy residuals
+are larger ($\mathcal{O}(10^{-2})$) under explicit marching with wall heat and
+IVC/EVO handover; they are reported as a known numerical characteristic of the
+baseline method rather than concealed.
+
+Species balances~\eqref{eq:RH2}--\eqref{eq:RH2O} on fired closed-loop cases
+confirm that condensate-matched stoichiometric reinjection prevents secular mass
+growth of the sealed network when the dryer efficiency is unity.
+
+\subsection{Scope of the verification claim}
+\label{sec:scope}
+
+The model is verified against analytical nozzle formulae, thermodynamic
+consistency tests, and discrete conservation identities. It is
+\textbf{not} experimentally validated against measured cylinder pressures,
+brake torque, or condenser duty on a physical noble-loop engine. Claims of
+indicated efficiency or load capability must therefore be read as model-based
+predictions pending measurement.
+
+%% =============================================================================
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection{Intended use}
+The formulation is designed for parametric exploration of argon fraction,
+injection strategy, valve timing, condenser effectiveness, and Wiebe calibration
+on a closed H$_2$/O$_2$ plant. Because every flux appears explicitly in
+equations~\eqref{eq:dm}--\eqref{eq:dmk} and~\eqref{eq:mdotc}, the model also
+serves as a teaching and software-verification reference for sealed-cycle
+engines.
+
+\subsection{Limitations and extensions}
+Several closures limit predictive accuracy relative to multi-dimensional CFD or
+instrumented engines:
+\begin{itemize}
+  \item \textbf{Dimensionality.} Manifolds are 0-D; runners lack acoustic wave
+        resolution. Breathing predictions at high speed will benefit from a
+        distributed gas-dynamic duct model.
+  \item \textbf{Heat transfer.} Constant $h_w$ omits the strong crank-angle
+        dependence captured by Woschni-type correlations~\citep{Woschni1967}.
+  \item \textbf{Combustion.} Single-zone Wiebe cannot represent knock, cyclic
+        variability, or stratified burn. The ambient flame-speed table is a
+        scaling device, not a local turbulent flame speed.
+  \item \textbf{Condensation.} The perfect dryer idealises knockout hardware;
+        real condensers retain vapour pressure residuals and liquid hold-up
+        dynamics.
+  \item \textbf{Energy residual.} Explicit fixed-step integration with property
+        freezing between stages trades strict energy conservation for robustness
+        and speed; adaptive fully consistent integrators remain an option.
+\end{itemize}
+Natural extensions include correlation-based wall heat transfer, a two-zone
+combustion model, finite-rate post-flame kinetics for radical carry-over, and
+replacement of the closed-cycle adapter by a detailed kinetics or CFD-informed
+map without changing the gas-exchange assembly of Section~\ref{sec:split}.
+
+%% =============================================================================
+\section{Conclusions}
+\label{sec:conclusions}
+
+A complete zero-dimensional model of a closed-loop argon--hydrogen--oxygen
+reciprocating engine has been formulated and verified. The plant couples
+four-cylinder gas exchange, lumped runners, a condenser knockout, and
+stoichiometric reactant top-up in a sealed recycle path. Compressible orifice
+flow, Cantera thermodynamics, and an energy-consistent Wiebe closed cycle with
+hydrogen flame-speed duration scaling provide a coherent description of both
+breathing and fired operation. Analytical and conservation tests support the
+numerical implementation; experimental validation remains future work. The
+equations and assumptions collected here are intended to serve as a citable,
+reproducible baseline for research on noble-loop and argon power-cycle engines.
+
+%% =============================================================================
+\section*{CRediT authorship contribution statement}
+%% Edit before submission
+Conceptualisation, Methodology, Software, Validation, Writing --- original draft:
+Author Name.
+
+\section*{Declaration of competing interest}
+The authors declare that they have no known competing financial interests or
+personal relationships that could have appeared to influence the work reported
+in this paper.
+
+\section*{Data availability}
+The governing equations are fully stated in this article. A reference
+implementation corresponding to the present formulation is available in the
+accompanying open-source simulator (noble-loop) under an OSI-approved licence;
+configuration files reproduce Table~\ref{tab:nominal}.
+
+\section*{Acknowledgements}
+%% Optional
+% The authors thank \ldots{} for useful discussions. Funding from \ldots{} is
+% gratefully acknowledged.
+
+%% =============================================================================
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}

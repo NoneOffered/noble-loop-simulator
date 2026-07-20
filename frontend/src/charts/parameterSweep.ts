@@ -1,0 +1,195 @@
+/** Axis catalog + multi-line traces for the unified parameter sweep. */
+
+import type { Data } from 'plotly.js';
+import { PUB_COLORS } from './publicationStyle';
+import { xTitleFor } from './sweepCharts';
+
+export type SweepAxisId =
+  | 'speed_rpm'
+  | 'mdot_o2_g_s'
+  | 'spark_timing_deg_aTDC'
+  | 'compression_ratio'
+  | 'system_pressure_bar'
+  | 'valve';
+
+export interface SweepAxisDef {
+  id: SweepAxisId;
+  label: string;
+  unit: string;
+  /** CSV / row column used on the plot x-axis */
+  column: string;
+  defaultMin: number;
+  defaultMax: number;
+  defaultPoints: number;
+  step: number;
+}
+
+export const SWEEP_AXIS_DEFS: SweepAxisDef[] = [
+  {
+    id: 'speed_rpm',
+    label: 'Engine speed',
+    unit: 'rpm',
+    column: 'speed_rpm',
+    defaultMin: 1000,
+    defaultMax: 4000,
+    defaultPoints: 7,
+    step: 100,
+  },
+  {
+    id: 'mdot_o2_g_s',
+    label: 'O₂ injection rate',
+    unit: 'g/s',
+    column: 'mdot_o2_g_s',
+    defaultMin: 6.5,
+    defaultMax: 13,
+    defaultPoints: 4,
+    step: 0.5,
+  },
+  {
+    id: 'spark_timing_deg_aTDC',
+    label: 'Spark timing',
+    unit: 'deg aTDC',
+    column: 'spark_timing_deg_aTDC',
+    defaultMin: -20,
+    defaultMax: 5,
+    defaultPoints: 6,
+    step: 1,
+  },
+  {
+    id: 'compression_ratio',
+    label: 'Compression ratio',
+    unit: '–',
+    column: 'compression_ratio',
+    defaultMin: 8,
+    defaultMax: 14,
+    defaultPoints: 7,
+    step: 0.5,
+  },
+  {
+    id: 'system_pressure_bar',
+    label: 'Loop fill pressure',
+    unit: 'bar abs',
+    column: 'system_pressure_bar',
+    defaultMin: 0.5,
+    defaultMax: 2.0,
+    defaultPoints: 5,
+    step: 0.05,
+  },
+  {
+    id: 'valve',
+    label: 'Valve event angle',
+    unit: 'deg CA',
+    column: 'sweep_deg',
+    defaultMin: 100,
+    defaultMax: 180,
+    defaultPoints: 5,
+    step: 5,
+  },
+];
+
+export function axisDef(id: SweepAxisId): SweepAxisDef {
+  return SWEEP_AXIS_DEFS.find((d) => d.id === id) ?? SWEEP_AXIS_DEFS[0];
+}
+
+export function axisColumn(id: SweepAxisId): string {
+  return axisDef(id).column;
+}
+
+export function axisTitle(id: SweepAxisId): string {
+  const d = axisDef(id);
+  return xTitleFor(d.column) || `${d.label} [${d.unit}]`;
+}
+
+/** Parse a finite number from a sweep/API cell. ``null`` must not become 0. */
+export function finiteNumber(raw: unknown): number | null {
+  if (raw == null || raw === '') return null;
+  const v = typeof raw === 'number' ? raw : Number(raw);
+  return Number.isFinite(v) ? v : null;
+}
+
+function num(row: Record<string, unknown>, key: string): number | null {
+  return finiteNumber(row[key]);
+}
+
+/** One KPI vs x-axis, with optional overlay lines for discrete series_value. */
+export function multiSeriesKpiTraces(
+  rows: Record<string, unknown>[],
+  xColumn: string,
+  yKey: string,
+  scale = 1,
+  seriesLabel?: string,
+): Data[] {
+  const hasSeries = rows.some((r) => finiteNumber(r.series_value) != null);
+  if (!hasSeries) {
+    const sorted = [...rows].sort(
+      (a, b) => (num(a, xColumn) ?? 0) - (num(b, xColumn) ?? 0),
+    );
+    const xs: number[] = [];
+    const ys: (number | null)[] = [];
+    for (const r of sorted) {
+      const x = num(r, xColumn);
+      if (x == null) continue;
+      const y = num(r, yKey);
+      xs.push(x);
+      ys.push(y == null ? null : y * scale);
+    }
+    if (!xs.length || ys.every((y) => y == null)) return [];
+    const color = PUB_COLORS.series[0];
+    return [
+      {
+        x: xs,
+        y: ys,
+        type: 'scatter',
+        mode: 'lines+markers',
+        name: seriesLabel ?? 'run',
+        connectgaps: false,
+        line: { width: 1.8, color },
+        marker: { size: 7, color, line: { width: 0.5, color: '#ffffff' } },
+      },
+    ];
+  }
+
+  const groups = new Map<number, Record<string, unknown>[]>();
+  for (const r of rows) {
+    const s = num(r, 'series_value');
+    if (s == null) continue;
+    const list = groups.get(s) ?? [];
+    list.push(r);
+    groups.set(s, list);
+  }
+  const seriesAxis = String(rows.find((r) => r.series_axis)?.series_axis ?? 'series');
+  const traces: Data[] = [];
+  let i = 0;
+  for (const sVal of [...groups.keys()].sort((a, b) => a - b)) {
+    const group = [...(groups.get(sVal) ?? [])].sort(
+      (a, b) => (num(a, xColumn) ?? 0) - (num(b, xColumn) ?? 0),
+    );
+    const xs: number[] = [];
+    const ys: (number | null)[] = [];
+    for (const r of group) {
+      const x = num(r, xColumn);
+      if (x == null) continue;
+      const y = num(r, yKey);
+      xs.push(x);
+      ys.push(y == null ? null : y * scale);
+    }
+    if (!xs.length || ys.every((y) => y == null)) continue;
+    const color = PUB_COLORS.series[i % PUB_COLORS.series.length];
+    const name =
+      seriesAxis === 'valve'
+        ? `${sVal.toFixed(1)}°`
+        : `${seriesAxis}=${Number.isInteger(sVal) ? String(sVal) : sVal.toPrecision(4)}`;
+    traces.push({
+      x: xs,
+      y: ys,
+      type: 'scatter',
+      mode: 'lines+markers',
+      name,
+      connectgaps: false,
+      line: { width: 1.8, color },
+      marker: { size: 7, color, line: { width: 0.5, color: '#ffffff' } },
+    });
+    i += 1;
+  }
+  return traces;
+}

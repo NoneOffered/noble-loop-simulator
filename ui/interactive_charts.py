@@ -5,6 +5,7 @@ PNG exports still use Seaborn/Matplotlib in ``noble_loop.diagnostics``.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
@@ -319,8 +320,9 @@ def _cycle_event_angles(
     *,
     cylinder_id: int | None = None,
     period_deg: float = 720.0,
+    autoignition_theta_aTDC: float | None = None,
 ) -> list[tuple[float, str, str]]:
-    """Global-CA event markers: TDC/BDC + IVO/IVC/EVO/EVC.
+    """Global-CA event markers: TDC/BDC + valves + Spark/SOC + optional AI.
 
     Angles are on the same global crank axis as ``cycle.csv`` (cyl-1 firing TDC = 0
     when ``cylinder_id`` is None/1 with typical firing phases).
@@ -352,9 +354,45 @@ def _cycle_event_angles(
                 (_g(float(ev.close_deg)), "EVC", "rgba(214,39,40,0.75)"),
             ]
         )
+        cp = getattr(cfg, "combustion_placeholder", None)
+        if cp is not None:
+            spark = getattr(cp, "spark_timing_deg_aTDC", None)
+            if spark is not None:
+                events.append((_g(float(spark)), "Spark", "rgba(241,194,27,0.9)"))
+            try:
+                soc = float(cp.resolved_soc_deg_aTDC())
+                events.append((_g(soc), "SOC", "rgba(255,131,43,0.9)"))
+            except Exception:
+                pass
+    if autoignition_theta_aTDC is not None and np.isfinite(autoignition_theta_aTDC):
+        events.append((_g(float(autoignition_theta_aTDC)), "AI", "rgba(159,24,83,0.95)"))
     # Stable order for legend-like top labels; keep first label if angles coincide
     events.sort(key=lambda e: (e[0], e[1]))
     return events
+
+
+def _autoignition_theta_aTDC(
+    summary: dict[str, Any] | None,
+    cylinder_id: int | None,
+) -> float | None:
+    if not summary:
+        return None
+    cid = int(cylinder_id) if cylinder_id is not None else 1
+    ai = summary.get("autoignition") or {}
+    hist = (ai.get("histories") or {}).get(str(cid))
+    if isinstance(hist, dict) and hist.get("autoignition_detected"):
+        th = hist.get("theta_autoignition_deg")
+        if th is not None and np.isfinite(float(th)):
+            return float(th)
+    for ev in ai.get("events") or []:
+        if int(ev.get("cylinder_id", -1)) != cid:
+            continue
+        if not ev.get("autoignition_detected"):
+            continue
+        th = ev.get("theta_autoignition_deg")
+        if th is not None and np.isfinite(float(th)):
+            return float(th)
+    return None
 
 
 def _tdc_vlines(fig: go.Figure, *, row: int | None = None, col: int | None = None) -> None:
@@ -379,11 +417,12 @@ def _cycle_event_vlines(
         labs = list(dict.fromkeys(lab for lab, _ in items))
         color = next((c for lab, c in items if lab not in {"TDC", "BDC"}), items[0][1])
         only_dc = all(lab in {"TDC", "BDC"} for lab in labs)
+        has_ai = "AI" in labs
         fig.add_vline(
             x=ang,
-            line_dash="dash" if only_dc else "dot",
+            line_dash="dash" if only_dc else ("dashdot" if has_ai else "dot"),
             line_color=color,
-            line_width=1.1,
+            line_width=1.6 if has_ai else 1.1,
             annotation_text="/".join(labs) if label else None,
             annotation_position="top",
             annotation_font={"size": 9, "color": "#4b5563"},
@@ -1007,6 +1046,91 @@ def fig_opt_progress(summary: dict[str, Any]) -> go.Figure | None:
     return fig
 
 
+def fig_wiebe_duration_on_flame_speed_map(
+    *,
+    csv_path: str | Path | None = None,
+    hydrogen_SOC_deg_aTDC: float = -10.0,
+) -> go.Figure | None:
+    """Side-by-side S_L and Wiebe Δθ_b maps on the same mixture axes (NL-CH-23)."""
+    from noble_loop.combustion.duration_maps import build_wiebe_duration_map
+
+    root = Path(__file__).resolve().parents[1]
+    path = Path(csv_path) if csv_path else (
+        root / "data" / "flame_speed" / "h2_o2_ar_h2o_laminar_flame_speed.csv"
+    )
+    if not path.exists():
+        return None
+    m = build_wiebe_duration_map(csv_path=path, hydrogen_SOC_deg_aTDC=hydrogen_SOC_deg_aTDC)
+    # Plotly Contour expects z[i][j] with y[i], x[j] — our arrays are (n_w, n_o2)
+    z_sl = np.array(m.flame_speed_m_per_s, dtype=float, copy=True)
+    z_dur = np.array(m.duration_with_turbulence_deg, dtype=float, copy=True)
+    z_sl[~m.valid] = np.nan
+    z_dur[~m.valid] = np.nan
+
+    fig = make_subplots(
+        rows=1,
+        cols=2,
+        subplot_titles=(
+            "Laminar flame speed S_L",
+            f"Wiebe burn duration (SOC={m.SOC_deg_aTDC:g}°)",
+        ),
+        horizontal_spacing=0.08,
+    )
+    fig.add_trace(
+        go.Contour(
+            x=m.X_O2_dry,
+            y=m.X_H2O_wet,
+            z=z_sl,
+            colorscale="Viridis",
+            colorbar={"title": "S_L [m/s]", "x": 0.45, "len": 0.9},
+            contours={"showlines": True},
+            hovertemplate="X_O2=%{x:.3f}<br>X_H2O=%{y:.3f}<br>S_L=%{z:.3f} m/s<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Contour(
+            x=m.X_O2_dry,
+            y=m.X_H2O_wet,
+            z=z_dur,
+            colorscale="Magma",
+            colorbar={"title": "Δθ_b [degCA]", "x": 1.0, "len": 0.9},
+            contours={"showlines": True},
+            hovertemplate="X_O2=%{x:.3f}<br>X_H2O=%{y:.3f}<br>Δθ_b=%{z:.2f}°<extra></extra>",
+        ),
+        row=1,
+        col=2,
+    )
+    # Overlay duration isolines on the S_L panel
+    fig.add_trace(
+        go.Contour(
+            x=m.X_O2_dry,
+            y=m.X_H2O_wet,
+            z=z_dur,
+            showscale=False,
+            contours={
+                "showlines": True,
+                "coloring": "none",
+            },
+            line={"color": "white", "width": 1.5},
+            hoverinfo="skip",
+            name="Δθ_b",
+        ),
+        row=1,
+        col=1,
+    )
+    fig.update_xaxes(title_text="Dry X_O₂", row=1, col=1)
+    fig.update_xaxes(title_text="Dry X_O₂", row=1, col=2)
+    fig.update_yaxes(title_text="Wet X_H₂O", row=1, col=1)
+    fig.update_yaxes(title_text="Wet X_H₂O", row=1, col=2)
+    fig.update_layout(
+        title_text="Wiebe burn duration on laminar flame-speed map axes",
+        height=420,
+    )
+    return fig
+
+
 def fig_flame_speed_burn_duration(summary: dict[str, Any]) -> go.Figure | None:
     """Ambient laminar flame speed and burn duration vs cycle."""
     hist = summary.get("convergence_history") or []
@@ -1105,6 +1229,173 @@ def fig_flame_speed_burn_duration(summary: dict[str, Any]) -> go.Figure | None:
         )
     fig.update_yaxes(title_text="Δθ [deg CA]", row=row, col=1)
     fig.update_xaxes(title_text="Cycle", row=n_rows, col=1)
+    return fig
+
+
+def _histories_from_summary(summary: dict[str, Any], block: str) -> list[dict[str, Any]]:
+    raw = ((summary.get(block) or {}).get("histories")) or {}
+    if not isinstance(raw, dict):
+        return []
+    out: list[dict[str, Any]] = []
+    for cid in sorted(raw.keys(), key=lambda x: int(x)):
+        hist = dict(raw[cid])
+        hist.setdefault("cylinder_id", int(cid))
+        out.append(hist)
+    return out
+
+
+def fig_autoignition_delay(summary: dict[str, Any]) -> go.Figure | None:
+    """Instantaneous end-gas ignition delay τ vs crank angle (last closed cycle)."""
+    histories = _histories_from_summary(summary, "autoignition")
+    if not histories:
+        return None
+    fig = go.Figure()
+    any_ai = False
+    for hist in histories:
+        th = np.asarray(hist.get("theta_deg") or [], dtype=float)
+        tau = np.asarray(hist.get("tau_s") or [], dtype=float)
+        if th.size == 0 or tau.size == 0:
+            continue
+        tau_plot = np.where(np.isfinite(tau) & (tau > 0.0), tau, np.nan)
+        cid = hist.get("cylinder_id", "?")
+        fig.add_trace(
+            go.Scatter(
+                x=th,
+                y=tau_plot,
+                mode="lines",
+                name=f"cyl {cid}",
+                line={"width": 1.8},
+            )
+        )
+        th_ai = hist.get("theta_autoignition_deg")
+        if hist.get("autoignition_detected") and th_ai is not None:
+            any_ai = True
+            fig.add_vline(x=float(th_ai), line_dash="dot", line_color="#dd8452")
+    if not fig.data:
+        return None
+    model = (summary.get("autoignition") or {}).get("model") or ""
+    fig.update_yaxes(type="log", title_text="τ [s]")
+    fig.update_xaxes(title_text="Crank angle [deg aTDC]")
+    fig.update_layout(
+        title=f"End-gas autoignition delay{f' ({model})' if model else ''}"
+        + (" · dotted = I=1" if any_ai else ""),
+        legend={"orientation": "h"},
+        height=380,
+    )
+    return fig
+
+
+def fig_livengood_wu(summary: dict[str, Any]) -> go.Figure | None:
+    """Livengood–Wu integral I vs crank angle (last closed cycle)."""
+    histories = _histories_from_summary(summary, "autoignition")
+    if not histories:
+        return None
+    fig = go.Figure()
+    any_ai = False
+    for hist in histories:
+        th = np.asarray(hist.get("theta_deg") or [], dtype=float)
+        I = np.asarray(hist.get("I") or [], dtype=float)
+        if th.size == 0 or I.size == 0:
+            continue
+        cid = hist.get("cylinder_id", "?")
+        fig.add_trace(
+            go.Scatter(
+                x=th,
+                y=I,
+                mode="lines",
+                name=f"cyl {cid}",
+                line={"width": 1.8},
+            )
+        )
+        th_ai = hist.get("theta_autoignition_deg")
+        if hist.get("autoignition_detected") and th_ai is not None:
+            any_ai = True
+            fig.add_vline(x=float(th_ai), line_dash="dot", line_color="#dd8452")
+            fig.add_trace(
+                go.Scatter(
+                    x=[float(th_ai)],
+                    y=[1.0],
+                    mode="markers",
+                    name=f"AI cyl {cid}",
+                    marker={"size": 9, "symbol": "circle"},
+                    showlegend=False,
+                )
+            )
+    if not fig.data:
+        return None
+    fig.add_hline(y=1.0, line_dash="dash", line_color="#6b7280", annotation_text="I = 1")
+    model = (summary.get("autoignition") or {}).get("model") or ""
+    fig.update_yaxes(title_text="Livengood–Wu I [–]", rangemode="tozero")
+    fig.update_xaxes(title_text="Crank angle [deg aTDC]")
+    fig.update_layout(
+        title=f"Livengood–Wu knock integral{f' ({model})' if model else ''}"
+        + (" · marker = autoignition" if any_ai else ""),
+        legend={"orientation": "h"},
+        height=380,
+    )
+    return fig
+
+
+def fig_cylinder_heat_transfer(summary: dict[str, Any]) -> go.Figure | None:
+    """Cylinder wall heat from gas → wall (rate + cumulative) vs CA."""
+    histories = _histories_from_summary(summary, "cylinder_heat_transfer")
+    if not histories:
+        return None
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.10,
+        subplot_titles=(
+            "Heat from gas → wall",
+            "Cumulative heat from gas → wall",
+        ),
+    )
+    any_trace = False
+    for hist in histories:
+        th = np.asarray(hist.get("theta_deg") or [], dtype=float)
+        qdot = np.asarray(hist.get("Q_dot_wall_W") or [], dtype=float)
+        qcum = np.asarray(hist.get("Q_wall_J") or [], dtype=float)
+        if th.size == 0 or qdot.size == 0:
+            continue
+        any_trace = True
+        cid = hist.get("cylinder_id", "?")
+        fig.add_trace(
+            go.Scatter(
+                x=th,
+                y=-qdot / 1000.0,
+                mode="lines",
+                name=f"cyl {cid}",
+                line={"width": 1.6},
+            ),
+            row=1,
+            col=1,
+        )
+        if qcum.size == th.size:
+            fig.add_trace(
+                go.Scatter(
+                    x=th,
+                    y=-qcum / 1000.0,
+                    mode="lines",
+                    name=f"cyl {cid}",
+                    line={"width": 1.6},
+                    showlegend=False,
+                ),
+                row=2,
+                col=1,
+            )
+    if not any_trace:
+        return None
+    fig.add_hline(y=0.0, line_dash="dot", line_color="#6b7280", row=1, col=1)
+    fig.add_hline(y=0.0, line_dash="dot", line_color="#6b7280", row=2, col=1)
+    fig.update_yaxes(title_text="Rate [kW]", row=1, col=1)
+    fig.update_yaxes(title_text="Cumulative [kJ]", row=2, col=1)
+    fig.update_xaxes(title_text="Crank angle [deg aTDC]", row=2, col=1)
+    fig.update_layout(
+        title="Cylinder wall heat transfer (closed cycle)",
+        legend={"orientation": "h"},
+        height=520,
+    )
     return fig
 
 
@@ -1498,6 +1789,78 @@ def fig_mass_balance(balance: dict[str, Any]) -> go.Figure | None:
     return fig
 
 
+def _sankey_figure(payload: dict[str, Any]) -> go.Figure | None:
+    nodes = payload.get("nodes") or []
+    links = [L for L in (payload.get("links") or []) if float(L.get("value") or 0.0) > 0.0]
+    if not nodes or not links:
+        return None
+    scale = float(payload.get("scale") or 1.0)
+    unit = str(payload.get("unit_display") or payload.get("unit") or "")
+    fig = go.Figure(
+        data=[
+            go.Sankey(
+                arrangement="snap",
+                node=dict(
+                    pad=18,
+                    thickness=16,
+                    line=dict(color="#333333", width=0.5),
+                    label=[n.get("label", "") for n in nodes],
+                    color=[n.get("color", "#85929e") for n in nodes],
+                ),
+                link=dict(
+                    source=[int(L["source"]) for L in links],
+                    target=[int(L["target"]) for L in links],
+                    value=[float(L["value"]) * scale for L in links],
+                    label=[str(L.get("label") or "") for L in links],
+                    color=[str(L.get("color") or "rgba(100,100,100,0.35)") for L in links],
+                ),
+            )
+        ]
+    )
+    fig.update_layout(
+        title_text=f"{payload.get('title', 'Balance')} [{unit}]",
+        font=dict(size=12),
+        margin=dict(l=20, r=20, t=48, b=20),
+    )
+    return fig
+
+
+def fig_mass_sankey(
+    balance: dict[str, Any] | None = None,
+    *,
+    sankey: dict[str, Any] | None = None,
+    species_summary: dict[str, Any] | None = None,
+) -> go.Figure | None:
+    if sankey is None and balance:
+        from noble_loop.mass_balance import build_mass_sankey
+
+        sankey = build_mass_sankey(mass_flow=balance, species_summary=species_summary or {})
+    if not sankey:
+        return None
+    return _sankey_figure(sankey)
+
+
+def fig_energy_sankey(
+    perf: dict[str, Any] | None = None,
+    *,
+    sankey: dict[str, Any] | None = None,
+    balance: dict[str, Any] | None = None,
+    summary: dict[str, Any] | None = None,
+) -> go.Figure | None:
+    if sankey is None and perf:
+        from noble_loop.energy_balance import build_energy_ledger, build_energy_sankey
+
+        ledger = build_energy_ledger(
+            performance=perf,
+            mass_flow=balance or {},
+            summary=summary or {},
+        )
+        sankey = build_energy_sankey(ledger)
+    if not sankey:
+        return None
+    return _sankey_figure(sankey)
+
+
 def fig_component_series(
     df: pd.DataFrame,
     series_list: list[Any],
@@ -1506,6 +1869,7 @@ def fig_component_series(
     theta_col: str = "theta_global_deg",
     cfg: Any | None = None,
     cylinder_id: int | None = None,
+    summary: dict[str, Any] | None = None,
 ) -> go.Figure | None:
     if df is None or df.empty or theta_col not in df.columns:
         return None
@@ -1570,7 +1934,12 @@ def fig_component_series(
         vertical_spacing=min(0.06, 0.12 / max(len(panels), 1)),
         subplot_titles=[p[0] for p in panels],
     )
-    events = _cycle_event_angles(cfg, cylinder_id=cylinder_id, period_deg=period)
+    events = _cycle_event_angles(
+        cfg,
+        cylinder_id=cylinder_id,
+        period_deg=period,
+        autoignition_theta_aTDC=_autoignition_theta_aTDC(summary, cylinder_id),
+    )
     color_i = 0
     for i, (_title, ylab, specs) in enumerate(panels, start=1):
         for spec in specs:
@@ -1654,6 +2023,193 @@ def fig_full_load_curves(df: pd.DataFrame) -> go.Figure | None:
     fig.update_xaxes(title_text="Speed [rpm]", row=2, col=1)
     fig.update_xaxes(title_text="Speed [rpm]", row=2, col=2)
     return fig
+
+def fig_spark_timing_curves(df: pd.DataFrame) -> go.Figure | None:
+    if df is None or df.empty or "spark_timing_deg_aTDC" not in df.columns:
+        return None
+    d = df.sort_values("spark_timing_deg_aTDC")
+    x = d["spark_timing_deg_aTDC"]
+    rpm = float(d["speed_rpm"].iloc[0]) if "speed_rpm" in d.columns else float("nan")
+    if "mdot_o2_g_s" in d.columns:
+        o2 = float(d["mdot_o2_g_s"].iloc[0])
+        title_pwr = f"Power vs spark @ {rpm:.0f} rpm, {o2:.1f} g/s O₂"
+    else:
+        title_pwr = f"Power vs spark @ {rpm:.0f} rpm"
+    fig = make_subplots(
+        rows=2,
+        cols=2,
+        specs=[[{}, {}], [{}, {"secondary_y": True}]],
+        subplot_titles=(
+            title_pwr,
+            "IMEP / BMEP / duration",
+            "η_i / η_b",
+            "P_max / max dP/dθ",
+        ),
+    )
+    for name, col in (
+        ("Indicated", "indicated_power_kW"),
+        ("Brake", "brake_power_est_kW"),
+        ("Electric", "electric_power_est_kW"),
+    ):
+        if col in d.columns:
+            fig.add_trace(
+                go.Scatter(x=x, y=d[col], mode="lines+markers", name=name),
+                row=1,
+                col=1,
+            )
+    for name, col in (("IMEP", "IMEP_bar_mean"), ("BMEP", "BMEP_bar_mean")):
+        if col in d.columns:
+            fig.add_trace(
+                go.Scatter(x=x, y=d[col], mode="lines+markers", name=name),
+                row=1,
+                col=2,
+            )
+    if "combustion_duration_deg" in d.columns:
+        fig.add_trace(
+            go.Scatter(
+                x=x,
+                y=d["combustion_duration_deg"],
+                mode="lines+markers",
+                name="Δθ_b",
+            ),
+            row=1,
+            col=2,
+        )
+    if "eta_indicated_thermal" in d.columns:
+        fig.add_trace(
+            go.Scatter(x=x, y=100 * d["eta_indicated_thermal"], mode="lines+markers", name="η_i"),
+            row=2,
+            col=1,
+        )
+    if "eta_brake_thermal" in d.columns:
+        fig.add_trace(
+            go.Scatter(x=x, y=100 * d["eta_brake_thermal"], mode="lines+markers", name="η_b"),
+            row=2,
+            col=1,
+        )
+    if "P_peak_bar" in d.columns:
+        fig.add_trace(
+            go.Scatter(x=x, y=d["P_peak_bar"], mode="lines+markers", name="P_max"),
+            row=2,
+            col=2,
+            secondary_y=False,
+        )
+    if "dP_dtheta_max_bar_per_deg" in d.columns:
+        fig.add_trace(
+            go.Scatter(
+                x=x,
+                y=d["dP_dtheta_max_bar_per_deg"],
+                mode="lines+markers",
+                name="max dP/dθ",
+            ),
+            row=2,
+            col=2,
+            secondary_y=True,
+        )
+    fig.update_yaxes(title_text="Power [kW]", row=1, col=1)
+    fig.update_yaxes(title_text="MEP [bar] / Δθ [deg]", row=1, col=2)
+    fig.update_yaxes(title_text="Efficiency [%]", row=2, col=1)
+    fig.update_yaxes(title_text="P_max [bar]", row=2, col=2, secondary_y=False)
+    fig.update_yaxes(title_text="max dP/dθ [bar/degCA]", row=2, col=2, secondary_y=True)
+    fig.update_xaxes(title_text="Spark timing [deg aTDC]", row=2, col=1)
+    fig.update_xaxes(title_text="Spark timing [deg aTDC]", row=2, col=2)
+    return fig
+
+
+def fig_valve_timing_curves(df: pd.DataFrame) -> go.Figure | None:
+    """KPI curves vs swept valve angle (fixed open duration)."""
+    if df is None or df.empty or "sweep_deg" not in df.columns:
+        return None
+    d = df.sort_values("sweep_deg")
+    x = d["sweep_deg"]
+    axis = str(d["valve_axis"].iloc[0]).upper() if "valve_axis" in d.columns else "valve"
+    rpm = float(d["speed_rpm"].iloc[0]) if "speed_rpm" in d.columns else float("nan")
+    if "mdot_o2_g_s" in d.columns:
+        o2 = float(d["mdot_o2_g_s"].iloc[0])
+        title_pwr = f"Power vs {axis} @ {rpm:.0f} rpm, {o2:.1f} g/s O₂"
+    else:
+        title_pwr = f"Power vs {axis} @ {rpm:.0f} rpm"
+    fig = make_subplots(
+        rows=2,
+        cols=2,
+        specs=[[{}, {}], [{}, {"secondary_y": True}]],
+        subplot_titles=(
+            title_pwr,
+            "IMEP / BMEP / VE",
+            "η_i / η_b",
+            "P_max / max dP/dθ",
+        ),
+    )
+    for name, col in (
+        ("Indicated", "indicated_power_kW"),
+        ("Brake", "brake_power_est_kW"),
+        ("Electric", "electric_power_est_kW"),
+    ):
+        if col in d.columns:
+            fig.add_trace(
+                go.Scatter(x=x, y=d[col], mode="lines+markers", name=name),
+                row=1,
+                col=1,
+            )
+    for name, col in (("IMEP", "IMEP_bar_mean"), ("BMEP", "BMEP_bar_mean")):
+        if col in d.columns:
+            fig.add_trace(
+                go.Scatter(x=x, y=d[col], mode="lines+markers", name=name),
+                row=1,
+                col=2,
+            )
+    if "volumetric_efficiency_mean" in d.columns:
+        fig.add_trace(
+            go.Scatter(
+                x=x,
+                y=100.0 * d["volumetric_efficiency_mean"],
+                mode="lines+markers",
+                name="VE %",
+            ),
+            row=1,
+            col=2,
+        )
+    if "eta_indicated_thermal" in d.columns:
+        fig.add_trace(
+            go.Scatter(x=x, y=100 * d["eta_indicated_thermal"], mode="lines+markers", name="η_i"),
+            row=2,
+            col=1,
+        )
+    if "eta_brake_thermal" in d.columns:
+        fig.add_trace(
+            go.Scatter(x=x, y=100 * d["eta_brake_thermal"], mode="lines+markers", name="η_b"),
+            row=2,
+            col=1,
+        )
+    if "P_peak_bar" in d.columns:
+        fig.add_trace(
+            go.Scatter(x=x, y=d["P_peak_bar"], mode="lines+markers", name="P_max"),
+            row=2,
+            col=2,
+            secondary_y=False,
+        )
+    if "dP_dtheta_max_bar_per_deg" in d.columns:
+        fig.add_trace(
+            go.Scatter(
+                x=x,
+                y=d["dP_dtheta_max_bar_per_deg"],
+                mode="lines+markers",
+                name="max dP/dθ",
+            ),
+            row=2,
+            col=2,
+            secondary_y=True,
+        )
+    xlab = f"{axis} [deg CA]"
+    fig.update_yaxes(title_text="Power [kW]", row=1, col=1)
+    fig.update_yaxes(title_text="MEP [bar] / VE [%]", row=1, col=2)
+    fig.update_yaxes(title_text="Efficiency [%]", row=2, col=1)
+    fig.update_yaxes(title_text="P_max [bar]", row=2, col=2, secondary_y=False)
+    fig.update_yaxes(title_text="max dP/dθ [bar/degCA]", row=2, col=2, secondary_y=True)
+    fig.update_xaxes(title_text=xlab, row=2, col=1)
+    fig.update_xaxes(title_text=xlab, row=2, col=2)
+    return fig
+
 
 def fig_load_map(
     df: pd.DataFrame,
@@ -1918,9 +2474,27 @@ _EXPORT_BUILDERS: dict[str, _Builder] = {
     "NL-CH-13": lambda **kw: fig_injection_mdot(kw.get("df")),
     "NL-CH-14": lambda **kw: fig_engine_kpis(kw.get("perf") or {}),
     "NL-CH-15": lambda **kw: fig_mass_balance(kw.get("balance") or {}),
+    "NL-CH-15S": lambda **kw: fig_mass_sankey(
+        kw.get("balance") or {},
+        sankey=(kw.get("mass_sankey") if isinstance(kw.get("mass_sankey"), dict) else None),
+        species_summary=kw.get("mass_summary") or {},
+    ),
     "NL-CH-19": lambda **kw: fig_system_mass_total(kw.get("summary") or {}),
     "NL-CH-20": lambda **kw: fig_injection_vs_condensate(kw.get("summary") or {}),
     "NL-CH-21": lambda **kw: fig_flame_speed_burn_duration(kw.get("summary") or {}),
+    "NL-CH-23": lambda **kw: fig_wiebe_duration_on_flame_speed_map(
+        csv_path=kw.get("flame_speed_csv"),
+        hydrogen_SOC_deg_aTDC=float(kw.get("hydrogen_SOC_deg_aTDC", -10.0)),
+    ),
+    "NL-CH-24": lambda **kw: fig_energy_sankey(
+        kw.get("perf") or {},
+        sankey=(kw.get("energy_sankey") if isinstance(kw.get("energy_sankey"), dict) else None),
+        balance=kw.get("balance") or {},
+        summary=kw.get("summary") or {},
+    ),
+    "NL-CH-25": lambda **kw: fig_autoignition_delay(kw.get("summary") or {}),
+    "NL-CH-26": lambda **kw: fig_livengood_wu(kw.get("summary") or {}),
+    "NL-CH-27": lambda **kw: fig_cylinder_heat_transfer(kw.get("summary") or {}),
 }
 
 

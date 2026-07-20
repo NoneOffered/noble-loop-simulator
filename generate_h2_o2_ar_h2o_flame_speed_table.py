@@ -442,12 +442,22 @@ def write_outputs(results: list[FlameResult], cfg: dict) -> dict[str, Path]:
     heatmap_path = out_dir / cfg["heatmap_name"]
     _plot_maps(x_o2, x_w, speed, converged, contour_path, heatmap_path)
 
+    # Companion Wiebe burn-duration maps on the same axes (no Cantera re-solve)
+    try:
+        from noble_loop.combustion.duration_maps import export_wiebe_duration_maps
+
+        dur_paths = export_wiebe_duration_maps(flame_speed_csv=long_path, out_dir=out_dir)
+    except Exception as exc:  # noqa: BLE001
+        print(f"Warning: Wiebe duration maps not written ({exc})")
+        dur_paths = {}
+
     return {
         "long_csv": long_path,
         "rect_csv": rect_path,
         "metadata": meta_path,
         "contour": contour_path,
         "heatmap": heatmap_path,
+        **{f"duration_{k}": v for k, v in dur_paths.items()},
     }
 
 
