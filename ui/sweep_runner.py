@@ -11,6 +11,7 @@ that size injectors from an intake-stream O₂ mass % are retained for tests.
 from __future__ import annotations
 
 import os
+import sys
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from math import pi
