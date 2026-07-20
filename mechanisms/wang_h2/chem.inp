@@ -1,0 +1,47 @@
+!This mechanism is intended for use by not-for-profit researchers only.
+!Any copying or !distribution of this mechanism, or use (in part or whole) in any 
+!commercial software is strictly forbidden without the written consent of the authors.
+!The Reaction model will be described in paper:
+!"A Comprehensive Kinetic Modelling Study of Hydrogen Combustion with Uncertainty Quantification", Fuel.
+!H. Wang, N. Slavinskaya, O. Haidn
+ELEMENTS 
+H O N AR HE
+END
+SPECIES
+H2   O2    H2O   H2O2
+H    O  	OH    HO2
+N2   AR   	HE 
+END
+REACTIONS    MOLES    KELVINS
+H+H+M=H2+M	1.003E+16	-0.394 	-291.2 		!R1
+H2/2.29/ H2O/13.80/ AR/1.00/ N2/	1.550 	/			
+H+O+M=OH+M	9.572E+18	-1.012 	5.2 		!R2
+H2/2.50/ H2O/10.00/ AR/	0.600 	/ N2/1.00/	HE/0.60/		
+H+O2(+M)=HO2(+M)	3.344E+12	0.483 	-32.9 		!R3
+LOW /	2.098E+19	-1.240 	-30.1 	/	!R3L
+H2/1.50/ H2O/10.00/ AR/	0.560 	/ N2/1.00/	HE/0.60/		
+TROE /	5.50E-01	 1.0E-33    1.0E+33    1.0E+33/			
+H+O2=OH+O	1.174E+15	-0.256 	8229.6 		!R4
+H+OH(+M)=H2O(+M)	9.127E+12	0.356 	-193.4 		!R5
+LOW /	4.498E+21	-1.810 	248.2 	/	!R5L
+H2/2.50/ H2O/10.00/ AR/	0.600 	/ N2/1.00/	HE/0.60/		
+TROE /	5.50E-01	1.00E-33    1.00E+33 1.00E+33 /			
+H2+O=OH+H	9.480E+03	2.919 	3162.0 		!R6
+H2+OH=H2O+H	4.536E+07	1.713 	1583.0 		!R7
+H2O2+H=HO2+H2	1.488E+07	1.977 	2058.0 		!R8
+H2O2+H=H2O+OH	4.874E+11	0.408 	1568.6 		!R9
+H2O2+O=OH+HO2	9.729E+06	1.998 	2001.8 		!R10
+H2O2+OH=H2O+HO2	5.588E+05	2.192 	-573.9 		!R11
+HO2+H=H2+O2	8.548E+09	1.222 	141.8 		!R12
+HO2+H=OH+OH	6.874E+12	0.395 	187.2 		!R13
+HO2+HO2=H2O2+O2	1.058E+04	2.443 	-1441.4 		!R14
+HO2+O=O2+OH	2.349E+14	-0.370 	-42.7 		!R15
+HO2+OH=H2O+O2	9.433E+08	1.353 	-902.1 		!R16
+O+O+M=O2+M	2.288E+10	0.933 	-1929.5 		!R17
+H2/2.50/ H2O/10.00/ AR/	0.600 	/ N2/1.00/	HE/0.60/		
+OH+OH=H2O+O	1.415E+05	2.289 	-818.4 		!R18
+H2O2(+M)=OH+OH(+M)	1.636E+14	-0.016 	24328.7 		!R19
+LOW /	2.276E+24	-2.311 	24528.0 	/	!R19L
+H2/2.50/ AR/	0.600 	/ H2O/5.10/ H2O2/5.20/ N2/1.00/ O2/0.79/	HE/0.60/		
+TROE /	5.50E-01	 1.00E-33    1.00E+33 1.00E+33/			
+END

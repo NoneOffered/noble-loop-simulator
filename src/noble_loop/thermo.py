@@ -102,11 +102,25 @@ class ThermoBackend:
         if basis == "mole":
             comp = self._composition_string(composition)
             self._gas.TDX = 300.0, density, comp  # T placeholder; overwritten
-            self._gas.UV = u, 1.0 / density
+            u_ref = float(self._gas.u)
+            cv_ref = max(float(self._gas.cv_mass), 500.0)
+            T_guess = float(np.clip(300.0 + (u - u_ref) / cv_ref, 200.0, 5000.0))
+            self._gas.TDX = T_guess, density, comp
+            try:
+                self._gas.UV = u, 1.0 / density
+            except ct.CanteraError:
+                self._gas.TDX = T_guess, density, comp
         elif basis == "mass":
-            # Array Y avoids rebuilding composition strings each CA sync
-            self._gas.TDY = 300.0, density, self._fill_Y(composition)
-            self._gas.UV = u, 1.0 / density
+            Y = self._fill_Y(composition)
+            self._gas.TDY = 300.0, density, Y
+            u_ref = float(self._gas.u)
+            cv_ref = max(float(self._gas.cv_mass), 500.0)
+            T_guess = float(np.clip(300.0 + (u - u_ref) / cv_ref, 200.0, 5000.0))
+            self._gas.TDY = T_guess, density, Y
+            try:
+                self._gas.UV = u, 1.0 / density
+            except ct.CanteraError:
+                self._gas.TDY = T_guess, density, Y
         else:
             raise ValueError("basis must be 'mole' or 'mass'")
         # lite=True: hot CA sync path — skip unused mole fractions / sound speed

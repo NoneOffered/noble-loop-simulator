@@ -30,12 +30,14 @@ class MotoredClosedCycleModel(ClosedCycleModel):
         heat_transfer_coeff_W_m2K: float = 0.0,
         wall_temperature_K: float = 450.0,
         adiabatic: bool = True,
+        record_trajectory: bool = True,
     ) -> None:
         self.backend = backend
         self.ca_step_deg = ca_step_deg
         self.heat_transfer_coeff_W_m2K = 0.0 if adiabatic else heat_transfer_coeff_W_m2K
         self.wall_temperature_K = wall_temperature_K
         self.adiabatic = adiabatic
+        self.record_trajectory = record_trajectory
         self.last_trajectory: dict[str, list[float]] = {}
 
     def integrate(self, ivc: IVCState) -> EVOState:
@@ -89,12 +91,13 @@ class MotoredClosedCycleModel(ClosedCycleModel):
             P = st.P
             T = st.T
 
-            traj["theta_local"].append(theta % 720.0)
-            traj["theta_path"].append(theta)
-            traj["P"].append(P)
-            traj["T"].append(T)
-            traj["V"].append(V_old)
-            traj["mass"].append(mass)
+            if self.record_trajectory:
+                traj["theta_local"].append(theta % 720.0)
+                traj["theta_path"].append(theta)
+                traj["P"].append(P)
+                traj["T"].append(T)
+                traj["V"].append(V_old)
+                traj["mass"].append(mass)
 
             wall_area = np.pi * geom.bore_m * geom.stroke_m + 2.0 * geom.piston_area_m2
             Q_dot = 0.0
@@ -117,11 +120,13 @@ class MotoredClosedCycleModel(ClosedCycleModel):
         st = self.backend.set_density_u_X(rho, u, Y, basis="mass")
         # Convert fluid −∫P dV into piston +∫P dV
         W_piston = -W_ind
-        self.last_trajectory = traj
+        self.last_trajectory = traj if self.record_trajectory else {}
 
         return EVOState(
             mass_kg=mass,
-            species_masses_kg={sp: mass * y for sp, y in st.Y.items()},
+            # Bookkeeping Y (not Cantera snapshot) so untracked mechanism
+            # species cannot leak into gas-exchange ballast on pack.
+            species_masses_kg={sp: mass * y for sp, y in Y.items() if y > 0.0},
             pressure_Pa=st.P,
             temperature_K=st.T,
             total_internal_energy_J=U,

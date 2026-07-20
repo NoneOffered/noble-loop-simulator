@@ -25,6 +25,7 @@ def test_pulse_mdot_fires_inside_window() -> None:
         enabled=True,
         Y={"H2": 1.0},
         h_J_per_kg=0.0,
+        temperature_K=300.0,
         mdot_kg_s=0.0,
         pulse_mass_kg=1e-4,
         pulse_start_deg=-20.0,

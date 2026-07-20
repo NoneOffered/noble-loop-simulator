@@ -1,6 +1,7 @@
 {
-  "trapped_mass_mean_kg": 0.0005650861016152822,
-  "ve_mean": 0.9651898951587157,
-  "mass_residual_rel": 0.0,
-  "energy_residual_rel": 0.0884140201944641
+  "trapped_mass_mean_kg": 0.0006327101876923815,
+  "ve_mean": 0.9944313659440601,
+  "mass_residual_rel": 1.5720931501039895e-13,
+  "energy_residual_rel": 0.7935159359137337,
+  "_note": "Updated for pure-Ar loop fill (2026-07); trapped mass rises vs O2+Ar IC."
 }

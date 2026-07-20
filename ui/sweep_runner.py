@@ -1,41 +1,65 @@
 """Operating-point mutations and parameter-sweep helpers for the Streamlit UI.
 
-Load is defined by the **O₂/Ar mass ratio**
+Load = absolute O₂ injector mass flow [g/s]; H₂ is stoichiometric:
 
-    r = ṁ_O₂ / ṁ_Ar,ref
+    ṁ_H₂ = ṁ_O₂ / 8    (mass; H₂ + ½ O₂ → H₂O)
 
-where ṁ_Ar,ref is the argon mass throughput of one engine cycle of
-displacement volume filled at intake P,T with pure Ar:
-
-    ṁ_Ar,ref = ρ_Ar(P_in, T_in) · V_d,total · (rpm / 120)
-
-Stoichiometric H₂ then follows from O₂ (mass):
-
-    ṁ_H₂ = ṁ_O₂ / 8
+Rates are held fixed during the run (``fixed_injection_mdot``). Legacy helpers
+that size injectors from an intake-stream O₂ mass % are retained for tests.
 """
 
 from __future__ import annotations
 
+import os
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from math import pi
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from noble_loop.plotting import figure_size, stamp_figure
+
 from noble_loop.config import SimulatorConfig
-from noble_loop.diagnostics import engine_performance
+from noble_loop.diagnostics import engine_performance, resolve_run_wiebe_params
 from noble_loop.engine import Engine, SimulationResult
 
 
 ProgressFn = Callable[[str], None] | None
 
+# Reference full load: ~former 20% O₂ stream fraction at 2000 rpm / 1 bar Ar fill
+STANDARD_O2_MDOT_G_S = 13.0
+# Legacy full-load definition (intake-stream O₂ mass %)
+STANDARD_O2_MASS_PCT = 20.0
+PA_PER_BAR = 1.0e5
+STANDARD_ATM_BAR = 1.01325
+
+# Initial sealed-loop fill (IM, EM, condenser, cylinders) — pure argon working fluid
+PURE_AR_LOOP_COMPOSITION: dict[str, float] = {"AR": 1.0}
+
 # H2 + 1/2 O2 → H2O : m_O2 / m_H2 = 32/4 = 8
 STOICH_O2_PER_H2_MASS = 8.0
 _R_UNIV = 8314.462618  # J/(kmol·K)
 _MW = {"AR": 39.948, "O2": 31.9988, "H2": 2.01588}
+
+
+def intake_pressure_bar(pressure_Pa: float) -> float:
+    return float(pressure_Pa) / PA_PER_BAR
+
+
+def intake_pressure_from_bar(pressure_bar: float) -> float:
+    return float(pressure_bar) * PA_PER_BAR
+
+
+def intake_temperature_celsius(temperature_K: float) -> float:
+    return float(temperature_K) - 273.15
+
+
+def intake_temperature_from_celsius(temperature_C: float) -> float:
+    return float(temperature_C) + 273.15
 
 
 def total_displacement_m3(cfg: SimulatorConfig) -> float:
@@ -44,35 +68,185 @@ def total_displacement_m3(cfg: SimulatorConfig) -> float:
     return v_one * int(cfg.engine.n_cylinders)
 
 
+def sealed_loop_volume_m3(cfg: SimulatorConfig) -> float:
+    """Approximate sealed CV volume (manifolds + condenser + mean cylinder)."""
+    g = cfg.geometry
+    v_swept = 0.25 * pi * float(g.bore_m) ** 2 * float(g.stroke_m)
+    v_clear = v_swept / (float(g.compression_ratio) - 1.0)
+    v_cyl_mean = v_clear + 0.5 * v_swept
+    n = int(cfg.engine.n_cylinders)
+    cd_vol = cfg.condenser.volume_m3 if cfg.condenser.enabled else 0.0
+    return (
+        float(cfg.pipes.intake_manifold_volume_m3)
+        + float(cfg.pipes.exhaust_manifold_volume_m3)
+        + float(cd_vol)
+        + n * v_cyl_mean
+    )
+
+
+def loop_inventory_mass_kg(
+    cfg: SimulatorConfig,
+    *,
+    pressure_Pa: float | None = None,
+    temperature_K: float | None = None,
+) -> float:
+    """Nominal Ar inventory mass for the sealed loop at fill P/T."""
+    P = float(pressure_Pa if pressure_Pa is not None else cfg.thermo.intake_pressure_Pa)
+    T = float(temperature_K if temperature_K is not None else cfg.thermo.intake_temperature_K)
+    R_ar = _R_UNIV / _MW["AR"]
+    rho = P / (R_ar * T)
+    return float(rho * sealed_loop_volume_m3(cfg))
+
+
 def argon_reference_mdot(
-    cfg: SimulatorConfig, *, speed_rpm: float | None = None
+    cfg: SimulatorConfig,
+    *,
+    speed_rpm: float | None = None,
+    pressure_Pa: float | None = None,
+    temperature_K: float | None = None,
 ) -> float:
     """Reference Ar mass throughput [kg/s] at intake P,T over V_d · cycle rate."""
     rpm = float(cfg.engine.speed_rpm if speed_rpm is None else speed_rpm)
-    P = float(cfg.thermo.intake_pressure_Pa)
-    T = float(cfg.thermo.intake_temperature_K)
+    P = float(cfg.thermo.intake_pressure_Pa if pressure_Pa is None else pressure_Pa)
+    T = float(cfg.thermo.intake_temperature_K if temperature_K is None else temperature_K)
     R_ar = _R_UNIV / _MW["AR"]
     rho_ar = P / (R_ar * T)
     return float(rho_ar * total_displacement_m3(cfg) * (rpm / 120.0))
 
 
-def baseline_h2_mdot(cfg: SimulatorConfig) -> float:
-    """Continuous H₂ injection rate [kg/s] from config (first H₂ injector)."""
-    for inj in cfg.injections:
-        if not inj.enabled:
-            continue
-        if inj.composition.get("H2", 0.0) >= 0.5 or "h2" in inj.id.lower():
-            return float(inj.mdot_kg_s)
-    return 0.0
-
-
-def baseline_o2_ar_mass_ratio(cfg: SimulatorConfig) -> float:
-    """O₂/Ar mass ratio implied by YAML H₂ ṁ (with stoich O₂) at config speed."""
-    mdot_ar = argon_reference_mdot(cfg)
-    if mdot_ar <= 0.0:
+def o2_mass_pct_to_o2_ar_ratio(o2_mass_pct: float) -> float:
+    """Convert O₂ mass % in (O₂+Ar) to m_O2/m_Ar."""
+    y = float(o2_mass_pct) / 100.0
+    if y <= 0.0:
         return 0.0
-    mdot_o2 = STOICH_O2_PER_H2_MASS * baseline_h2_mdot(cfg)
-    return float(mdot_o2 / mdot_ar)
+    if y >= 0.999:
+        y = 0.999
+    return y / (1.0 - y)
+
+
+def o2_ar_ratio_to_o2_mass_pct(o2_ar_mass_ratio: float) -> float:
+    """Convert m_O2/m_Ar to O₂ mass % in (O₂+Ar)."""
+    r = float(max(o2_ar_mass_ratio, 0.0))
+    return 100.0 * r / (1.0 + r)
+
+
+def reference_o2_mdot_at_standard(_cfg: SimulatorConfig | None = None) -> float:
+    """Canonical full-load O₂ injector rate [kg/s] (``STANDARD_O2_MDOT_G_S``)."""
+    return float(STANDARD_O2_MDOT_G_S) / 1000.0
+
+
+def mdots_from_o2_mdot_g_s(
+    mdot_o2_g_s: float,
+    *,
+    stoich_o2_per_h2: float = STOICH_O2_PER_H2_MASS,
+) -> tuple[float, float]:
+    """Return (ṁ_H₂, ṁ_O₂) [kg/s] for fixed O₂ rate [g/s] and stoich H₂."""
+    m_o2 = float(max(mdot_o2_g_s, 0.0)) / 1000.0
+    if m_o2 <= 0.0:
+        return 0.0, 0.0
+    return m_o2 / float(stoich_o2_per_h2), m_o2
+
+
+def mdots_from_load(
+    cfg: SimulatorConfig,
+    load_o2_g_s: float,
+    *,
+    speed_rpm: float | None = None,
+    pressure_Pa: float | None = None,
+    temperature_K: float | None = None,
+    **_ignored: Any,
+) -> tuple[float, float, float]:
+    """Return (ṁ_H₂, ṁ_O₂, ṁ_loop) for absolute O₂ load [g/s].
+
+    ``ṁ_loop`` is the reference Ar throughput (caption / diagnostics only);
+    injector rates do not scale with it.
+    """
+    mdot_h2, mdot_o2 = mdots_from_o2_mdot_g_s(load_o2_g_s)
+    mdot_loop = argon_reference_mdot(
+        cfg,
+        speed_rpm=speed_rpm,
+        pressure_Pa=pressure_Pa,
+        temperature_K=temperature_K,
+    )
+    return mdot_h2, mdot_o2, mdot_loop
+
+
+def o2_mass_fraction_in_intake_flow(
+    mdot_h2: float,
+    mdot_o2: float,
+    mdot_loop: float,
+) -> float:
+    """Achieved O₂ mass % in combined intake flow (loop + O₂ + H₂)."""
+    total = float(mdot_loop) + float(mdot_o2) + float(mdot_h2)
+    if total <= 0.0:
+        return 0.0
+    return 100.0 * float(mdot_o2) / total
+
+
+def mdots_from_o2_mass_pct(
+    cfg: SimulatorConfig,
+    o2_mass_pct: float,
+    *,
+    speed_rpm: float | None = None,
+    pressure_Pa: float | None = None,
+    temperature_K: float | None = None,
+) -> tuple[float, float, float]:
+    """Return (ṁ_H₂, ṁ_O₂, ṁ_loop) for dry-recycle open-loop O₂-% setpoint (legacy).
+
+    Assumes recycle is O₂-free argon at ``argon_reference_mdot``. Runtime gas
+    exchange **tops up** against actual recycle O₂ so the combined intake stream
+    (recycle + injectors) hits the same O₂ mass fraction without double-counting.
+
+    ``pressure_Pa`` / ``temperature_K`` override ``cfg.thermo`` so setpoints can be
+    sized at the intended loop fill before those fields are written onto ``cfg``.
+    """
+    from noble_loop.injection import mdots_topup_o2_target
+
+    y = float(max(o2_mass_pct, 0.0)) / 100.0
+    mdot_loop = argon_reference_mdot(
+        cfg,
+        speed_rpm=speed_rpm,
+        pressure_Pa=pressure_Pa,
+        temperature_K=temperature_K,
+    )
+    mdot_h2, mdot_o2 = mdots_topup_o2_target(mdot_loop, 0.0, y)
+    return mdot_h2, mdot_o2, mdot_loop
+
+
+def _apply_injector_mdots(
+    cfg: SimulatorConfig,
+    mdot_h2: float,
+    mdot_o2: float,
+) -> SimulatorConfig:
+    new_injs = []
+    for inj in cfg.injections:
+        if inj.composition.get("H2", 0.0) >= 0.5 or "h2" in inj.id.lower():
+            new_injs.append(inj.model_copy(update={"mdot_kg_s": float(mdot_h2)}))
+        elif inj.composition.get("O2", 0.0) >= 0.5 or "o2" in inj.id.lower():
+            new_injs.append(inj.model_copy(update={"mdot_kg_s": float(mdot_o2)}))
+        else:
+            new_injs.append(inj)
+    return cfg.model_copy(update={"injections": new_injs})
+
+
+def mdots_topup_o2_target(
+    mdot_recycle: float,
+    y_o2_recycle: float,
+    y_o2_target: float,
+    *,
+    y_h2_recycle: float = 0.0,
+    stoich_o2_per_h2: float = STOICH_O2_PER_H2_MASS,
+) -> tuple[float, float]:
+    """UI re-export of :func:`noble_loop.injection.mdots_topup_o2_target`."""
+    from noble_loop.injection import mdots_topup_o2_target as _topup
+
+    return _topup(
+        mdot_recycle,
+        y_o2_recycle,
+        y_o2_target,
+        y_h2_recycle=y_h2_recycle,
+        stoich_o2_per_h2=stoich_o2_per_h2,
+    )
 
 
 def mdots_from_o2_ar_ratio(
@@ -81,23 +255,18 @@ def mdots_from_o2_ar_ratio(
     *,
     speed_rpm: float | None = None,
 ) -> tuple[float, float, float]:
-    """Return (ṁ_H₂, ṁ_O₂, ṁ_Ar,ref) [kg/s] for a target O₂/Ar mass ratio."""
-    r = float(max(o2_ar_mass_ratio, 0.0))
-    mdot_ar = argon_reference_mdot(cfg, speed_rpm=speed_rpm)
-    mdot_o2 = r * mdot_ar
-    mdot_h2 = mdot_o2 / STOICH_O2_PER_H2_MASS
-    return mdot_h2, mdot_o2, mdot_ar
+    pct = o2_ar_ratio_to_o2_mass_pct(o2_ar_mass_ratio)
+    return mdots_from_o2_mass_pct(cfg, pct, speed_rpm=speed_rpm)
 
 
-def composition_from_o2_ar_ratio(o2_ar_mass_ratio: float) -> dict[str, float]:
-    """Mole fractions for stoich H₂/O₂/Ar with mass ratio m_O2/m_Ar = r."""
-    r = float(max(o2_ar_mass_ratio, 0.0))
-    # Mass basis: Ar = 1, O2 = r, H2 = r/8
-    masses = {
-        "AR": 1.0,
-        "O2": r,
-        "H2": r / STOICH_O2_PER_H2_MASS,
-    }
+def composition_from_o2_mass_pct(
+    o2_mass_pct: float, *, with_stoich_h2: bool = False
+) -> dict[str, float]:
+    """Mole fractions for O₂/Ar oxidizer at given O₂ mass % (optional stoich H₂)."""
+    r = o2_mass_pct_to_o2_ar_ratio(o2_mass_pct)
+    masses: dict[str, float] = {"AR": 1.0, "O2": r}
+    if with_stoich_h2 and r > 0.0:
+        masses["H2"] = r / STOICH_O2_PER_H2_MASS
     moles = {sp: masses[sp] / _MW[sp] for sp in masses}
     ntot = sum(moles.values())
     if ntot <= 0.0:
@@ -105,48 +274,180 @@ def composition_from_o2_ar_ratio(o2_ar_mass_ratio: float) -> dict[str, float]:
     return {sp: moles[sp] / ntot for sp in moles}
 
 
+def composition_from_o2_ar_ratio(o2_ar_mass_ratio: float) -> dict[str, float]:
+    return composition_from_o2_mass_pct(o2_ar_ratio_to_o2_mass_pct(o2_ar_mass_ratio))
+
+
 def apply_operating_point(
     cfg: SimulatorConfig,
     *,
     speed_rpm: float,
+    mdot_o2_g_s: float | None = None,
+    o2_mass_pct: float | None = None,
     o2_ar_mass_ratio: float | None = None,
+    system_pressure_Pa: float | None = None,
+    intake_pressure_Pa: float | None = None,
+    intake_temperature_K: float | None = None,
     max_cycles: int | None = None,
     ca_step_deg: float | None = None,
+    stop_on_convergence: bool | None = None,
+    injection_avg_cycles: int | None = None,
     sync_initial_composition: bool = True,
 ) -> SimulatorConfig:
-    """Deep-copy config with speed / O₂–Ar load / optional numerics overrides."""
-    out = cfg.model_copy(deep=True)
-    out.engine = out.engine.model_copy(update={"speed_rpm": float(speed_rpm)})
+    """Deep-copy config with speed / load / loop fill / numerics overrides.
 
-    if o2_ar_mass_ratio is not None:
-        mdot_h2, mdot_o2, _mdot_ar = mdots_from_o2_ar_ratio(
-            out, o2_ar_mass_ratio, speed_rpm=float(speed_rpm)
-        )
-        new_injs = []
-        for inj in out.injections:
-            if inj.composition.get("H2", 0.0) >= 0.5 or "h2" in inj.id.lower():
-                new_injs.append(inj.model_copy(update={"mdot_kg_s": mdot_h2}))
-            elif inj.composition.get("O2", 0.0) >= 0.5 or "o2" in inj.id.lower():
-                new_injs.append(inj.model_copy(update={"mdot_kg_s": mdot_o2}))
-            else:
-                new_injs.append(inj)
-        out.injections = new_injs
+    Prefer ``mdot_o2_g_s`` (absolute O₂ rate, stoich H₂, rates held fixed).
+    ``o2_mass_pct`` / ``o2_ar_mass_ratio`` remain as legacy stream-fraction sizing.
+    """
+    out = cfg.model_copy(deep=True)
+
+    if mdot_o2_g_s is None and o2_mass_pct is None and o2_ar_mass_ratio is not None:
+        o2_mass_pct = o2_ar_ratio_to_o2_mass_pct(o2_ar_mass_ratio)
+
+    # Apply loop fill P/T *before* sizing injectors when using O₂-% (ṁ ∝ ρ).
+    thermo_upd: dict[str, Any] = {}
+    P_fill = system_pressure_Pa if system_pressure_Pa is not None else intake_pressure_Pa
+    if P_fill is not None:
+        P_fill = float(P_fill)
+        # Closed loop: uniform initial fill across IM, EM, condenser, and cylinders.
+        thermo_upd["intake_pressure_Pa"] = P_fill
+        thermo_upd["exhaust_pressure_Pa"] = P_fill
+    if intake_temperature_K is not None:
+        thermo_upd["intake_temperature_K"] = float(intake_temperature_K)
+    if thermo_upd:
+        out.thermo = out.thermo.model_copy(update=thermo_upd)
+
+    if mdot_o2_g_s is not None:
+        mdot_h2, mdot_o2 = mdots_from_o2_mdot_g_s(float(mdot_o2_g_s))
+        out = _apply_injector_mdots(out, mdot_h2, mdot_o2)
+        out = out.model_copy(update={"fixed_injection_mdot": True})
         if sync_initial_composition:
-            x = composition_from_o2_ar_ratio(o2_ar_mass_ratio)
+            x = dict(PURE_AR_LOOP_COMPOSITION)
             out.thermo = out.thermo.model_copy(
                 update={
-                    "intake_composition": dict(x),
+                    "intake_composition": x,
                     "exhaust_composition": dict(x),
                 }
             )
+    elif o2_mass_pct is not None:
+        pct = float(o2_mass_pct)
+        mdot_h2, mdot_o2, _mdot_loop = mdots_from_o2_mass_pct(
+            out,
+            pct,
+            speed_rpm=float(speed_rpm),
+        )
+        out = _apply_injector_mdots(out, mdot_h2, mdot_o2)
+        out = out.model_copy(update={"fixed_injection_mdot": False})
+        if sync_initial_composition:
+            x = dict(PURE_AR_LOOP_COMPOSITION)
+            out.thermo = out.thermo.model_copy(
+                update={
+                    "intake_composition": x,
+                    "exhaust_composition": dict(x),
+                }
+            )
+
+    out.engine = out.engine.model_copy(update={"speed_rpm": float(speed_rpm)})
+
+    if injection_avg_cycles is not None:
+        out = out.model_copy(update={"injection_avg_cycles": int(injection_avg_cycles)})
 
     num_upd: dict[str, Any] = {}
     if max_cycles is not None:
         num_upd["max_cycles"] = int(max_cycles)
     if ca_step_deg is not None:
         num_upd["ca_step_deg"] = float(ca_step_deg)
+    if stop_on_convergence is not None:
+        num_upd["stop_on_convergence"] = bool(stop_on_convergence)
     if num_upd:
         out.numerics = out.numerics.model_copy(update=num_upd)
+    return out
+
+
+
+def _section_update(model: Any, updates: Mapping[str, Any] | None) -> Any:
+    """Copy a Pydantic model with only known fields from *updates*."""
+    if not updates:
+        return model
+    allowed = set(model.model_fields.keys())
+    upd = {k: v for k, v in updates.items() if k in allowed and v is not None}
+    return model.model_copy(update=upd) if upd else model
+
+
+def apply_ui_overrides(
+    cfg: SimulatorConfig,
+    overrides: Mapping[str, Any] | None,
+) -> SimulatorConfig:
+    """Deep-copy config with engine / condenser / HT / combustion / valve overrides.
+
+    Expected keys (all optional)::
+
+        geometry, condenser, heat_transfer, combustion_placeholder, numerics,
+        valves: {intake: {...}, exhaust: {...}},
+        injection_temperature_K, exhaust_temperature_K
+    """
+    if not overrides:
+        return cfg.model_copy(deep=True)
+    out = cfg.model_copy(deep=True)
+
+    if "geometry" in overrides:
+        out.geometry = _section_update(out.geometry, overrides.get("geometry"))
+    if "condenser" in overrides:
+        out.condenser = _section_update(out.condenser, overrides.get("condenser"))
+    if "heat_transfer" in overrides:
+        out.heat_transfer = _section_update(
+            out.heat_transfer, overrides.get("heat_transfer")
+        )
+    if "combustion_placeholder" in overrides:
+        out.combustion_placeholder = _section_update(
+            out.combustion_placeholder, overrides.get("combustion_placeholder")
+        )
+    if "numerics" in overrides:
+        out.numerics = _section_update(out.numerics, overrides.get("numerics"))
+
+    valves_ov = overrides.get("valves")
+    if isinstance(valves_ov, Mapping):
+        intake_ov = valves_ov.get("intake")
+        exhaust_ov = valves_ov.get("exhaust")
+        v_upd: dict[str, Any] = {}
+        if isinstance(intake_ov, Mapping):
+            v_upd["intake"] = _section_update(out.valves.intake, intake_ov)
+        if isinstance(exhaust_ov, Mapping):
+            v_upd["exhaust"] = _section_update(out.valves.exhaust, exhaust_ov)
+        if v_upd:
+            out.valves = out.valves.model_copy(update=v_upd)
+
+    if overrides.get("injection_temperature_K") is not None:
+        T_inj = float(overrides["injection_temperature_K"])
+        out = out.model_copy(
+            update={
+                "injections": [
+                    inj.model_copy(update={"temperature_K": T_inj})
+                    for inj in out.injections
+                ]
+            }
+        )
+
+    if overrides.get("exhaust_temperature_K") is not None:
+        out.thermo = out.thermo.model_copy(
+            update={"exhaust_temperature_K": float(overrides["exhaust_temperature_K"])}
+        )
+
+    return out
+
+
+def apply_valve_timing_opt(
+    cfg: SimulatorConfig,
+    overrides: Mapping[str, Any] | None,
+) -> SimulatorConfig:
+    """Deep-copy config with valve-timing seeker overrides from the UI."""
+    if not overrides:
+        return cfg.model_copy(deep=True)
+    out = cfg.model_copy(deep=True)
+    allowed = set(out.valve_timing_opt.model_fields.keys())
+    upd = {k: v for k, v in overrides.items() if k in allowed}
+    if upd:
+        out.valve_timing_opt = out.valve_timing_opt.model_copy(update=upd)
     return out
 
 
@@ -154,16 +455,24 @@ def _kpi_row(
     result: SimulationResult,
     *,
     speed_rpm: float,
-    o2_ar_mass_ratio: float,
-    load_frac: float,
+    mdot_o2_g_s: float,
     mdot_h2_kg_s: float,
     mdot_o2_kg_s: float,
+    intake_pressure_Pa: float | None = None,
+    intake_temperature_K: float | None = None,
+    mdot_loop_kg_s: float | None = None,
 ) -> dict[str, Any]:
     perf = engine_performance(result)
-    return {
+    load_frac = float(mdot_o2_g_s) / float(STANDARD_O2_MDOT_G_S) if STANDARD_O2_MDOT_G_S > 0 else 0.0
+    o2_pct = float("nan")
+    if mdot_loop_kg_s is not None:
+        o2_pct = o2_mass_fraction_in_intake_flow(mdot_h2_kg_s, mdot_o2_kg_s, mdot_loop_kg_s)
+    row: dict[str, Any] = {
         "speed_rpm": float(speed_rpm),
-        "o2_ar_mass_ratio": float(o2_ar_mass_ratio),
+        "mdot_o2_g_s": float(mdot_o2_g_s),
         "load_frac": float(load_frac),
+        "o2_mass_pct": float(o2_pct),
+        "load_pct": float(mdot_o2_g_s),  # alias: load value in g/s
         "mdot_h2_kg_s": float(mdot_h2_kg_s),
         "mdot_o2_kg_s": float(mdot_o2_kg_s),
         "converged": bool(result.converged),
@@ -172,14 +481,44 @@ def _kpi_row(
         "brake_power_est_kW": float(perf.get("brake_power_est_kW") or 0.0),
         "electric_power_est_kW": float(perf.get("electric_power_est_kW") or 0.0),
         "IMEP_bar_mean": float(perf.get("IMEP_bar_mean") or 0.0),
+        "CMEP_bar_mean": float(perf.get("CMEP_bar_mean") or 0.0),
+        "PMEP_bar_mean": float(perf.get("PMEP_bar_mean") or 0.0),
+        "PMEP_loss_bar_mean": float(perf.get("PMEP_loss_bar_mean") or 0.0),
+        "FMEP_bar_mean": float(perf.get("FMEP_bar_mean") or 0.0),
+        "BMEP_bar_mean": float(perf.get("BMEP_bar_mean") or 0.0),
+        "mechanical_efficiency": float(perf.get("mechanical_efficiency") or float("nan")),
+        "friction_power_kW": float(perf.get("friction_power_kW") or 0.0),
+        "pumping_power_kW": float(perf.get("pumping_power_kW") or 0.0),
         "eta_indicated_thermal": float(perf.get("eta_indicated_thermal") or 0.0),
+        "eta_brake_thermal": float(perf.get("eta_brake_thermal") or 0.0),
         "ISFC_g_per_kWh": float(perf.get("ISFC_g_per_kWh") or float("nan")),
         "volumetric_efficiency_mean": float(
             perf.get("volumetric_efficiency_mean") or float("nan")
         ),
         "fuel_mass_kg_cycle": float(perf.get("fuel_mass_kg_cycle") or 0.0),
         "P_peak_bar": float(np.mean(perf.get("P_peak_Pa_per_cyl") or [0.0]) / 1e5),
+        "dP_dtheta_max_bar_per_deg": float(
+            perf.get("dP_dtheta_max_bar_per_deg")
+            if perf.get("dP_dtheta_max_bar_per_deg") is not None
+            else np.mean(perf.get("dP_dtheta_max_Pa_per_deg_per_cyl") or [0.0]) / 1e5
+        ),
     }
+    wp = resolve_run_wiebe_params(result=result, perf=perf)
+    cp = result.cfg.combustion_placeholder
+    spark = getattr(cp, "spark_timing_deg_aTDC", None)
+    row["spark_timing_deg_aTDC"] = (
+        float(spark) if spark is not None else float(wp["soc_deg"])
+    )
+    row["soc_deg"] = float(wp["soc_deg"])
+    row["combustion_duration_deg"] = float(wp["duration_deg"])
+    if intake_pressure_Pa is not None:
+        row["intake_pressure_Pa"] = float(intake_pressure_Pa)
+        row["intake_pressure_bar"] = intake_pressure_bar(intake_pressure_Pa)
+        row["intake_pressure_gauge_bar"] = intake_pressure_bar(intake_pressure_Pa) - STANDARD_ATM_BAR
+    if intake_temperature_K is not None:
+        row["intake_temperature_K"] = float(intake_temperature_K)
+        row["intake_temperature_C"] = intake_temperature_celsius(intake_temperature_K)
+    return row
 
 
 def run_operating_point(
@@ -187,44 +526,236 @@ def run_operating_point(
     *,
     mode: str,
     speed_rpm: float,
-    o2_ar_mass_ratio: float,
-    load_frac: float = 1.0,
+    mdot_o2_g_s: float,
+    intake_pressure_Pa: float | None = None,
+    intake_temperature_K: float | None = None,
+    system_pressure_Pa: float | None = None,
     max_cycles: int | None = None,
     ca_step_deg: float | None = None,
     progress: ProgressFn = None,
+    log_engine_cycles: bool = True,
 ) -> tuple[dict[str, Any], SimulationResult]:
-    """Run one (N, O₂/Ar) point and return KPI row + SimulationResult."""
-    mdot_h2, mdot_o2, _ = mdots_from_o2_ar_ratio(
-        cfg, o2_ar_mass_ratio, speed_rpm=speed_rpm
+    """Run one (N, ṁ_O₂) point and return KPI row + SimulationResult.
+
+    When ``log_engine_cycles`` is False, ``progress`` is not forwarded into
+    ``Engine.run`` (use for sweeps so the run log stays point-level).
+    """
+    P_sys = system_pressure_Pa if system_pressure_Pa is not None else intake_pressure_Pa
+    mdot_h2, mdot_o2, mdot_loop = mdots_from_load(
+        cfg,
+        mdot_o2_g_s,
+        speed_rpm=speed_rpm,
+        pressure_Pa=P_sys,
+        temperature_K=intake_temperature_K,
     )
     point_cfg = apply_operating_point(
         cfg,
         speed_rpm=speed_rpm,
-        o2_ar_mass_ratio=o2_ar_mass_ratio,
+        mdot_o2_g_s=mdot_o2_g_s,
+        system_pressure_Pa=P_sys,
+        intake_temperature_K=intake_temperature_K,
         max_cycles=max_cycles,
         ca_step_deg=ca_step_deg,
     )
+    P_fill = float(point_cfg.thermo.intake_pressure_Pa)
+    T_im = float(point_cfg.thermo.intake_temperature_K)
     eng = Engine(point_cfg, mode=mode)
-    result = eng.run(progress=progress)
+    result = eng.run(
+        max_cycles=max_cycles,
+        ca_step_deg=ca_step_deg,
+        lite_logging=not log_engine_cycles,
+        progress=progress if log_engine_cycles else None,
+    )
     row = _kpi_row(
         result,
         speed_rpm=speed_rpm,
-        o2_ar_mass_ratio=o2_ar_mass_ratio,
-        load_frac=load_frac,
+        mdot_o2_g_s=mdot_o2_g_s,
         mdot_h2_kg_s=mdot_h2,
         mdot_o2_kg_s=mdot_o2,
+        intake_pressure_Pa=P_fill,
+        intake_temperature_K=T_im,
+        mdot_loop_kg_s=mdot_loop,
     )
+    row["system_pressure_Pa"] = P_fill
+    row["system_pressure_bar"] = intake_pressure_bar(P_fill)
+    row["system_pressure_gauge_bar"] = intake_pressure_bar(P_fill) - STANDARD_ATM_BAR
     return row, result
 
 
 @dataclass
 class SweepSpec:
     speeds_rpm: Sequence[float]
-    load_fracs: Sequence[float]
-    o2_ar_full: float
+    mdot_o2_g_s: Sequence[float]
     mode: str = "fired"
-    max_cycles: int = 8
+    max_cycles: int = 25
     ca_step_deg: float = 2.0
+    system_pressure_Pa: float | None = None
+    intake_pressure_Pa: float | None = None  # legacy alias for system_pressure_Pa
+    intake_temperature_K: float | None = None
+    n_workers: int | None = None  # None → all CPUs (capped by number of points)
+
+
+def effective_sweep_workers(n_points: int, n_workers: int | None = None) -> int:
+    """Return worker count for a sweep (≥1, ≤ n_points, ≤ available CPUs)."""
+    if n_points <= 1:
+        return 1
+    cap = os.cpu_count() or 1
+    want = cap if n_workers is None else max(1, int(n_workers))
+    return min(want, n_points)
+
+
+def _failed_sweep_row(
+    *,
+    speed_rpm: float,
+    mdot_o2_g_s: float,
+    error: str,
+) -> dict[str, Any]:
+    """Minimal KPI row when a sweep point raises."""
+    load_frac = (
+        float(mdot_o2_g_s) / float(STANDARD_O2_MDOT_G_S)
+        if STANDARD_O2_MDOT_G_S > 0
+        else 0.0
+    )
+    return {
+        "speed_rpm": float(speed_rpm),
+        "mdot_o2_g_s": float(mdot_o2_g_s),
+        "load_frac": float(load_frac),
+        "load_pct": float(mdot_o2_g_s),
+        "converged": False,
+        "cycles_run": 0,
+        "error": str(error),
+    }
+
+
+def _sweep_point_job(
+    payload: tuple[
+        int,
+        dict[str, Any],
+        str,
+        float,
+        float,
+        int | None,
+        float | None,
+        float | None,
+        float | None,
+    ],
+) -> tuple[int, dict[str, Any]]:
+    """Run one (speed, ṁ_O₂) point in a worker process."""
+    idx, cfg_dict, mode, rpm, o2_g_s, max_cycles, ca_step_deg, system_P, intake_T = payload
+    cfg = SimulatorConfig.model_validate(cfg_dict)
+    try:
+        row, _ = run_operating_point(
+            cfg,
+            mode=mode,
+            speed_rpm=rpm,
+            mdot_o2_g_s=o2_g_s,
+            system_pressure_Pa=system_P,
+            intake_temperature_K=intake_T,
+            max_cycles=max_cycles,
+            ca_step_deg=ca_step_deg,
+            progress=None,
+        )
+        row.setdefault("error", "")
+    except Exception as exc:  # noqa: BLE001 — isolate worker failures
+        row = _failed_sweep_row(
+            speed_rpm=float(rpm), mdot_o2_g_s=float(o2_g_s), error=str(exc)
+        )
+    return idx, row
+
+
+def _run_sweep_sequential(
+    cfg: SimulatorConfig,
+    spec: SweepSpec,
+    pts: list[tuple[float, float]],
+    *,
+    progress: ProgressFn = None,
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    total = len(pts)
+    for i, (rpm, o2_g_s) in enumerate(pts, start=1):
+        mdot_h2, mdot_o2, mdot_loop = mdots_from_load(
+            cfg, float(o2_g_s), speed_rpm=float(rpm)
+        )
+        if progress:
+            progress(
+                f"Sweep {i}/{total}: {rpm:.0f} rpm | O₂={o2_g_s:.2f} g/s | "
+                f"mdot_O2={mdot_o2:.4e} | mdot_H2={mdot_h2:.4e} "
+                f"| mdot_loop={mdot_loop:.4e}"
+            )
+        try:
+            row, _ = run_operating_point(
+                cfg,
+                mode=spec.mode,
+                speed_rpm=float(rpm),
+                mdot_o2_g_s=float(o2_g_s),
+                system_pressure_Pa=spec.system_pressure_Pa or spec.intake_pressure_Pa,
+                intake_temperature_K=spec.intake_temperature_K,
+                max_cycles=spec.max_cycles,
+                ca_step_deg=spec.ca_step_deg,
+                progress=progress,
+                log_engine_cycles=False,
+            )
+            row.setdefault("error", "")
+        except Exception as exc:  # noqa: BLE001 — keep sweep going
+            if progress:
+                progress(f"Sweep point FAILED @ {rpm:.0f} rpm / {o2_g_s:.2f} g/s: {exc}")
+            row = _failed_sweep_row(
+                speed_rpm=float(rpm), mdot_o2_g_s=float(o2_g_s), error=str(exc)
+            )
+        rows.append(row)
+    return rows
+
+
+def _run_sweep_parallel(
+    cfg: SimulatorConfig,
+    spec: SweepSpec,
+    pts: list[tuple[float, float]],
+    *,
+    workers: int,
+    progress: ProgressFn = None,
+) -> list[dict[str, Any]]:
+    total = len(pts)
+    cfg_dict = cfg.model_dump(mode="python")
+    payloads = [
+        (
+            i,
+            cfg_dict,
+            spec.mode,
+            float(rpm),
+            float(o2_g_s),
+            spec.max_cycles,
+            spec.ca_step_deg,
+            spec.system_pressure_Pa or spec.intake_pressure_Pa,
+            spec.intake_temperature_K,
+        )
+        for i, (rpm, o2_g_s) in enumerate(pts)
+    ]
+    rows: list[dict[str, Any] | None] = [None] * total
+    done = 0
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_sweep_point_job, p) for p in payloads]
+        for fut in as_completed(futures):
+            idx, row = fut.result()
+            rows[idx] = row
+            done += 1
+            if progress:
+                rpm, o2_g_s = pts[idx]
+                err = str(row.get("error") or "")
+                if err:
+                    progress(
+                        f"Sweep {done}/{total} ({workers} workers): {rpm:.0f} rpm | "
+                        f"O₂={o2_g_s:.2f} g/s | FAILED: {err}"
+                    )
+                else:
+                    mdot_h2, mdot_o2, mdot_loop = mdots_from_load(
+                        cfg, float(o2_g_s), speed_rpm=float(rpm)
+                    )
+                    progress(
+                        f"Sweep {done}/{total} ({workers} workers): {rpm:.0f} rpm | "
+                        f"O₂={o2_g_s:.2f} g/s | mdot_O2={mdot_o2:.4e} | "
+                        f"mdot_H2={mdot_h2:.4e} | mdot_loop={mdot_loop:.4e}"
+                    )
+    return [r for r in rows if r is not None]
 
 
 def run_sweep(
@@ -233,33 +764,18 @@ def run_sweep(
     *,
     progress: ProgressFn = None,
 ) -> pd.DataFrame:
-    """Cartesian speed × load sweep → DataFrame of KPIs.
+    """Cartesian speed × O₂ [g/s] sweep → DataFrame of KPIs.
 
-    ``load_frac`` scales the full-load O₂/Ar mass ratio.
+    Points run in parallel across all CPU cores by default (``spec.n_workers``).
     """
-    rows: list[dict[str, Any]] = []
-    pts = [(n, lf) for n in spec.speeds_rpm for lf in spec.load_fracs]
-    total = len(pts)
-    for i, (rpm, lf) in enumerate(pts, start=1):
-        r = float(spec.o2_ar_full) * float(lf)
-        mdot_h2, mdot_o2, mdot_ar = mdots_from_o2_ar_ratio(cfg, r, speed_rpm=float(rpm))
+    pts = [(float(n), float(g)) for n in spec.speeds_rpm for g in spec.mdot_o2_g_s]
+    workers = effective_sweep_workers(len(pts), spec.n_workers)
+    if workers <= 1:
+        rows = _run_sweep_sequential(cfg, spec, pts, progress=progress)
+    else:
         if progress:
-            progress(
-                f"Sweep {i}/{total}: {rpm:.0f} rpm | load {100 * lf:.0f}% | "
-                f"O2/Ar={r:.4e} | mdot_O2={mdot_o2:.4e} | mdot_H2={mdot_h2:.4e} "
-                f"| mdot_Ar,ref={mdot_ar:.4e}"
-            )
-        row, _ = run_operating_point(
-            cfg,
-            mode=spec.mode,
-            speed_rpm=float(rpm),
-            o2_ar_mass_ratio=r,
-            load_frac=float(lf),
-            max_cycles=spec.max_cycles,
-            ca_step_deg=spec.ca_step_deg,
-            progress=progress,
-        )
-        rows.append(row)
+            progress(f"Parallel sweep: {len(pts)} points on {workers} workers")
+        rows = _run_sweep_parallel(cfg, spec, pts, workers=workers, progress=progress)
     return pd.DataFrame(rows)
 
 
@@ -267,22 +783,29 @@ def run_full_load_curve(
     cfg: SimulatorConfig,
     *,
     speeds_rpm: Sequence[float],
-    o2_ar_mass_ratio: float,
+    mdot_o2_g_s: float = STANDARD_O2_MDOT_G_S,
     mode: str = "fired",
-    max_cycles: int = 8,
+    max_cycles: int = 25,
     ca_step_deg: float = 2.0,
+    intake_pressure_Pa: float | None = None,
+    system_pressure_Pa: float | None = None,
+    intake_temperature_K: float | None = None,
+    n_workers: int | None = None,
     progress: ProgressFn = None,
 ) -> pd.DataFrame:
-    """Fixed O₂/Ar mass ratio (full load) vs speed."""
+    """Fixed O₂ injector rate [g/s] (default full load) vs speed."""
+    P_sys = system_pressure_Pa if system_pressure_Pa is not None else intake_pressure_Pa
     return run_sweep(
         cfg,
         SweepSpec(
             speeds_rpm=speeds_rpm,
-            load_fracs=[1.0],
-            o2_ar_full=o2_ar_mass_ratio,
+            mdot_o2_g_s=[mdot_o2_g_s],
             mode=mode,
             max_cycles=max_cycles,
             ca_step_deg=ca_step_deg,
+            system_pressure_Pa=P_sys,
+            intake_temperature_K=intake_temperature_K,
+            n_workers=n_workers,
         ),
         progress=progress,
     )
@@ -316,76 +839,56 @@ def linspace_or_list(
 
 
 def plot_full_load_curves(df: pd.DataFrame) -> plt.Figure:
-    """Power / IMEP / η / ISFC vs speed at full load."""
+    """Power / IMEP / η / ISFC vs speed at fixed O₂ rate (Seaborn)."""
+    from ui.interactive_charts import fig_full_load_curves
+
     d = df.sort_values("speed_rpm")
-    fig, axes = plt.subplots(2, 2, figsize=(9.5, 6.2), constrained_layout=True)
-    x = d["speed_rpm"]
-
-    axes[0, 0].plot(x, d["indicated_power_kW"], "o-", color="#1d4ed8", label="Indicated")
-    axes[0, 0].plot(x, d["brake_power_est_kW"], "s--", color="#64748b", label="Brake (est.)")
-    axes[0, 0].plot(x, d["electric_power_est_kW"], "^:", color="#0f766e", label="Electric (est.)")
-    axes[0, 0].set_ylabel("Power [kW]")
-    axes[0, 0].set_title("Full-load power–speed")
-    axes[0, 0].legend(fontsize=8)
-
-    axes[0, 1].plot(x, d["IMEP_bar_mean"], "o-", color="#b45309")
-    axes[0, 1].set_ylabel("IMEP [bar]")
-    axes[0, 1].set_title("Mean IMEP")
-
-    axes[1, 0].plot(x, 100.0 * d["eta_indicated_thermal"], "o-", color="#7c3aed")
-    axes[1, 0].set_ylabel("η_i [%]")
-    axes[1, 0].set_xlabel("Speed [rpm]")
-    axes[1, 0].set_title("Indicated thermal efficiency")
-
-    axes[1, 1].plot(x, d["ISFC_g_per_kWh"], "o-", color="#be123c")
-    axes[1, 1].set_ylabel("ISFC [g/kWh]")
-    axes[1, 1].set_xlabel("Speed [rpm]")
-    axes[1, 1].set_title("ISFC")
-
-    for ax in axes.ravel():
-        ax.grid(True, alpha=0.35)
+    if "mdot_o2_g_s" in d.columns:
+        o2_lab = f"{float(d['mdot_o2_g_s'].iloc[0]):.1f} g/s O2"
+    elif "o2_mass_pct" in d.columns:
+        o2_lab = f"{float(d['o2_mass_pct'].iloc[0]):.0f}% O2 mass"
+    else:
+        o2_lab = f"{STANDARD_O2_MDOT_G_S:.0f} g/s O2"
+    fig = fig_full_load_curves(df)
+    if fig is None:
+        fig, ax = plt.subplots(figsize=figure_size(width=8.0), constrained_layout=True)
+        ax.text(0.5, 0.5, "No sweep data", ha="center", va="center", transform=ax.transAxes)
+    stamp_figure(fig, "NL-CH-16", subtitle=o2_lab)
     return fig
 
 
-def plot_load_map(df: pd.DataFrame, quantity: str = "indicated_power_kW") -> plt.Figure:
-    """Contour / heatmap of a KPI over speed × load (O₂/Ar fraction)."""
-    labels = {
-        "indicated_power_kW": ("Indicated power [kW]", "Indicated power map"),
-        "IMEP_bar_mean": ("IMEP [bar]", "IMEP map"),
-        "eta_indicated_thermal": ("η_i [-]", "Efficiency map"),
-        "ISFC_g_per_kWh": ("ISFC [g/kWh]", "ISFC map"),
-    }
-    ylab, title = labels.get(quantity, (quantity, quantity))
-    pivot = df.pivot_table(
-        index="load_frac", columns="speed_rpm", values=quantity, aggfunc="mean"
-    )
-    pivot = pivot.sort_index(ascending=True)
-    pivot = pivot.reindex(sorted(pivot.columns), axis=1)
+def plot_load_map(
+    df: pd.DataFrame,
+    quantity: str = "indicated_power_kW",
+    *,
+    y_column: str | None = None,
+) -> plt.Figure:
+    """Heatmap of a KPI over speed × load (Seaborn / Plotly)."""
+    from ui.interactive_charts import fig_load_map
 
-    fig, ax = plt.subplots(figsize=(8.5, 4.8), constrained_layout=True)
-    Z = pivot.to_numpy(dtype=float)
-    if quantity == "eta_indicated_thermal":
-        Z = 100.0 * Z
-        ylab = "η_i [%]"
-    X = np.asarray(pivot.columns, dtype=float)
-    Y = 100.0 * np.asarray(pivot.index, dtype=float)
-    if X.size >= 2 and Y.size >= 2:
-        pc = ax.contourf(X, Y, Z, levels=12, cmap="viridis")
-        fig.colorbar(pc, ax=ax, label=ylab)
-    else:
-        im = ax.imshow(
-            Z,
-            origin="lower",
-            aspect="auto",
-            extent=[X.min(), X.max(), Y.min(), Y.max()],
-            cmap="viridis",
-        )
-        fig.colorbar(im, ax=ax, label=ylab)
-    ax.scatter(df["speed_rpm"], 100.0 * df["load_frac"], c="w", s=18, alpha=0.7, zorder=3)
-    ax.set_xlabel("Speed [rpm]")
-    ax.set_ylabel("Load [% of full O₂/Ar mass ratio]")
-    ax.set_title(title)
-    ax.grid(True, alpha=0.25)
+    labels = {
+        "indicated_power_kW": "Indicated power map",
+        "IMEP_bar_mean": "IMEP map",
+        "CMEP_bar_mean": "Closed-cycle MEP map",
+        "PMEP_bar_mean": "Pumping MEP map (signed)",
+        "FMEP_bar_mean": "Friction MEP map",
+        "BMEP_bar_mean": "Brake MEP map",
+        "brake_power_est_kW": "Brake power map",
+        "eta_indicated_thermal": "Indicated efficiency map",
+        "eta_brake_thermal": "Brake efficiency map",
+        "P_peak_bar": "Max in-cylinder pressure map",
+        "dP_dtheta_max_bar_per_deg": "Max dP/dθ map",
+        "spark_timing_deg_aTDC": "Spark timing map",
+        "soc_deg": "SOC map",
+        "combustion_duration_deg": "Combustion duration map",
+        "ISFC_g_per_kWh": "ISFC map",
+    }
+    title = labels.get(quantity, quantity)
+    fig = fig_load_map(df, quantity=quantity, y_column=y_column)
+    if fig is None:
+        fig, ax = plt.subplots(figsize=figure_size(width=8.0), constrained_layout=True)
+        ax.text(0.5, 0.5, "No map data", ha="center", va="center", transform=ax.transAxes)
+    stamp_figure(fig, "NL-CH-17", subtitle=title)
     return fig
 
 

@@ -3,7 +3,10 @@
 from noble_loop.closed_cycle.base import ClosedCycleModel, EVOState, IVCState
 from noble_loop.closed_cycle.fortran_adapter import FortranClosedCycleModel
 from noble_loop.closed_cycle.motored import MotoredClosedCycleModel
-from noble_loop.closed_cycle.wiebe import SimpleWiebeClosedCycleModel
+from noble_loop.closed_cycle.wiebe import (
+    FlameSpeedWiebeClosedCycleModel,
+    SimpleWiebeClosedCycleModel,
+)
 
 __all__ = [
     "ClosedCycleModel",
@@ -11,5 +14,6 @@ __all__ = [
     "EVOState",
     "MotoredClosedCycleModel",
     "SimpleWiebeClosedCycleModel",
+    "FlameSpeedWiebeClosedCycleModel",
     "FortranClosedCycleModel",
 ]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
@@ -15,7 +16,10 @@ from noble_loop.closed_cycle.base import (
     IVCState,
 )
 from noble_loop.closed_cycle.motored import MotoredClosedCycleModel
-from noble_loop.closed_cycle.wiebe import SimpleWiebeClosedCycleModel
+from noble_loop.closed_cycle.wiebe import (
+    FlameSpeedWiebeClosedCycleModel,
+    SimpleWiebeClosedCycleModel,
+)
 from noble_loop.condenser import CondenserModel
 from noble_loop.config import SimulatorConfig, load_config
 from noble_loop.convergence import ConvergenceMonitor
@@ -25,18 +29,149 @@ from noble_loop.flow import bidirectional_valve_mdot
 from noble_loop.geometry import CylinderGeometry
 from noble_loop.injection import (
     InjectorRuntime,
+    average_recycle_flow_samples,
     build_tracked_species,
     injectant_enthalpy,
+    mdots_from_condensate_rate,
+    mdots_topup_o2_target,
+    reactant_mdot_from_fuel_burn_rate,
     resolve_mechanism_path,
 )
 from noble_loop.manifold import ControlVolume
-from noble_loop.ode_system import GasExchangeODE, OdeNumerics
+from noble_loop.ode_system import GasExchangeODE, OdeNumerics, sample_boundary_ports
 from noble_loop.runner import LumpedRunner
 from noble_loop.thermo import ThermoBackend
-from noble_loop.valve import CylinderValves, Valve
+from noble_loop.valve import CylinderValves, Valve, shift_events_fixed_duration
+from noble_loop.valve_timing_map import (
+    run_parallel_timing_map,
+    snapshot_hot_start_thermo,
+)
+from noble_loop.valve_timing_opt import ValveTimingOptimizer
 
 # Mass O2 / mass H2 for 2 H2 + O2 → 2 H2O
 _O2_PER_H2_MASS = 8.0
+
+
+STOICH_O2_PER_H2_MASS = 8.0
+
+
+def _charge_metrics_at_angle(
+    cylinders: list[Cylinder],
+    angle_deg: float,
+    species_names: list[str],
+    *,
+    key_prefix: str,
+) -> dict[str, float]:
+    """Bank-pooled cylinder charge metrics at a local crank angle."""
+    p_bars: list[float] = []
+    sp_kg = {sp: 0.0 for sp in species_names}
+    o2_kg = h2_kg = ar_kg = total_kg = 0.0
+    target = float(angle_deg) % 720.0
+    for cyl in cylinders:
+        loc = cyl.history.get("theta_local")
+        pres = cyl.history.get("P")
+        masses = cyl.history.get("mass")
+        if not loc or not pres or not masses:
+            continue
+        idx = int(np.argmin(np.abs(np.asarray(loc, dtype=float) - target)))
+        if idx >= len(pres):
+            continue
+        p_bars.append(float(pres[idx]) / 1e5)
+        m_cyl = float(masses[idx])
+        for sp in species_names:
+            ys = cyl.species_history.get(sp, [])
+            if idx >= len(ys):
+                continue
+            m_sp = float(ys[idx]) * m_cyl
+            total_kg += m_sp
+            sp_kg[sp] = sp_kg.get(sp, 0.0) + m_sp
+            if sp == "O2":
+                o2_kg += m_sp
+            elif sp == "H2":
+                h2_kg += m_sp
+            elif sp == "AR":
+                ar_kg += m_sp
+    oxidizer = o2_kg + ar_kg
+    phi = (
+        h2_kg * STOICH_O2_PER_H2_MASS / o2_kg
+        if o2_kg > 1e-15
+        else float("nan")
+    )
+    out: dict[str, float] = {
+        f"P_{key_prefix}_mean_bar": float(np.mean(p_bars)) if p_bars else float("nan"),
+        f"ar_mass_pct_{key_prefix}": 100.0 * ar_kg / total_kg if total_kg > 1e-15 else float("nan"),
+        f"o2_mass_pct_{key_prefix}": 100.0 * o2_kg / total_kg if total_kg > 1e-15 else float("nan"),
+        f"o2_mass_pct_{key_prefix}_ox": 100.0 * o2_kg / oxidizer if oxidizer > 1e-15 else float("nan"),
+        f"phi_{key_prefix}": float(phi),
+        f"stoich_o2_h2_mass_ratio_{key_prefix}": o2_kg / h2_kg if h2_kg > 1e-15 else float("nan"),
+        f"trapped_mass_kg_{key_prefix}": total_kg,
+    }
+    if total_kg > 1e-15:
+        for sp, m_sp in sp_kg.items():
+            out[f"{sp}_mass_pct_{key_prefix}"] = 100.0 * m_sp / total_kg
+    else:
+        for sp in species_names:
+            out[f"{sp}_mass_pct_{key_prefix}"] = float("nan")
+    return out
+
+
+def _ivc_cycle_metrics(
+    cylinders: list[Cylinder],
+    ivc_deg: float,
+    species_names: list[str],
+) -> dict[str, float]:
+    """Bank-pooled IVC pressure and trapped-charge composition after one cycle."""
+    m = _charge_metrics_at_angle(cylinders, ivc_deg, species_names, key_prefix="ivc")
+    out: dict[str, float] = {
+        "P_ivc_mean_bar": m["P_ivc_mean_bar"],
+        "o2_mass_pct_ivc": m["o2_mass_pct_ivc_ox"],
+        "o2_total_mass_pct_ivc": m["o2_mass_pct_ivc"],
+        "stoich_o2_h2_mass_ratio": m["stoich_o2_h2_mass_ratio_ivc"],
+        "ar_mass_pct_ivc": m["ar_mass_pct_ivc"],
+        "phi_ivc": m["phi_ivc"],
+        "trapped_mass_kg_ivc": m["trapped_mass_kg_ivc"],
+    }
+    for sp in species_names:
+        out[f"{sp}_mass_pct_ivc"] = m[f"{sp}_mass_pct_ivc"]
+    return out
+
+
+def _breathing_metrics_at_ivc(
+    cylinders: list[Cylinder],
+    ivc_deg: float,
+    *,
+    rho_ref_kg_m3: float,
+    displacement_m3: float,
+) -> dict[str, float]:
+    """Volumetric efficiency proxy from trapped mass at IVC vs reference charge."""
+    target = float(ivc_deg) % 720.0
+    ve_vals: list[float] = []
+    trapped: list[float] = []
+    denom = max(float(rho_ref_kg_m3) * float(displacement_m3), 1e-15)
+    for cyl in cylinders:
+        loc = cyl.history.get("theta_local")
+        masses = cyl.history.get("mass")
+        if not loc or not masses:
+            continue
+        idx = int(np.argmin(np.abs(np.asarray(loc, dtype=float) - target)))
+        if idx >= len(masses):
+            continue
+        m_cyl = float(masses[idx])
+        trapped.append(m_cyl)
+        ve_vals.append(m_cyl / denom)
+    if not ve_vals:
+        return {
+            "ve_mean": float("nan"),
+            "ve_min": float("nan"),
+            "ve_max": float("nan"),
+            "trapped_mass_kg_mean": float("nan"),
+        }
+    return {
+        "ve_mean": float(np.mean(ve_vals)),
+        "ve_min": float(np.min(ve_vals)),
+        "ve_max": float(np.max(ve_vals)),
+        "trapped_mass_kg_mean": float(np.mean(trapped)),
+    }
 
 
 @dataclass
@@ -67,6 +202,7 @@ class SimulationResult:
     exhaust_manifold_history: dict[str, Any]
     condenser_history: dict[str, Any] | None = None
     injection_history: dict[str, Any] | None = None
+    boundary_history: dict[str, Any] | None = None
     convergence_history: list[dict[str, Any]] = field(default_factory=list)
     summary: dict[str, Any] = field(default_factory=dict)
 
@@ -142,6 +278,7 @@ class Engine:
                     enabled=inj.enabled,
                     Y=Y,
                     h_J_per_kg=h,
+                    temperature_K=float(inj.temperature_K),
                     mdot_kg_s=inj.mdot_kg_s,
                     pulse_mass_kg=inj.pulse_mass_kg,
                     pulse_start_deg=inj.pulse_start_deg,
@@ -151,6 +288,15 @@ class Engine:
             )
         if cfg.stoich_injection:
             self._enforce_stoich_h2_o2()
+
+        self._mass_balance_mdot_kg_s = self._bootstrap_mass_balance_mdot_kg_s(cfg)
+        self._injection_o2_target_frac: float | None = None
+        self._recycle_flow_window: deque[tuple[float, float, float]] = deque(
+            maxlen=max(int(getattr(cfg, "injection_avg_cycles", 5) or 0), 1)
+        )
+        self._cycle_recycle_kg = 0.0
+        self._cycle_recycle_o2_kg = 0.0
+        self._cycle_recycle_h2_kg = 0.0
 
         if cfg.thermo.tracked_species:
             tracked = tuple(cfg.thermo.tracked_species)
@@ -225,11 +371,25 @@ class Engine:
             wall_temperature_K=cd.Tw_K,
             heat_transfer_coeff_W_m2K=cd.h_W_m2K,
         )
+        water = cd.water_species
+        try:
+            st_h2o = self.backend.set_TPX(
+                float(cd.Tw_K),
+                float(cfg.thermo.intake_pressure_Pa),
+                {water: 1.0},
+                basis="mole",
+            )
+            h_h2o_vap = float(st_h2o.h)
+        except Exception:
+            from noble_loop.condenser import approx_h2o_vapor_enthalpy_J_per_kg
+
+            h_h2o_vap = approx_h2o_vapor_enthalpy_J_per_kg(float(cd.Tw_K))
         self.condenser_model = CondenserModel(
-            water_species=cd.water_species,
+            water_species=water,
             time_constant_s=cd.time_constant_s,
             efficiency=cd.efficiency,
             wall_temperature_K=cd.Tw_K,
+            h_vapor_at_wall_J_per_kg=h_h2o_vap,
         )
 
         self.cylinders: list[Cylinder] = []
@@ -281,8 +441,7 @@ class Engine:
             self.closed_cycle = closed_cycle
         elif mode == "fired":
             cp = cfg.combustion_placeholder
-            self.closed_cycle = SimpleWiebeClosedCycleModel(
-                self.backend,
+            common = dict(
                 wiebe_a=cp.wiebe_a,
                 wiebe_m=cp.wiebe_m,
                 start_of_combustion_deg=cp.start_of_combustion_deg,
@@ -296,6 +455,64 @@ class Engine:
                 heat_transfer_coeff_W_m2K=cfg.heat_transfer.cylinder_h_W_m2K,
                 wall_temperature_K=cfg.heat_transfer.cylinder_Tw_K,
             )
+            if cp.combustion_duration_model == "hydrogen_scaled_wiebe":
+                from noble_loop.combustion.flame_speed_lookup import (
+                    GasolineReferenceConditions,
+                )
+                from noble_loop.combustion.tke_ratio import TKERatioParams
+
+                table_path = Path(cp.flame_speed_table_csv)
+                if not table_path.is_absolute():
+                    candidates = [Path.cwd() / table_path, table_path]
+                    candidates.append(Path(__file__).resolve().parents[2] / table_path)
+                    resolved = next((p for p in candidates if p.is_file()), None)
+                    if resolved is None:
+                        raise FileNotFoundError(
+                            "hydrogen_scaled_wiebe table not found. Tried: "
+                            + ", ".join(str(p) for p in candidates)
+                        )
+                    table_path = resolved
+                gasoline = GasolineReferenceConditions(
+                    reference_fuel=cp.gasoline_reference_fuel,
+                    reference_equivalence_ratio=cp.gasoline_reference_equivalence_ratio,
+                    reference_temperature_K=cp.gasoline_reference_temperature_K,
+                    reference_pressure_Pa=cp.gasoline_reference_pressure_Pa,
+                    reference_laminar_flame_speed_m_per_s=(
+                        cp.gasoline_reference_laminar_flame_speed_m_per_s
+                    ),
+                    gasoline_reference_combustion_duration_degCA=cp.duration_deg,
+                    gasoline_reference_speed_rpm=cp.gasoline_reference_speed_rpm,
+                )
+                soc = cp.resolved_soc_deg_aTDC()
+                common["start_of_combustion_deg"] = soc
+                self.closed_cycle = FlameSpeedWiebeClosedCycleModel(
+                    self.backend,
+                    flame_speed_table_csv=table_path,
+                    gasoline=gasoline,
+                    flame_speed_duration_exponent=cp.flame_speed_duration_exponent,
+                    min_duration_degCA=cp.min_combustion_duration_deg,
+                    max_duration_degCA=cp.max_combustion_duration_deg,
+                    out_of_bounds=cp.flame_speed_out_of_bounds,
+                    fallback_to_fixed_duration=cp.flame_speed_fallback_to_fixed_duration,
+                    gasoline_reference_SOC_deg_aTDC=-10.0,
+                    hydrogen_SOC_deg_aTDC=soc,
+                    early_burn_fraction=cp.early_burn_fraction,
+                    tke_params=TKERatioParams(
+                        theta_tke_peak_deg_aTDC=cp.theta_tke_peak_deg_aTDC,
+                        pre_tdc_growth_scale_deg=cp.pre_tdc_growth_scale_deg,
+                        post_tdc_decay_scale_deg=cp.post_tdc_decay_scale_deg,
+                        minimum_tke_ratio=cp.minimum_tke_ratio,
+                    ),
+                    relaxation_factor=cp.turbulence_relaxation_factor,
+                    maximum_iterations=cp.turbulence_max_iterations,
+                    convergence_tolerance_degCA=cp.turbulence_convergence_tol_degCA,
+                    **common,
+                )
+            else:
+                self.closed_cycle = SimpleWiebeClosedCycleModel(
+                    self.backend,
+                    **common,
+                )
         else:
             self.closed_cycle = MotoredClosedCycleModel(
                 self.backend,
@@ -309,9 +526,11 @@ class Engine:
         self._cd_hist = self._empty_manifold_hist()
         self._cd_hist["mdot_condensate"] = []
         self._inj_hist = self._empty_injection_hist()
+        self._boundary_hist = self._empty_boundary_hist()
         self._cycle_mass_in = 0.0
         self._cycle_mass_out = 0.0
         self._cycle_condensate_kg = 0.0
+        self._cycle_combustion_events: list[dict[str, Any]] = []
         self._cycle_energy_res_parts: dict[str, float] = {}
 
     def _empty_injection_hist(self) -> dict[str, Any]:
@@ -329,6 +548,38 @@ class Engine:
             "mass": [],
             "Y": {sp: [] for sp in self.tracked_species},
         }
+
+    def _empty_boundary_hist(self) -> dict[str, Any]:
+        port_ids = ["im_in", "im_out", "em_out", "cd_out"]
+        for cyl in self.cylinders:
+            cid = cyl.cylinder_id
+            port_ids.extend(
+                [
+                    f"int_run_out_cyl{cid}",
+                    f"cyl_out_cyl{cid}",
+                    f"exh_run_out_cyl{cid}",
+                ]
+            )
+        hist: dict[str, Any] = {"theta": [], "ports": port_ids}
+        for pid in port_ids:
+            hist[pid] = {
+                "P": [],
+                "T": [],
+                "mdot": [],
+                "Y": {sp: [] for sp in self.tracked_species},
+            }
+        return hist
+
+    def _append_boundary_hist(self, theta: float, ports: dict[str, dict[str, Any]]) -> None:
+        self._boundary_hist["theta"].append(theta)
+        for pid in self._boundary_hist["ports"]:
+            port = ports.get(pid, {})
+            Y = port.get("Y") or {}
+            self._boundary_hist[pid]["P"].append(float(port.get("P", float("nan"))))
+            self._boundary_hist[pid]["T"].append(float(port.get("T", float("nan"))))
+            self._boundary_hist[pid]["mdot"].append(float(port.get("mdot", 0.0)))
+            for sp in self.tracked_species:
+                self._boundary_hist[pid]["Y"][sp].append(float(Y.get(sp, 0.0)))
 
     def _enforce_stoich_h2_o2(self) -> None:
         """Force intake-manifold O2 injector ṁ = 8 × Σ H2 ṁ (stoich mass)."""
@@ -368,6 +619,7 @@ class Engine:
                     enabled=True,
                     Y=Y,
                     h_J_per_kg=h,
+                    temperature_K=300.0,
                     mdot_kg_s=m_o2,
                     pulse_mass_kg=p_o2,
                     pulse_start_deg=ref.pulse_start_deg,
@@ -388,6 +640,118 @@ class Engine:
             self.injector_runtime[i] = replace(
                 self.injector_runtime[i], enabled=False, mdot_kg_s=0.0, pulse_mass_kg=0.0
             )
+
+    def _uses_mass_balanced_injection(self) -> bool:
+        return bool(
+            self.cfg.closed_loop and getattr(self.cfg, "mass_balanced_injection", False)
+        )
+
+    def _uses_fixed_injection_mdot(self) -> bool:
+        return bool(getattr(self.cfg, "fixed_injection_mdot", False))
+
+    def _uses_cycle_averaged_injection(self) -> bool:
+        """Hold injector rates within a cycle; retarget from N-cycle recycle average."""
+        n = int(getattr(self.cfg, "injection_avg_cycles", 5) or 0)
+        return bool(
+            self.cfg.closed_loop
+            and n >= 1
+            and not self._uses_mass_balanced_injection()
+            and not self._uses_fixed_injection_mdot()
+        )
+
+    def _injection_avg_window(self) -> int:
+        return max(int(getattr(self.cfg, "injection_avg_cycles", 5) or 0), 1)
+
+    def _cycle_period_s(self) -> float:
+        return 120.0 / float(max(self.cfg.engine.speed_rpm, 1e-9))
+
+    def _intake_reactant_mdot_kg_s(self) -> float:
+        return float(
+            sum(
+                inj.mdot_kg_s
+                for inj in self.injector_runtime
+                if inj.enabled
+                and inj.target in ("intake_manifold", "intake_ambient")
+                and (
+                    float(inj.Y.get("H2", 0.0)) > 0.9 or float(inj.Y.get("O2", 0.0)) > 0.9
+                )
+            )
+        )
+
+    def _bootstrap_mass_balance_mdot_kg_s(self, cfg: SimulatorConfig) -> float:
+        if not (cfg.closed_loop and getattr(cfg, "mass_balanced_injection", False)):
+            return 0.0
+        return max(self._intake_reactant_mdot_kg_s(), 0.0)
+
+    def _set_intake_injector_mdots(self, mdot_h2: float, mdot_o2: float) -> None:
+        for i, inj in enumerate(self.injector_runtime):
+            if not inj.enabled or inj.target not in ("intake_manifold", "intake_ambient"):
+                continue
+            if float(inj.Y.get("H2", 0.0)) > 0.9:
+                self.injector_runtime[i] = replace(inj, mdot_kg_s=float(max(mdot_h2, 0.0)))
+            elif float(inj.Y.get("O2", 0.0)) > 0.9:
+                self.injector_runtime[i] = replace(inj, mdot_kg_s=float(max(mdot_o2, 0.0)))
+
+    def _update_mass_balanced_injection(
+        self,
+        ode: GasExchangeODE,
+        *,
+        condensate_kg: float,
+        fuel_burned_kg: float,
+    ) -> None:
+        """Feedback: match stoich H₂/O₂ injection to measured condensate rate."""
+        t_cyc = self._cycle_period_s()
+        mdot_meas = float(max(condensate_kg, 0.0)) / t_cyc
+        if mdot_meas <= 1e-15 and fuel_burned_kg > 0.0:
+            mdot_meas = reactant_mdot_from_fuel_burn_rate(fuel_burned_kg / t_cyc)
+        if mdot_meas <= 0.0:
+            return
+        alpha = 0.4
+        prev = float(self._mass_balance_mdot_kg_s)
+        self._mass_balance_mdot_kg_s = (
+            mdot_meas if prev <= 0.0 else alpha * mdot_meas + (1.0 - alpha) * prev
+        )
+        ode.set_mass_balance_mdot(self._mass_balance_mdot_kg_s)
+        mdot_h2, mdot_o2 = mdots_from_condensate_rate(self._mass_balance_mdot_kg_s)
+        self._set_intake_injector_mdots(mdot_h2, mdot_o2)
+
+    def _update_cycle_averaged_injection(self) -> None:
+        """Retarget H₂/O₂ from recycle ṁ / composition averaged over the last N cycles."""
+        y_tgt = self._injection_o2_target_frac
+        if y_tgt is None or y_tgt <= 0.0:
+            return
+        t_cyc = self._cycle_period_s()
+        m_rec = float(max(self._cycle_recycle_kg, 0.0)) / t_cyc
+        if self._cycle_recycle_kg > 1e-15:
+            y_o2 = float(self._cycle_recycle_o2_kg) / float(self._cycle_recycle_kg)
+            y_h2 = float(self._cycle_recycle_h2_kg) / float(self._cycle_recycle_kg)
+        else:
+            # No recycle this cycle — hold IM composition against the reference loop ṁ.
+            Y_im = self.intake_manifold.state.Y
+            y_o2 = float(Y_im.get("O2", 0.0))
+            y_h2 = float(Y_im.get("H2", 0.0))
+            R_ar = 8314.462618 / 39.948
+            rho_ar = float(self.cfg.thermo.intake_pressure_Pa) / (
+                R_ar * float(self.cfg.thermo.intake_temperature_K)
+            )
+            g = self.cfg.geometry
+            v_one = 0.25 * float(np.pi) * float(g.bore_m) ** 2 * float(g.stroke_m)
+            m_rec = rho_ar * v_one * int(self.cfg.engine.n_cylinders) * (
+                float(self.cfg.engine.speed_rpm) / 120.0
+            )
+        n = self._injection_avg_window()
+        if self._recycle_flow_window.maxlen != n:
+            self._recycle_flow_window = deque(self._recycle_flow_window, maxlen=n)
+        self._recycle_flow_window.append((m_rec, y_o2, y_h2))
+        m_avg, y_o2_avg, y_h2_avg = average_recycle_flow_samples(
+            list(self._recycle_flow_window)
+        )
+        if m_avg <= 1e-15:
+            return
+        mdot_h2, mdot_o2 = mdots_topup_o2_target(
+            m_avg, y_o2_avg, float(y_tgt), y_h2_recycle=y_h2_avg
+        )
+        self._set_intake_injector_mdots(mdot_h2, mdot_o2)
 
     def _normalize_comp(self, composition: dict[str, float]) -> dict[str, float]:
         """Map composition keys onto mechanism species names (e.g. Ar→AR)."""
@@ -437,6 +801,122 @@ class Engine:
             },
         )
 
+    def _cycle_pdv_work_and_heat(
+        self, *, n_steps: int | None = None
+    ) -> tuple[float, float]:
+        """Return (W_indicated_J, Q_comb_J) for the cycle just recorded."""
+        W = 0.0
+        for cyl in self.cylinders:
+            P = np.asarray(cyl.history.get("P") or [], dtype=float)
+            V = np.asarray(cyl.history.get("V") or [], dtype=float)
+            if n_steps is not None and P.size >= int(n_steps) and V.size >= int(n_steps):
+                P = P[-int(n_steps) :]
+                V = V[-int(n_steps) :]
+            if P.size > 1 and V.size == P.size:
+                W += float(np.trapezoid(P, V))
+        if W < 0.0:
+            W = -W
+        Q = float(sum(float(c.heat_release_J) for c in self.cylinders))
+        if Q < 1e-6:
+            m_fuel = float(sum(float(c.fuel_consumed_kg) for c in self.cylinders))
+            cp = self.cfg.combustion_placeholder
+            Q = m_fuel * float(cp.LHV_J_per_kg) * float(cp.combustion_efficiency)
+        return float(W), float(Q)
+
+    def _cycle_indicated_efficiency(self, *, n_steps: int | None = None) -> float:
+        """η_i ≈ ∮P dV / Q_comb for the cycle just recorded on cylinder histories."""
+        W, Q = self._cycle_pdv_work_and_heat(n_steps=n_steps)
+        if Q < 1e-9 or W <= 0.0:
+            return float("nan")
+        return float(W / Q)
+
+    def _cycle_brake_efficiency(self, *, n_steps: int | None = None) -> float:
+        """η_b ≈ (∮P dV − FMEP·V_d·n_cyl) / Q_comb for the recorded cycle."""
+        from noble_loop.friction import friction_estimate
+
+        W, Q = self._cycle_pdv_work_and_heat(n_steps=n_steps)
+        if Q < 1e-9 or W <= 0.0:
+            return float("nan")
+        n_cyl = len(self.cylinders)
+        V_d = float(self.geometry.displacement_m3)
+        imep_bar = (W / max(V_d * n_cyl, 1e-15)) / 1.0e5
+        fric = friction_estimate(
+            self.cfg.friction,
+            stroke_m=float(self.cfg.geometry.stroke_m),
+            speed_rpm=float(self.cfg.engine.speed_rpm),
+            displacement_m3_per_cyl=V_d,
+            cycle_rate_Hz=float(self.cfg.engine.speed_rpm) / 120.0,
+            imep_bar=imep_bar,
+        )
+        W_brake = W - float(fric.friction_work_J_per_cyl) * n_cyl
+        if W_brake <= 0.0:
+            return float("nan")
+        return float(W_brake / Q)
+
+    def _cycle_objective_efficiency(
+        self, *, n_steps: int | None = None, objective: str | None = None
+    ) -> float:
+        """Per-cycle objective for valve-timing seek (η_i or η_b)."""
+        obj = objective or getattr(
+            getattr(self.cfg, "valve_timing_opt", None),
+            "objective",
+            "indicated_efficiency",
+        )
+        if obj == "brake_efficiency":
+            return self._cycle_brake_efficiency(n_steps=n_steps)
+        return self._cycle_indicated_efficiency(n_steps=n_steps)
+
+    def _apply_valve_timing(self, ivc_deg: float, evo_deg: float, ode: GasExchangeODE | None = None) -> None:
+        """Shift whole intake/exhaust events (fixed open duration) and refresh LUTs/ODE."""
+        ivo, ivc, evo, evc = shift_events_fixed_duration(
+            intake_open_deg=self.cfg.valves.intake.open_deg,
+            intake_close_deg=self.cfg.valves.intake.close_deg,
+            exhaust_open_deg=self.cfg.valves.exhaust.open_deg,
+            exhaust_close_deg=self.cfg.valves.exhaust.close_deg,
+            new_ivc_deg=ivc_deg,
+            new_evo_deg=evo_deg,
+        )
+        self.cfg.valves.intake.open_deg = ivo
+        self.cfg.valves.intake.close_deg = ivc
+        self.cfg.valves.exhaust.open_deg = evo
+        self.cfg.valves.exhaust.close_deg = evc
+        for cyl in self.cylinders:
+            cyl.valves.intake.open_deg = ivo
+            cyl.valves.intake.close_deg = ivc
+            cyl.valves.exhaust.open_deg = evo
+            cyl.valves.exhaust.close_deg = evc
+            cyl.valves.intake.build_area_lut()
+            cyl.valves.exhaust.build_area_lut()
+        if ode is not None:
+            ode.ivc = ivc
+            ode.evo = evo
+
+    def _make_valve_timing_optimizer(self) -> ValveTimingOptimizer | None:
+        opt_cfg = getattr(self.cfg, "valve_timing_opt", None)
+        if opt_cfg is None or not opt_cfg.enabled:
+            return None
+        # Serial polish / seeker uses the fine step when maps ran first.
+        polish_step = float(
+            getattr(opt_cfg, "fine_step_deg", None) or opt_cfg.step_deg
+        )
+        return ValveTimingOptimizer(
+            enabled=True,
+            warmup_cycles=opt_cfg.warmup_cycles,
+            average_cycles=opt_cfg.average_cycles,
+            step_deg=polish_step if getattr(opt_cfg, "parallel_map", False) else opt_cfg.step_deg,
+            min_step_deg=opt_cfg.min_step_deg,
+            max_probes_without_gain=opt_cfg.max_probes_without_gain,
+            ivc_min_deg=opt_cfg.ivc_min_deg,
+            ivc_max_deg=opt_cfg.ivc_max_deg,
+            evo_min_deg=opt_cfg.evo_min_deg,
+            evo_max_deg=opt_cfg.evo_max_deg,
+            accept_tol=opt_cfg.accept_tol,
+            scatter_k=float(getattr(opt_cfg, "scatter_k", 1.0)),
+            initial_ivc_deg=self.cfg.valves.intake.close_deg,
+            initial_evo_deg=self.cfg.valves.exhaust.open_deg,
+            objective=str(getattr(opt_cfg, "objective", "brake_efficiency")),
+        )
+
     def _apply_evo(self, cyl: Cylinder, evo: EVOState) -> None:
         """Apply closed-cycle EVO state; reject conservation-breaking responses."""
         if evo.mass_kg <= 0.0:
@@ -462,6 +942,26 @@ class Engine:
         cyl.fuel_consumed_kg += evo.fuel_consumed_kg
         q = float((evo.diagnostic_limits or {}).get("Q_comb_J", 0.0) or 0.0)
         cyl.heat_release_J += q
+        diag = evo.diagnostic_limits or {}
+        sl = diag.get("SL_hydrogen_ambient_m_per_s")
+        if sl is None:
+            sl = diag.get("hydrogen_mixture_flame_speed_m_per_s")
+        dur = diag.get("final_duration_degCA")
+        if dur is None:
+            dur = diag.get("hydrogen_combustion_duration_degCA")
+        if dur is None:
+            dur = diag.get("duration_deg")
+        soc = diag.get("soc_deg")
+        self._cycle_combustion_events.append(
+            {
+                "cylinder_id": int(cyl.cylinder_id),
+                "soc_deg": float(soc) if soc is not None else float("nan"),
+                "burn_duration_deg": float(dur) if dur is not None else float("nan"),
+                "laminar_flame_speed_m_per_s": (
+                    float(sl) if sl is not None else float("nan")
+                ),
+            }
+        )
         cyl.closed_pending = None
 
     def _step_cylinder_open(
@@ -582,7 +1082,9 @@ class Engine:
         max_cycles: int | None = None,
         ca_step_deg: float | None = None,
         record_last_cycle_only: bool = True,
+        lite_logging: bool = False,
         progress: Callable[[str], None] | None = None,
+        on_cycle: Callable[[list[dict[str, Any]]], None] | None = None,
     ) -> SimulationResult:
         cfg = self.cfg
         max_cycles = max_cycles or cfg.numerics.max_cycles
@@ -602,6 +1104,83 @@ class Engine:
             f"{cfg.engine.speed_rpm:.0f} rpm | CA step {dtheta} deg | max {max_cycles} cycles"
         )
 
+        # Lite: skip boundary-port hist + species / composition traj (keep P–T–V for KPIs)
+        prev_comp = getattr(self.closed_cycle, "record_composition", None)
+        if lite_logging and prev_comp is not None:
+            self.closed_cycle.record_composition = False
+
+        try:
+            return self._run_body(
+                cfg=cfg,
+                max_cycles=max_cycles,
+                dtheta=dtheta,
+                omega_deg_s=omega_deg_s,
+                dt=dt,
+                period=period,
+                ivc=ivc,
+                evo=evo,
+                record_last_cycle_only=record_last_cycle_only,
+                lite_logging=lite_logging,
+                _log=_log,
+                on_cycle=on_cycle,
+            )
+        finally:
+            if lite_logging and prev_comp is not None:
+                self.closed_cycle.record_composition = prev_comp
+
+    def _run_body(
+        self,
+        *,
+        cfg,
+        max_cycles: int,
+        dtheta: float,
+        omega_deg_s: float,
+        dt: float,
+        period: float,
+        ivc: float,
+        evo: float,
+        record_last_cycle_only: bool,
+        lite_logging: bool,
+        _log: Callable[[str], None],
+        on_cycle: Callable[[list[dict[str, Any]]], None] | None,
+    ) -> SimulationResult:
+        # Open-loop O₂ target from configured injector baselines (dry-recycle setpoint).
+        # Absolute-ṁ load holds injector rates; skip fraction retargeting.
+        use_mass_balance = self._uses_mass_balanced_injection()
+        use_fixed_mdot = self._uses_fixed_injection_mdot()
+        use_cycle_avg = self._uses_cycle_averaged_injection()
+        intake_o2_target: float | None = None
+        m_h2_cmd = sum(
+            inj.mdot_kg_s
+            for inj in self.injector_runtime
+            if inj.enabled
+            and inj.target in ("intake_manifold", "intake_ambient")
+            and float(inj.Y.get("H2", 0.0)) > 0.9
+        )
+        m_o2_cmd = sum(
+            inj.mdot_kg_s
+            for inj in self.injector_runtime
+            if inj.enabled
+            and inj.target in ("intake_manifold", "intake_ambient")
+            and float(inj.Y.get("O2", 0.0)) > 0.9
+        )
+        R_ar = 8314.462618 / 39.948
+        rho_ar = float(cfg.thermo.intake_pressure_Pa) / (
+            R_ar * float(cfg.thermo.intake_temperature_K)
+        )
+        g = cfg.geometry
+        v_one = 0.25 * float(np.pi) * float(g.bore_m) ** 2 * float(g.stroke_m)
+        m_loop = rho_ar * v_one * int(cfg.engine.n_cylinders) * (
+            float(cfg.engine.speed_rpm) / 120.0
+        )
+        if not use_mass_balance and not use_fixed_mdot and m_o2_cmd > 0.0:
+            denom = m_loop + m_o2_cmd + m_h2_cmd
+            if denom > 0.0:
+                intake_o2_target = m_o2_cmd / denom
+        self._injection_o2_target_frac = intake_o2_target
+        n_avg = self._injection_avg_window() if use_cycle_avg else 1
+        self._recycle_flow_window = deque(maxlen=n_avg)
+
         ode = GasExchangeODE(
             cylinders=self.cylinders,
             intake_manifold=self.intake_manifold,
@@ -618,6 +1197,17 @@ class Engine:
             intake_runners=self.intake_runners,
             exhaust_runners=self.exhaust_runners,
             condenser_model=self.condenser_model,
+            # Cycle averaging holds fixed injector mdots — skip intra-cycle top-up.
+            intake_o2_target_frac=None if use_cycle_avg else intake_o2_target,
+            intake_ref_mdot=m_loop if (intake_o2_target is not None and not use_cycle_avg) else None,
+            mass_balanced_injection=use_mass_balance,
+            mass_balance_mdot_kg_s=self._mass_balance_mdot_kg_s,
+            em_to_condenser_check_valve=bool(
+                getattr(cfg.condenser, "em_to_condenser_check_valve", False)
+            ),
+            em_to_condenser_reverse_factor=float(
+                getattr(cfg.condenser, "em_to_condenser_reverse_factor", 1.0)
+            ),
         )
         ode_num = OdeNumerics(
             method=cfg.numerics.ode_method,
@@ -632,9 +1222,39 @@ class Engine:
         convergence_history: list[dict[str, Any]] = []
         converged = False
         max_diff = np.inf
+        timing_opt = self._make_valve_timing_optimizer()
+        opt_cfg = getattr(cfg, "valve_timing_opt", None)
+        use_parallel_map = bool(
+            timing_opt is not None
+            and opt_cfg is not None
+            and getattr(opt_cfg, "parallel_map", False)
+        )
+        use_serial = bool(
+            timing_opt is not None
+            and (not use_parallel_map or getattr(opt_cfg, "serial_polish", False))
+        )
+        map_rounds_left = (
+            int(getattr(opt_cfg, "parallel_map_rounds", 1)) if use_parallel_map else 0
+        )
+        parallel_map_report: list[dict[str, Any]] = []
+        opt_objective = str(
+            getattr(opt_cfg, "objective", "indicated_efficiency")
+            if opt_cfg is not None
+            else "indicated_efficiency"
+        )
+        if timing_opt is not None:
+            mode_txt = "parallel map" if use_parallel_map else "serial seek"
+            _log(
+                f"Valve timing seeker ON ({mode_txt}, {opt_objective}) | "
+                f"warmup {timing_opt.warmup_cycles} cycles | "
+                f"avg {timing_opt.average_cycles} | step {timing_opt.state.step_deg:.1f} deg"
+            )
 
         for cycle in range(max_cycles):
             _log(f"Cycle {cycle + 1}/{max_cycles} …")
+            # Live IVC/EVO (may be updated by the seeker between cycles)
+            ivc = float(cfg.valves.intake.close_deg)
+            evo = float(cfg.valves.exhaust.open_deg)
             for cyl in self.cylinders:
                 if record_last_cycle_only:
                     cyl.clear_history()
@@ -652,14 +1272,24 @@ class Engine:
             self._cd_hist = self._empty_manifold_hist()
             self._cd_hist["mdot_condensate"] = []
             self._inj_hist = self._empty_injection_hist()
+            self._boundary_hist = self._empty_boundary_hist()
             self._cycle_mass_in = 0.0
             self._cycle_mass_out = 0.0
             self._cycle_condensate_kg = 0.0
+            self._cycle_h2_in_kg = 0.0
+            self._cycle_o2_in_kg = 0.0
+            self._cycle_combustion_events = []
+            self._cycle_recycle_kg = 0.0
+            self._cycle_recycle_o2_kg = 0.0
+            self._cycle_recycle_h2_kg = 0.0
 
             m_cyl_start = sum(c.cv.mass_kg for c in self.cylinders)
             m_im_start = self.intake_manifold.mass_kg
             m_em_start = self.exhaust_manifold.mass_kg
             m_cd_start = self.condenser.mass_kg if self.condenser is not None else 0.0
+            m_start = m_cyl_start + m_im_start + m_em_start + m_cd_start
+            sp_tracked = ("H2", "O2", "H2O", "AR", "Ar")
+            sp_start = {sp: self._system_species_mass_kg(sp) for sp in sp_tracked}
             U_start = (
                 sum(c.cv.U_J for c in self.cylinders)
                 + self.intake_manifold.U_J
@@ -688,6 +1318,8 @@ class Engine:
                             cyl.closed_trajectory = {}
                             for k, v in traj.items():
                                 if k == "Y":
+                                    if lite_logging:
+                                        continue
                                     cyl.closed_trajectory[k] = [dict(item) for item in v]
                                 else:
                                     cyl.closed_trajectory[k] = list(v)
@@ -709,48 +1341,89 @@ class Engine:
                 t1 = t_abs + dt
                 # Trapezoid ports from previous sample endpoint (filled by advance)
                 m_c0 = ode.last_condensate_mdot
+                m_rec0 = max(float(ode.last_recycle_mdot), 0.0)
                 m_inj0 = sum(ode.last_injection_mdot.values())
+                h2_inj0 = o2_inj0 = 0.0
+                for inj in self.injector_runtime:
+                    if not inj.enabled:
+                        continue
+                    mj = float(ode.last_injection_mdot.get(inj.id, 0.0))
+                    if float(inj.Y.get("H2", 0.0)) > 0.5:
+                        h2_inj0 += mj
+                    elif float(inj.Y.get("O2", 0.0)) > 0.5:
+                        o2_inj0 += mj
 
                 ode.advance(t0, t1, theta_g, ode_num)
 
                 m_c1 = ode.last_condensate_mdot
+                m_rec1 = max(float(ode.last_recycle_mdot), 0.0)
                 m_inj1 = sum(ode.last_injection_mdot.values())
+                h2_inj1 = o2_inj1 = 0.0
+                for inj in self.injector_runtime:
+                    if not inj.enabled:
+                        continue
+                    mj = float(ode.last_injection_mdot.get(inj.id, 0.0))
+                    if float(inj.Y.get("H2", 0.0)) > 0.5:
+                        h2_inj1 += mj
+                    elif float(inj.Y.get("O2", 0.0)) > 0.5:
+                        o2_inj1 += mj
                 m_cond = 0.5 * (m_c0 + m_c1)
+                m_rec = 0.5 * (m_rec0 + m_rec1)
                 m_inj = 0.5 * (m_inj0 + m_inj1)
+                m_h2 = 0.5 * (h2_inj0 + h2_inj1)
+                m_o2 = 0.5 * (o2_inj0 + o2_inj1)
                 # Closed loop: injectant in, condensate out (recycle is internal)
                 self._cycle_mass_in += max(m_inj, 0.0) * dt
                 self._cycle_mass_out += max(m_cond, 0.0) * dt
                 self._cycle_condensate_kg += max(m_cond, 0.0) * dt
+                self._cycle_h2_in_kg += max(m_h2, 0.0) * dt
+                self._cycle_o2_in_kg += max(m_o2, 0.0) * dt
+                if m_rec > 0.0 and self.condenser is not None:
+                    Y_cd = self.condenser.state.Y
+                    self._cycle_recycle_kg += m_rec * dt
+                    self._cycle_recycle_o2_kg += m_rec * float(Y_cd.get("O2", 0.0)) * dt
+                    self._cycle_recycle_h2_kg += m_rec * float(Y_cd.get("H2", 0.0)) * dt
 
                 theta_rec = theta_next % period
                 for cyl in self.cylinders:
                     local_e = float(self.crank.local_angle(cyl.cylinder_id, theta_next))
                     mi, me = ode.last_mdot[cyl.cylinder_id]
-                    cyl.record(theta_rec, local_e, mi, me, ivc_deg=ivc, evo_deg=evo)
+                    cyl.record(
+                        theta_rec,
+                        local_e,
+                        mi,
+                        me,
+                        ivc_deg=ivc,
+                        evo_deg=evo,
+                        record_species=not lite_logging,
+                    )
 
                 self._im_hist["theta"].append(theta_rec)
                 self._im_hist["P"].append(self.intake_manifold.state.P)
                 self._im_hist["T"].append(self.intake_manifold.state.T)
                 self._im_hist["mass"].append(self.intake_manifold.mass_kg)
-                Y_im = self.intake_manifold.state.Y
-                for sp in self.tracked_species:
-                    self._im_hist["Y"][sp].append(float(Y_im.get(sp, 0.0)))
+                if not lite_logging:
+                    Y_im = self.intake_manifold.state.Y
+                    for sp in self.tracked_species:
+                        self._im_hist["Y"][sp].append(float(Y_im.get(sp, 0.0)))
                 self._em_hist["theta"].append(theta_rec)
                 self._em_hist["P"].append(self.exhaust_manifold.state.P)
                 self._em_hist["T"].append(self.exhaust_manifold.state.T)
                 self._em_hist["mass"].append(self.exhaust_manifold.mass_kg)
-                Y_em = self.exhaust_manifold.state.Y
-                for sp in self.tracked_species:
-                    self._em_hist["Y"][sp].append(float(Y_em.get(sp, 0.0)))
+                if not lite_logging:
+                    Y_em = self.exhaust_manifold.state.Y
+                    for sp in self.tracked_species:
+                        self._em_hist["Y"][sp].append(float(Y_em.get(sp, 0.0)))
                 if self.condenser is not None:
                     self._cd_hist["theta"].append(theta_rec)
                     self._cd_hist["P"].append(self.condenser.state.P)
                     self._cd_hist["T"].append(self.condenser.state.T)
                     self._cd_hist["mass"].append(self.condenser.mass_kg)
                     self._cd_hist["mdot_condensate"].append(float(ode.last_condensate_mdot))
-                    Y_cd = self.condenser.state.Y
-                    for sp in self.tracked_species:
-                        self._cd_hist["Y"][sp].append(float(Y_cd.get(sp, 0.0)))
+                    if not lite_logging:
+                        Y_cd = self.condenser.state.Y
+                        for sp in self.tracked_species:
+                            self._cd_hist["Y"][sp].append(float(Y_cd.get(sp, 0.0)))
                 if self._inj_hist:
                     self._inj_hist["theta"].append(theta_rec)
                     for inj_id in list(self._inj_hist.keys()):
@@ -759,6 +1432,9 @@ class Engine:
                         self._inj_hist[inj_id].append(
                             float(ode.last_injection_mdot.get(inj_id, 0.0))
                         )
+
+                if not lite_logging:
+                    self._append_boundary_hist(theta_rec, sample_boundary_ports(ode))
 
                 t_abs = t1
 
@@ -805,7 +1481,13 @@ class Engine:
             h_in_est = float(
                 np.mean([inj.h_J_per_kg for inj in self.injector_runtime if inj.enabled] or [0.0])
             )
-            h_out_est = 4186.0 * max(self.cfg.condenser.Tw_K - 273.15, 0.0)  # liquid drain
+            h_out_est = float(
+                self.condenser_model.enthalpy_removed_J_per_kg(
+                    float(self.condenser.state.T)
+                    if self.condenser is not None
+                    else float(self.cfg.condenser.Tw_K)
+                )
+            )
             H_net = self._cycle_mass_in * h_in_est - self._cycle_mass_out * h_out_est
             W_closed = sum(c.indicated_work_closed_J for c in self.cylinders)
             energy_residual = (U_end - U_start) - (H_net + Q_net + W_net)
@@ -828,6 +1510,11 @@ class Engine:
                 series = hist.get(key) or []
                 return float(np.mean(series)) if series else float("nan")
 
+            fuel_burned_kg = float(sum(c.fuel_consumed_kg for c in self.cylinders))
+            # 2 H2 + O2 → 2 H2O: mass H2O / mass H2 = 18.01528/2.016 ≈ 8.937
+            h2o_from_combustion_kg = fuel_burned_kg * (18.01528 / 2.016)
+            o2_from_combustion_kg = fuel_burned_kg * _O2_PER_H2_MASS
+
             entry: dict[str, Any] = {
                 "cycle": cycle + 1,
                 "state_diff": float(max_diff),
@@ -838,22 +1525,239 @@ class Engine:
                 "P_em_mean_bar": _mean(self._em_hist, "P") / 1e5,
                 "T_im_mean_K": _mean(self._im_hist, "T"),
                 "T_em_mean_K": _mean(self._em_hist, "T"),
+                "m_im_mean_kg": _mean(self._im_hist, "mass"),
+                "m_em_mean_kg": _mean(self._em_hist, "mass"),
             }
             if self.condenser is not None and self._cd_hist.get("P"):
                 entry["P_cd_mean_bar"] = _mean(self._cd_hist, "P") / 1e5
                 entry["T_cd_mean_K"] = _mean(self._cd_hist, "T")
+                entry["m_cd_mean_kg"] = _mean(self._cd_hist, "mass")
             # Cylinder cycle-mean pressures (convergence of firing bank)
             for cyl in self.cylinders:
                 entry[f"P_cyl{cyl.cylinder_id}_mean_bar"] = (
                     float(np.mean(cyl.history["P"])) / 1e5 if cyl.history.get("P") else float("nan")
                 )
+                entry[f"T_cyl{cyl.cylinder_id}_mean_K"] = (
+                    float(np.mean(cyl.history["T"])) if cyl.history.get("T") else float("nan")
+                )
+                entry[f"m_cyl{cyl.cylinder_id}_mean_kg"] = (
+                    float(np.mean(cyl.history["mass"])) if cyl.history.get("mass") else float("nan")
+                )
+            entry.update(_ivc_cycle_metrics(self.cylinders, ivc, self.tracked_species))
+            entry.update(
+                _breathing_metrics_at_ivc(
+                    self.cylinders,
+                    ivc,
+                    rho_ref_kg_m3=float(self.intake_manifold.state.density),
+                    displacement_m3=float(self.geometry.displacement_m3),
+                )
+            )
+            comb_events = list(self._cycle_combustion_events)
+            entry["combustion_events"] = int(len(comb_events))
+            if comb_events:
+                durs = np.asarray(
+                    [e["burn_duration_deg"] for e in comb_events], dtype=float
+                )
+                sls = np.asarray(
+                    [e["laminar_flame_speed_m_per_s"] for e in comb_events], dtype=float
+                )
+                socs = np.asarray([e["soc_deg"] for e in comb_events], dtype=float)
+                entry["burn_duration_deg"] = float(np.nanmean(durs))
+                entry["laminar_flame_speed_m_per_s"] = float(np.nanmean(sls))
+                entry["soc_deg"] = float(np.nanmean(socs))
+                for e in comb_events:
+                    cid = int(e["cylinder_id"])
+                    entry[f"burn_duration_cyl{cid}_deg"] = float(e["burn_duration_deg"])
+                    entry[f"SL_cyl{cid}_m_per_s"] = float(
+                        e["laminar_flame_speed_m_per_s"]
+                    )
+                    entry[f"soc_cyl{cid}_deg"] = float(e["soc_deg"])
+            else:
+                entry["burn_duration_deg"] = float("nan")
+                entry["laminar_flame_speed_m_per_s"] = float("nan")
+                entry["soc_deg"] = float("nan")
+            eta_i_cyc = self._cycle_indicated_efficiency(n_steps=n_steps)
+            eta_b_cyc = self._cycle_brake_efficiency(n_steps=n_steps)
+            entry["eta_indicated_cycle"] = eta_i_cyc
+            entry["eta_brake_cycle"] = eta_b_cyc
+            eta_cyc = (
+                eta_b_cyc
+                if opt_objective == "brake_efficiency"
+                else eta_i_cyc
+            )
+            entry["IVC_deg"] = float(ivc)
+            entry["EVO_deg"] = float(evo)
+            entry["IVO_deg"] = float(cfg.valves.intake.open_deg)
+            entry["EVC_deg"] = float(cfg.valves.exhaust.close_deg)
+            entry["m_system_total_kg"] = float(
+                sum(c.cv.mass_kg for c in self.cylinders)
+                + self.intake_manifold.mass_kg
+                + self.exhaust_manifold.mass_kg
+                + (self.condenser.mass_kg if self.condenser is not None else 0.0)
+            )
+            entry["m_system_start_kg"] = float(m_start)
+            entry["inventory_delta_kg"] = float(entry["m_system_total_kg"] - m_start)
+            entry["cycle_mass_in_kg"] = float(self._cycle_mass_in)
+            entry["cycle_mass_out_kg"] = float(self._cycle_mass_out)
+            entry["cycle_condensate_kg"] = float(self._cycle_condensate_kg)
+            entry["cycle_h2_in_kg"] = float(self._cycle_h2_in_kg)
+            entry["cycle_o2_in_kg"] = float(self._cycle_o2_in_kg)
+            entry["fuel_consumed_kg"] = fuel_burned_kg
+            entry["mass_residual_kg"] = float(last.mass_residual_kg)
+            entry["boundary_net_kg"] = float(self._cycle_mass_in - self._cycle_mass_out)
+            entry["closure_gap_kg"] = float(
+                entry["inventory_delta_kg"] - entry["boundary_net_kg"]
+            )
+            entry["h2o_from_combustion_kg"] = float(h2o_from_combustion_kg)
+            entry["o2_from_combustion_kg"] = float(o2_from_combustion_kg)
+            entry["condensate_vs_combustion_kg"] = float(
+                self._cycle_condensate_kg - h2o_from_combustion_kg
+            )
+            entry["injection_vs_fuel_burned_kg"] = float(
+                self._cycle_mass_in - fuel_burned_kg - o2_from_combustion_kg
+            )
+            if self._uses_mass_balanced_injection():
+                entry["mass_balance_mdot_kg_s"] = float(self._mass_balance_mdot_kg_s)
+            if self._uses_cycle_averaged_injection():
+                entry["injection_avg_cycles"] = int(self._injection_avg_window())
+                entry["cycle_recycle_mdot_kg_s"] = float(
+                    self._cycle_recycle_kg / max(self._cycle_period_s(), 1e-12)
+                )
+                m_h2_now = sum(
+                    inj.mdot_kg_s
+                    for inj in self.injector_runtime
+                    if inj.enabled and float(inj.Y.get("H2", 0.0)) > 0.9
+                )
+                m_o2_now = sum(
+                    inj.mdot_kg_s
+                    for inj in self.injector_runtime
+                    if inj.enabled and float(inj.Y.get("O2", 0.0)) > 0.9
+                )
+                entry["mdot_h2_cmd_kg_s"] = float(m_h2_now)
+                entry["mdot_o2_cmd_kg_s"] = float(m_o2_now)
+            for sp in sp_tracked:
+                m_end_sp = self._system_species_mass_kg(sp)
+                entry[f"m_{sp}_start_kg"] = float(sp_start[sp])
+                entry[f"m_{sp}_end_kg"] = float(m_end_sp)
+                entry[f"dm_{sp}_kg"] = float(m_end_sp - sp_start[sp])
             convergence_history.append(entry)
+            if self._uses_mass_balanced_injection():
+                self._update_mass_balanced_injection(
+                    ode,
+                    condensate_kg=float(self._cycle_condensate_kg),
+                    fuel_burned_kg=fuel_burned_kg,
+                )
+            elif self._uses_cycle_averaged_injection():
+                self._update_cycle_averaged_injection()
+            if on_cycle is not None:
+                on_cycle(list(convergence_history))
+
+            opt_note = ""
+            if timing_opt is not None and opt_cfg is not None:
+                # Parallel star map once warmup completes (and again for extra rounds).
+                if (
+                    use_parallel_map
+                    and map_rounds_left > 0
+                    and (cycle + 1) >= timing_opt.warmup_cycles
+                ):
+                    snap = snapshot_hot_start_thermo(self)
+                    total_rounds = int(getattr(opt_cfg, "parallel_map_rounds", 1))
+                    round_i = total_rounds - map_rounds_left + 1
+                    # Coarse → fine: first round uses step_deg (+ multi-radius star);
+                    # later rounds refine at fine_step_deg with ±1·step only.
+                    coarse = float(opt_cfg.step_deg)
+                    fine = float(getattr(opt_cfg, "fine_step_deg", None) or max(coarse * 0.2, 0.5))
+                    map_step = coarse if round_i <= 1 else fine
+                    multiples = list(getattr(opt_cfg, "star_multiples", None) or [1.0])
+                    if round_i > 1:
+                        multiples = [1.0]
+                    _log(
+                        f"  parallel timing map round {round_i}/{total_rounds} "
+                        f"(step={map_step:.1f}°) ..."
+                    )
+                    report = run_parallel_timing_map(
+                        cfg,
+                        mode=self.mode,
+                        ivc_deg=float(ivc),
+                        evo_deg=float(evo),
+                        hot_start=snap,
+                        step_deg=map_step,
+                        ivc_min=float(opt_cfg.ivc_min_deg),
+                        ivc_max=float(opt_cfg.ivc_max_deg),
+                        evo_min=float(opt_cfg.evo_min_deg),
+                        evo_max=float(opt_cfg.evo_max_deg),
+                        eval_cycles=int(opt_cfg.parallel_eval_cycles),
+                        average_cycles=int(opt_cfg.average_cycles),
+                        ca_step_deg=float(dtheta),
+                        n_workers=opt_cfg.n_workers,
+                        objective=opt_objective,
+                        progress=_log,
+                        multiples=multiples,
+                        accept_tol=float(opt_cfg.accept_tol),
+                        scatter_k=float(getattr(opt_cfg, "scatter_k", 1.0)),
+                        max_eta_scatter=getattr(opt_cfg, "max_eta_scatter", None),
+                    )
+                    parallel_map_report.append(report)
+                    best = report["best"]
+                    self._apply_valve_timing(
+                        float(best["ivc_deg"]), float(best["evo_deg"]), ode=ode
+                    )
+                    timing_opt.state.ivc_deg = float(best["ivc_deg"])
+                    timing_opt.state.evo_deg = float(best["evo_deg"])
+                    timing_opt.state.baseline_mean = float(best.get("eta_mean") or float("nan"))
+                    timing_opt.state.baseline_scatter = float(best.get("eta_std") or 0.0)
+                    # After maps, serial polish (if enabled) starts from fine step.
+                    timing_opt.state.step_deg = fine
+                    map_rounds_left -= 1
+                    if map_rounds_left <= 0 and not use_serial:
+                        timing_opt.state.phase = "done"
+                    accepted = bool(report.get("accepted", True))
+                    opt_note = (
+                        f" | map {'accept' if accepted else 'keep'} {best['label']} "
+                        f"IVC={best['ivc_deg']:.1f} deg EVO={best['evo_deg']:.1f} deg "
+                        f"eta={float(best['eta_mean']):.4f}"
+                    )
+                elif use_serial:
+                    new_timing = timing_opt.observe(cycle + 1, float(eta_cyc))
+                    if new_timing is not None:
+                        new_ivc, new_evo = new_timing
+                        self._apply_valve_timing(new_ivc, new_evo, ode=ode)
+                        opt_note = (
+                            f" | timing -> IVC={new_ivc:.1f} deg EVO={new_evo:.1f} deg"
+                        )
+                    elif timing_opt.state.phase == "done":
+                        opt_note = (
+                            f" | timing seek done IVC={timing_opt.state.ivc_deg:.1f} deg "
+                            f"EVO={timing_opt.state.evo_deg:.1f} deg"
+                        )
+                    elif cycle + 1 >= timing_opt.warmup_cycles:
+                        tag = "eta_b" if opt_objective == "brake_efficiency" else "eta_i"
+                        opt_note = (
+                            f" | {tag}={100.0 * eta_cyc:.2f}%"
+                            if np.isfinite(eta_cyc)
+                            else ""
+                        )
+                elif cycle + 1 >= timing_opt.warmup_cycles and np.isfinite(eta_cyc):
+                    tag = "eta_b" if opt_objective == "brake_efficiency" else "eta_i"
+                    opt_note = f" | {tag}={100.0 * eta_cyc:.2f}%"
+
             _log(
                 f"  cycle {cycle + 1} done | mass_res={last.mass_rel:.3e} | "
                 f"energy_res={last.energy_rel:.3e} | state_diff={max_diff:.3e}"
+                + (
+                    f" | VE={100.0 * entry.get('ve_mean', float('nan')):.1f}%"
+                    if np.isfinite(entry.get("ve_mean", float("nan")))
+                    else ""
+                )
+                + opt_note
                 + (" | CONVERGED" if converged and cycle >= 1 else "")
             )
-            if converged and cycle >= 1:
+            suppress = (
+                timing_opt is not None
+                and timing_opt.should_suppress_state_convergence(cycle + 1)
+            )
+            stop_on_conv = bool(getattr(cfg.numerics, "stop_on_convergence", True))
+            if converged and cycle >= 1 and not suppress and stop_on_conv:
                 break
 
         summary = self._build_summary(
@@ -869,6 +1773,28 @@ class Engine:
         summary["condenser_enabled"] = self.condenser is not None
         summary["convergence_history"] = convergence_history
         summary["convergence_tol"] = float(cfg.numerics.convergence_rel_tol)
+        summary["max_cycles_limit"] = int(max_cycles)
+        summary["stop_on_convergence"] = bool(
+            getattr(cfg.numerics, "stop_on_convergence", True)
+        )
+        summary["ca_step_deg"] = float(dtheta)
+        if timing_opt is not None:
+            summary["valve_timing_opt"] = {
+                "enabled": True,
+                "objective": opt_objective,
+                "warmup_cycles": timing_opt.warmup_cycles,
+                "average_cycles": timing_opt.average_cycles,
+                "parallel_map": use_parallel_map,
+                "fixed_open_duration": True,
+                "final_IVO_deg": float(self.cfg.valves.intake.open_deg),
+                "final_IVC_deg": timing_opt.state.ivc_deg,
+                "final_EVO_deg": timing_opt.state.evo_deg,
+                "final_EVC_deg": float(self.cfg.valves.exhaust.close_deg),
+                "phase": timing_opt.state.phase,
+                "baseline_eta": timing_opt.state.baseline_mean,
+                "history": list(timing_opt.state.history),
+                "parallel_maps": parallel_map_report,
+            }
         if not converged:
             summary["warning"] = (
                 f"Did not converge within {max_cycles} cycles "
@@ -892,6 +1818,7 @@ class Engine:
             exhaust_manifold_history=self._em_hist,
             condenser_history=self._cd_hist if self.condenser is not None else None,
             injection_history=self._inj_hist if self._inj_hist.get("theta") else None,
+            boundary_history=self._boundary_hist if self._boundary_hist.get("theta") else None,
             convergence_history=convergence_history,
             summary=summary,
         )
@@ -919,6 +1846,17 @@ class Engine:
                 ]
             )
         return np.asarray(parts, dtype=float)
+
+    def _system_species_mass_kg(self, species: str) -> float:
+        """Total species mass [kg] across all gas-path control volumes."""
+        total = 0.0
+        for cv in [c.cv for c in self.cylinders]:
+            total += float(cv.species_masses().get(species, 0.0))
+        total += float(self.intake_manifold.species_masses().get(species, 0.0))
+        total += float(self.exhaust_manifold.species_masses().get(species, 0.0))
+        if self.condenser is not None:
+            total += float(self.condenser.species_masses().get(species, 0.0))
+        return total
 
     def _build_summary(self, **kwargs: Any) -> dict[str, Any]:
         last = kwargs["residuals"][-1]

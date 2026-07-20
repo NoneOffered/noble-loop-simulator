@@ -15,7 +15,20 @@ import seaborn as sns
 
 from matplotlib.patches import FancyArrowPatch, FancyBboxPatch, Rectangle
 
-sns.set_theme(style="whitegrid", context="notebook")
+from noble_loop.plotting import (
+    apply_theme,
+    barplot,
+    barplot_hue,
+    color_palette,
+    facet_lineplot,
+    figure_size,
+    lineplot,
+    save_figure,
+    stamp_figure,
+    system_total_mass_from_convergence_df,
+)
+
+apply_theme()
 
 from noble_loop.config import SimulatorConfig, load_config
 from noble_loop.crankshaft import Crankshaft
@@ -63,7 +76,7 @@ def plot_engine_layout(
     bore_mm = cfg.geometry.bore_m * 1e3
     stroke_mm = cfg.geometry.stroke_m * 1e3
 
-    fig, ax = plt.subplots(figsize=(12, 7), constrained_layout=True)
+    fig, ax = plt.subplots(figsize=figure_size(width=12.0), constrained_layout=True)
     ax.set_xlim(0, 26)
     ax.set_ylim(0, 14)
     ax.set_aspect("equal")
@@ -195,6 +208,7 @@ def plot_engine_layout(
         fontsize=8,
         color="#555555",
     )
+    stamp_figure(fig, "NL-CH-01")
     fig.savefig(output_path, dpi=dpi)
     plt.close(fig)
     return output_path
@@ -217,7 +231,7 @@ def plot_four_cylinder_event_diagram(
         exhaust=Valve.from_config("exhaust", cfg.valves.exhaust, period_deg=period),
     )
     theta_g = np.linspace(0.0, period, 2881)
-    fig, axes = plt.subplots(4, 1, figsize=(11, 9), sharex=True, constrained_layout=True)
+    fig, axes = plt.subplots(4, 1, figsize=figure_size(width=11.0, nrows=4, ncols=1), sharex=True, constrained_layout=True)
     colors = {"intake": "#1f77b4", "exhaust": "#d62728", "fire": "#2ca02c"}
 
     for ax, cyl in zip(axes, sorted(crank.firing_phases_deg.keys())):
@@ -252,9 +266,107 @@ def plot_four_cylinder_event_diagram(
         f"{'-'.join(str(c) for c in crank.firing_order)}",
         fontsize=12,
     )
+    stamp_figure(fig, "NL-CH-02")
     fig.savefig(output_path, dpi=dpi)
     plt.close(fig)
     return output_path
+
+
+def resolve_run_wiebe_params(
+    *,
+    cfg: Any | None = None,
+    summary: dict[str, Any] | None = None,
+    perf: dict[str, Any] | None = None,
+    result: SimulationResult | None = None,
+) -> dict[str, Any]:
+    """Wiebe parameters that match the last fired cycle when available.
+
+    Prefers last-cycle mean ``soc_deg`` / ``burn_duration_deg`` from
+    ``convergence_history`` (what the closed-cycle model actually integrated).
+    Falls back to YAML combustion_placeholder when history is missing.
+    """
+    if result is not None:
+        cfg = cfg or result.cfg
+        summary = summary if summary is not None else dict(result.summary or {})
+    summary = summary or {}
+    perf = perf or {}
+    hist = list(
+        (result.convergence_history if result is not None else None)
+        or summary.get("convergence_history")
+        or []
+    )
+    cp = getattr(cfg, "combustion_placeholder", None) if cfg is not None else None
+
+    if cp is not None:
+        soc = float(cp.resolved_soc_deg_aTDC())
+        duration = float(cp.duration_deg)
+        wiebe_a = float(cp.wiebe_a)
+        wiebe_m = float(cp.wiebe_m)
+        eta_c = float(cp.combustion_efficiency)
+        LHV = float(cp.LHV_J_per_kg)
+        model = str(getattr(cp, "combustion_duration_model", "hydrogen_scaled_wiebe"))
+        ref_duration = float(cp.duration_deg)
+    else:
+        soc = -10.0
+        duration = 40.0
+        wiebe_a = 5.0
+        wiebe_m = 2.0
+        eta_c = 0.98
+        LHV = 50.0e6
+        model = "hydrogen_scaled_wiebe"
+        ref_duration = 40.0
+
+    source = "config"
+    last_cycle: int | None = None
+    if hist:
+        last = hist[-1]
+        last_cycle = int(last.get("cycle") or len(hist))
+        dur_v = last.get("burn_duration_deg")
+        if dur_v is not None and np.isfinite(float(dur_v)):
+            duration = float(dur_v)
+            source = "last_cycle_mean"
+        soc_v = last.get("soc_deg")
+        if soc_v is not None and np.isfinite(float(soc_v)):
+            soc = float(soc_v)
+            source = "last_cycle_mean"
+
+    # HRR scale: fuel burned per combustion event on the last cycle when known
+    n_cyl = int(getattr(getattr(cfg, "engine", None), "n_cylinders", 4) or 4)
+    n_events = n_cyl
+    if hist:
+        n_ev = hist[-1].get("combustion_events")
+        if n_ev is not None and int(n_ev) > 0:
+            n_events = int(n_ev)
+    m_fuel_cycle = perf.get("fuel_mass_burned_kg_cycle")
+    if m_fuel_cycle is None:
+        m_fuel_cycle = perf.get("fuel_mass_kg_cycle")
+    if m_fuel_cycle is None and hist:
+        m_fuel_cycle = hist[-1].get("fuel_consumed_kg")
+    if m_fuel_cycle is not None and np.isfinite(float(m_fuel_cycle)) and n_events > 0:
+        m_fuel = float(m_fuel_cycle) / float(n_events)
+        fuel_source = "last_cycle_burned_per_event"
+    else:
+        trapped = summary.get("trapped_mass_kg") or [5e-4]
+        m_trap = float(np.mean(trapped))
+        phi = float(getattr(cp, "equivalence_ratio", 1.0)) if cp is not None else 1.0
+        afr = float(getattr(cp, "stoichiometric_AFR", 34.3)) if cp is not None else 34.3
+        m_fuel = m_trap * phi / (phi + afr)
+        fuel_source = "trapped_mass_estimate"
+
+    return {
+        "wiebe_a": wiebe_a,
+        "wiebe_m": wiebe_m,
+        "soc_deg": soc,
+        "duration_deg": duration,
+        "combustion_efficiency": eta_c,
+        "LHV_J_per_kg": LHV,
+        "fuel_mass_kg": m_fuel,
+        "combustion_duration_model": model,
+        "gasoline_reference_duration_deg": ref_duration,
+        "param_source": source,
+        "fuel_source": fuel_source,
+        "last_cycle": last_cycle,
+    }
 
 
 def plot_wiebe_mfb(
@@ -267,11 +379,15 @@ def plot_wiebe_mfb(
     combustion_efficiency: float = 0.98,
     fuel_mass_kg: float = 3.0e-5,
     LHV_J_per_kg: float = 50.0e6,
+    title_note: str = "",
+    param_source: str = "",
+    combustion_duration_model: str = "",
 ) -> Path:
     """Plot x_b, burn rate, and heat-release rate dQ/dθ (one-zone Wiebe).
 
     Also writes a small JSON next to the PNG confirming HRR is *not* a delta
-    impulse (spread over ``duration_deg``).
+    impulse (spread over ``duration_deg``). Prefer calling with parameters from
+    :func:`resolve_run_wiebe_params` so the figure matches the run.
     """
     from noble_loop.combustion.wiebe import WiebeLaw
 
@@ -289,14 +405,14 @@ def plot_wiebe_mfb(
     rate = np.asarray(law.burn_rate_per_deg(th), dtype=float)
     hrr = combustion_efficiency * fuel_mass_kg * LHV_J_per_kg * rate  # J/deg
 
-    fig, axes = plt.subplots(3, 1, figsize=(8, 8), sharex=True, constrained_layout=True)
+    fig, axes = plt.subplots(3, 1, figsize=figure_size(width=8.0, nrows=3, ncols=1), sharex=True, constrained_layout=True)
     axes[0].plot(th, xb, "b-")
     axes[0].axvline(soc_deg, color="k", ls="--", lw=0.8, label="SOC")
     axes[0].axvline(law.eoc_deg(), color="k", ls=":", lw=0.8, label="EOC")
     axes[0].set_ylabel(r"$x_b$")
     axes[0].legend(fontsize=8)
     axes[0].grid(True, alpha=0.3)
-    axes[0].set_title("One-zone Wiebe MFB (not two-zone)")
+    axes[0].set_title("One-zone Wiebe MFB as run (not two-zone)")
 
     axes[1].plot(th, rate, "g-")
     axes[1].set_ylabel(r"$dx_b/d\theta$ [1/deg]")
@@ -318,16 +434,33 @@ def plot_wiebe_mfb(
     th_90 = float(th[np.searchsorted(xb, 0.9 * xb_end)])
     burn_10_90 = th_90 - th_10
     instant = bool(max_bin_frac > 0.25 or burn_10_90 < 0.1 * duration_deg)
+    note = title_note.strip()
+    if not note and param_source:
+        note = f"params: {param_source}"
+    if combustion_duration_model:
+        note = (
+            f"{combustion_duration_model}"
+            + (f" · {note}" if note else "")
+        )
     fig.suptitle(
-        rf"Wiebe HRR — $a={wiebe_a}$, $m={wiebe_m}$, $\Delta\theta_b={duration_deg}^\circ$"
-        + (r" — WARNING: near-instantaneous" if instant else r" — distributed (not a delta)")
+        rf"Wiebe HRR as run — $a={wiebe_a}$, $m={wiebe_m}$, "
+        rf"SOC$={soc_deg:g}^\circ$, $\Delta\theta_b={duration_deg:.2f}^\circ$"
+        + (f"\n{note}" if note else "")
+        + (
+            r" — WARNING: near-instantaneous"
+            if instant
+            else r" — distributed (not a delta)"
+        )
     )
-    fig.savefig(output_path, dpi=150)
-    plt.close(fig)
+    save_figure(fig, output_path, "NL-CH-03")
 
     check = {
         "model": "one_zone_wiebe_mfb",
         "two_zone": False,
+        "as_run": True,
+        "param_source": param_source or "caller",
+        "combustion_duration_model": combustion_duration_model,
+        "soc_deg": soc_deg,
         "Q_total_J": Q_tot,
         "max_heat_fraction_per_sample": max_bin_frac,
         "sample_deg": dth,
@@ -376,6 +509,190 @@ def _y_at(series: dict[str, list[float]] | None, sp: str, i: int) -> float:
     return float(vals[i])
 
 
+# Gas-path station order (runner/cyl ports use cyl-1 as the path representative in plots).
+BOUNDARY_STATION_LABELS: dict[str, str] = {
+    "im_in": "into IM",
+    "im_out": "out of IM",
+    "int_run_out": "out of intake runner",
+    "cyl_out": "out of cylinder",
+    "exh_run_out": "out of exhaust runner",
+    "em_out": "out of EM",
+    "cd_out": "out of condenser",
+}
+
+
+def _boundary_port_order(ports: list[str], *, cyl_id: int = 1) -> list[str]:
+    """Stable gas-path order; per-cylinder ports for ``cyl_id`` then remaining cylinders."""
+    shared = [p for p in ("im_in", "im_out", "em_out", "cd_out") if p in ports]
+    primary = [
+        f"int_run_out_cyl{cyl_id}",
+        f"cyl_out_cyl{cyl_id}",
+        f"exh_run_out_cyl{cyl_id}",
+    ]
+    primary = [p for p in primary if p in ports]
+    # Path order: IM in → IM out → intake runner → cyl → exh runner → EM → CD
+    ordered = ["im_in", "im_out"]
+    ordered += primary
+    ordered += ["em_out", "cd_out"]
+    ordered = [p for p in ordered if p in ports]
+    rest = [p for p in ports if p not in ordered]
+    return ordered + rest
+
+
+def write_boundary_stations_csv(result: SimulationResult, path: Path) -> None:
+    """Export P, T, ṁ and mass fractions at gas-path boundary stations.
+
+    Stations (gas-path order):
+      im_in → im_out → int_run_out_cylN → cyl_out_cylN → exh_run_out_cylN → em_out → cd_out
+    """
+    bh = result.boundary_history
+    if not bh or not bh.get("theta"):
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ports = list(bh.get("ports") or [])
+    if not ports:
+        ports = [k for k in bh.keys() if k not in ("theta", "ports") and isinstance(bh[k], dict)]
+    ports = _boundary_port_order(ports)
+    species = _species_names(result)
+    # Prefer species keys present on any port
+    if ports and isinstance(bh[ports[0]].get("Y"), dict):
+        for sp in bh[ports[0]]["Y"]:
+            if sp not in species:
+                species.append(sp)
+
+    n = len(bh["theta"])
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        header = ["theta_global_deg"]
+        for pid in ports:
+            header += [f"P_{pid}_Pa", f"T_{pid}_K", f"mdot_{pid}_kg_s"]
+            for sp in species:
+                header.append(f"Y_{pid}_{sp}")
+        w.writerow(header)
+        for i in range(n):
+            row: list[Any] = [bh["theta"][i]]
+            for pid in ports:
+                port = bh[pid]
+                row += [
+                    port["P"][i] if i < len(port["P"]) else float("nan"),
+                    port["T"][i] if i < len(port["T"]) else float("nan"),
+                    port["mdot"][i] if i < len(port["mdot"]) else 0.0,
+                ]
+                Y = port.get("Y") or {}
+                for sp in species:
+                    ys = Y.get(sp, [])
+                    row.append(ys[i] if i < len(ys) else 0.0)
+            w.writerow(row)
+
+
+def boundary_station_means(
+    result: SimulationResult,
+    *,
+    cyl_id: int = 1,
+    mdot_eps: float = 1e-9,
+) -> list[dict[str, Any]]:
+    """Cycle-mean P/T/ṁ/Y at each gas-path station (flowing samples for P/T/Y).
+
+    Returns one row per station in path order for ``cyl_id`` runners/cylinder,
+    then any remaining ports.
+    """
+    bh = result.boundary_history
+    if not bh or not bh.get("theta"):
+        return []
+    ports = list(bh.get("ports") or [])
+    if not ports:
+        ports = [k for k in bh.keys() if k not in ("theta", "ports") and isinstance(bh[k], dict)]
+    ports = _boundary_port_order(ports, cyl_id=cyl_id)
+    species = _species_names(result)
+    for pid in ports:
+        Y = (bh[pid].get("Y") or {}) if pid in bh else {}
+        for sp in Y:
+            if sp not in species:
+                species.append(sp)
+
+    rows: list[dict[str, Any]] = []
+    n = len(bh["theta"])
+    if n == 0:
+        return rows
+    for pid in ports:
+        port = bh[pid]
+        mdot = np.asarray(port.get("mdot", []), dtype=float)
+        P = np.asarray(port.get("P", []), dtype=float)
+        T = np.asarray(port.get("T", []), dtype=float)
+        if len(mdot) != n:
+            mdot = np.resize(mdot, n)
+        flowing = mdot > mdot_eps
+        duty = float(np.mean(flowing)) if n else 0.0
+        P_flow = P[flowing] if flowing.any() else P
+        T_flow = T[flowing] if flowing.any() else T
+        P_mean = float(np.nanmean(P_flow)) if len(P_flow) else float("nan")
+        T_mean = float(np.nanmean(T_flow)) if len(T_flow) else float("nan")
+        Y_mean: dict[str, float] = {}
+        Y_dict = port.get("Y") or {}
+        for sp in species:
+            ys = np.asarray(Y_dict.get(sp, []), dtype=float)
+            if len(ys) != n:
+                continue
+            if flowing.any():
+                Y_mean[sp] = float(np.mean(ys[flowing]))
+            else:
+                Y_mean[sp] = float(np.mean(ys)) if len(ys) else 0.0
+        rows.append(
+            {
+                "station": pid,
+                "label": _boundary_station_label(pid),
+                "P_mean_Pa": P_mean,
+                "P_mean_bar": P_mean / 1e5 if np.isfinite(P_mean) else float("nan"),
+                "T_mean_K": T_mean,
+                "mdot_mean_kg_s": float(np.mean(mdot)) if len(mdot) else 0.0,
+                "mdot_when_flowing_kg_s": float(np.mean(mdot[flowing])) if flowing.any() else 0.0,
+                "flow_duty": duty,
+                "Y_mean": Y_mean,
+            }
+        )
+    return rows
+
+
+def write_boundary_station_means_csv(rows: list[dict[str, Any]], path: Path) -> None:
+    """One row per boundary station with cycle-mean P/T/ṁ and Y_<sp>."""
+    if not rows:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    species: list[str] = []
+    for row in rows:
+        for sp in (row.get("Y_mean") or {}):
+            if sp not in species:
+                species.append(sp)
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        header = [
+            "station",
+            "label",
+            "P_mean_Pa",
+            "P_mean_bar",
+            "T_mean_K",
+            "mdot_mean_kg_s",
+            "mdot_when_flowing_kg_s",
+            "flow_duty",
+        ] + [f"Y_{sp}" for sp in species]
+        w.writerow(header)
+        for row in rows:
+            line = [
+                row.get("station", ""),
+                row.get("label", ""),
+                row.get("P_mean_Pa", ""),
+                row.get("P_mean_bar", ""),
+                row.get("T_mean_K", ""),
+                row.get("mdot_mean_kg_s", ""),
+                row.get("mdot_when_flowing_kg_s", ""),
+                row.get("flow_duty", ""),
+            ]
+            ym = row.get("Y_mean") or {}
+            for sp in species:
+                line.append(ym.get(sp, ""))
+            w.writerow(line)
+
+
 def write_cycle_csv(result: SimulationResult, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     # Align on cyl 1 global angle
@@ -397,7 +714,14 @@ def write_cycle_csv(result: SimulationResult, path: Path) -> None:
         header = ["theta_global_deg"]
         for c in result.cylinders:
             cid = c.cylinder_id
-            header += [f"P_cyl{cid}_Pa", f"T_cyl{cid}_K", f"m_cyl{cid}_kg", f"mdot_int{cid}", f"mdot_exh{cid}"]
+            header += [
+                f"P_cyl{cid}_Pa",
+                f"T_cyl{cid}_K",
+                f"V_cyl{cid}_m3",
+                f"m_cyl{cid}_kg",
+                f"mdot_int{cid}",
+                f"mdot_exh{cid}",
+            ]
             for sp in species:
                 header.append(f"Y_cyl{cid}_{sp}")
         header += ["P_im_Pa", "T_im_K", "P_em_Pa", "T_em_K"]
@@ -420,6 +744,7 @@ def write_cycle_csv(result: SimulationResult, path: Path) -> None:
                 row += [
                     c.history["P"][i],
                     c.history["T"][i],
+                    c.history["V"][i],
                     c.history["mass"][i],
                     c.history["mdot_int"][i],
                     c.history["mdot_exh"][i],
@@ -462,26 +787,48 @@ def plot_pressure_traces(result: SimulationResult, path: Path) -> None:
         for th, p in zip(result.condenser_history["theta"], result.condenser_history["P"]):
             rows.append({"theta": th, "P_bar": float(p) / 1e5, "series": "Condenser"})
     df = pd.DataFrame(rows)
-    fig, ax = plt.subplots(figsize=(10, 5), constrained_layout=True)
-    sns.lineplot(data=df, x="theta", y="P_bar", hue="series", ax=ax, linewidth=1.4, legend="full")
+    fig, ax = plt.subplots(figsize=figure_size(width=10.0), constrained_layout=True)
+    lineplot(data=df, x="theta", y="P_bar", hue="series", ax=ax, linewidth=1.4)
     _mark_tdc_bdc(ax, period)
     ax.set_xlabel("Global crank angle [deg] (cyl-1 TDC @ 0° / 360°)")
     ax.set_ylabel("Pressure [bar]")
     ax.set_xlim(0.0, period)
     ax.legend(ncol=3, fontsize=8, title=None)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
+    save_figure(fig, path, "NL-CH-04")
 
 
-def plot_manifold_pressure(result: SimulationResult, path: Path) -> None:
-    """Cycle-mean manifold pressures vs cycle index (convergence diagnostic)."""
-    hist = result.convergence_history or result.summary.get("convergence_history") or []
+def build_manifold_pressure_figure(summary: dict[str, Any]) -> plt.Figure | None:
+    """Cycle-mean manifold pressures, breathing VE, IVC charge vs cycle index."""
+    hist = summary.get("convergence_history") or []
     if not hist:
-        return
+        return None
     df = pd.DataFrame(hist)
     if "P_em_mean_bar" not in df.columns:
-        return
+        return None
+    has_ivc = "P_ivc_mean_bar" in df.columns and df["P_ivc_mean_bar"].notna().any()
+    has_ve = "ve_mean" in df.columns and df["ve_mean"].notna().any()
+    legacy_ivc_cols = {"ar_mass_pct_ivc", "o2_mass_pct_ivc", "o2_total_mass_pct_ivc"}
+    ivc_species_cols = sorted(
+        (
+            c
+            for c in df.columns
+            if c.endswith("_mass_pct_ivc") and c not in legacy_ivc_cols
+        ),
+        key=lambda c: (-float(df[c].fillna(0).max()), c),
+    )
+    has_ivc_comp = bool(ivc_species_cols) and df[ivc_species_cols].notna().any().any()
+    has_phi = has_ivc and "phi_ivc" in df.columns and df["phi_ivc"].notna().any()
+    n_rows = 1 + int(has_ve) + int(has_ivc_comp) + int(has_phi)
+    fig, axes = plt.subplots(
+        n_rows,
+        1,
+        figsize=figure_size(width=10.0, nrows=n_rows, ncols=1),
+        sharex=True,
+        constrained_layout=True,
+    )
+    if n_rows == 1:
+        axes = [axes]
+    ax_i = 0
     rows: list[dict[str, Any]] = []
     for _, r in df.iterrows():
         cyc = int(r["cycle"])
@@ -489,29 +836,69 @@ def plot_manifold_pressure(result: SimulationResult, path: Path) -> None:
         rows.append({"cycle": cyc, "P_bar": float(r["P_em_mean_bar"]), "series": "Exhaust mean"})
         if "P_cd_mean_bar" in r and np.isfinite(r["P_cd_mean_bar"]):
             rows.append({"cycle": cyc, "P_bar": float(r["P_cd_mean_bar"]), "series": "Condenser mean"})
-    fig, ax = plt.subplots(figsize=(10, 4.5), constrained_layout=True)
-    sns.lineplot(
+        if has_ivc and np.isfinite(r.get("P_ivc_mean_bar", float("nan"))):
+            rows.append({"cycle": cyc, "P_bar": float(r["P_ivc_mean_bar"]), "series": "P @ IVC (cyl mean)"})
+    lineplot(
         data=pd.DataFrame(rows),
         x="cycle",
         y="P_bar",
         hue="series",
+        ax=axes[ax_i],
         marker="o",
-        ax=ax,
         linewidth=1.5,
-        legend="full",
     )
-    ax.set_xlabel("Cycle")
-    ax.set_ylabel("Cycle-mean pressure [bar]")
-    ax.set_title("Manifold cycle-mean pressures (convergence)")
-    ax.legend(title=None, fontsize=8)
-    ax.grid(True, alpha=0.35)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
+    axes[ax_i].set_ylabel("Cycle-mean pressure [bar]")
+    axes[ax_i].set_title("Manifold cycle-mean pressures")
+    axes[ax_i].legend(title=None, fontsize=8)
+    ax_i += 1
+
+    if has_ve:
+        ax = axes[ax_i]
+        ve_pct = 100.0 * df["ve_mean"]
+        sns.lineplot(x=df["cycle"], y=ve_pct, ax=ax, marker="o", color="#059669", label="VE mean")
+        ax.set_ylabel("VE [%]")
+        ax.set_title("Breathing — volumetric efficiency @ IVC")
+        ax_i += 1
+
+    if has_ivc_comp:
+        ax = axes[ax_i]
+        stack_cols = [c for c in ivc_species_cols if float(df[c].fillna(0).max()) >= 1e-4]
+        if stack_cols:
+            labels = [c.removesuffix("_mass_pct_ivc") for c in stack_cols]
+            ax.stackplot(
+                df["cycle"],
+                [df[c].fillna(0).values for c in stack_cols],
+                labels=labels,
+                alpha=0.85,
+            )
+            ax.legend(loc="upper right", fontsize=7, ncol=2)
+        ax.set_ylabel("Mass % of trapped charge")
+        ax.set_title("Gas composition @ IVC (mass %)")
+        ax.set_ylim(0, 100)
+        ax_i += 1
+
+    if has_phi:
+        ax = axes[ax_i]
+        sns.lineplot(data=df, x="cycle", y="phi_ivc", ax=ax, marker="o", color="#be123c", label="φ @ IVC")
+        ax.axhline(1.0, color="#be123c", linestyle=":", linewidth=1.0)
+        ax.set_ylabel("φ [-]")
+        ax.set_title("Equivalence ratio φ @ IVC")
+        ax_i += 1
+
+    axes[-1].set_xlabel("Cycle")
+    return fig
+
+
+def plot_manifold_pressure(result: SimulationResult, path: Path) -> None:
+    """Cycle-mean manifold pressures vs cycle index (convergence diagnostic)."""
+    fig = build_manifold_pressure_figure(result.summary)
+    if fig is None:
+        return
+    save_figure(fig, path, "NL-CH-05")
 
 
 def plot_convergence(result: SimulationResult, path: Path) -> None:
-    """Cycle-to-cycle convergence: state diff, residuals, and mean pressures."""
+    """Cycle-to-cycle convergence: state, residuals, η_i, valve timing, mean P."""
     hist = result.convergence_history or result.summary.get("convergence_history") or []
     if not hist:
         return
@@ -520,8 +907,17 @@ def plot_convergence(result: SimulationResult, path: Path) -> None:
         result.summary.get("convergence_tol")
         or getattr(result.cfg.numerics, "convergence_rel_tol", 5e-3)
     )
-    n_panels = 3 if "P_em_mean_bar" in df.columns else 2
-    fig, axes = plt.subplots(n_panels, 1, figsize=(9.5, 3.0 * n_panels), sharex=True, constrained_layout=True)
+    has_eta = "eta_indicated_cycle" in df.columns
+    has_timing = "IVC_deg" in df.columns or "EVO_deg" in df.columns
+    has_p = "P_em_mean_bar" in df.columns
+    n_panels = 2 + int(has_eta) + int(has_timing) + int(has_p)
+    fig, axes = plt.subplots(
+        n_panels,
+        1,
+        figsize=figure_size(width=9.5, nrows=n_panels, ncols=1),
+        sharex=True,
+        constrained_layout=True,
+    )
     if n_panels == 1:
         axes = [axes]
 
@@ -542,8 +938,57 @@ def plot_convergence(result: SimulationResult, path: Path) -> None:
     ax.legend(fontsize=8)
     ax.grid(True, which="both", alpha=0.35)
 
-    if n_panels >= 3:
-        ax = axes[2]
+    ax_i = 2
+    if has_eta:
+        ax = axes[ax_i]
+        eta_pct = pd.to_numeric(df["eta_indicated_cycle"], errors="coerce") * 100.0
+        ax.plot(df["cycle"], eta_pct, "o-", color="#0f766e", linewidth=1.4, label="η_i")
+        ax.set_ylabel("Indicated efficiency η_i [%]")
+        ax.legend(fontsize=8)
+        ax.grid(True, alpha=0.35)
+        ax_i += 1
+
+    if has_timing:
+        ax = axes[ax_i]
+        all_delta: list[float] = []
+        for col, label, color, style in (
+            ("IVC_deg", "IVC Δ", "#1f77b4", "-"),
+            ("EVO_deg", "EVO Δ", "#d62728", "-"),
+            ("IVO_deg", "IVO Δ", "#1f77b4", ":"),
+            ("EVC_deg", "EVC Δ", "#d62728", ":"),
+        ):
+            if col not in df.columns:
+                continue
+            y = pd.to_numeric(df[col], errors="coerce")
+            finite = y.dropna()
+            if finite.empty:
+                continue
+            base = float(finite.iloc[0])
+            delta = y - base
+            all_delta.extend(float(v) for v in delta.dropna().tolist())
+            ax.plot(
+                df["cycle"],
+                delta,
+                style,
+                color=color,
+                linewidth=1.4,
+                marker="o" if style == "-" else None,
+                markersize=3,
+                label=f"{label} (0={base:.0f}°)",
+            )
+        ax.axhline(0.0, color="#6b7280", linestyle=":", linewidth=1.0)
+        ax.set_ylabel("Valve timing Δ from start [deg CA]")
+        if all_delta:
+            lo, hi = min(all_delta), max(all_delta)
+            span = hi - lo
+            pad = max(1.0, 0.15 * span if span > 0 else 1.0)
+            ax.set_ylim(lo - pad, hi + pad)
+        ax.legend(fontsize=8)
+        ax.grid(True, alpha=0.35)
+        ax_i += 1
+
+    if has_p:
+        ax = axes[ax_i]
         ax.plot(df["cycle"], df["P_im_mean_bar"], "o-", label="IM mean", linewidth=1.4)
         ax.plot(df["cycle"], df["P_em_mean_bar"], "s-", label="EM mean", linewidth=1.4)
         if "P_cd_mean_bar" in df.columns:
@@ -554,9 +999,7 @@ def plot_convergence(result: SimulationResult, path: Path) -> None:
 
     axes[-1].set_xlabel("Cycle")
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
+    save_figure(fig, path, "NL-CH-06")
 
 
 def plot_mass_temperature(result: SimulationResult, path: Path) -> None:
@@ -590,9 +1033,9 @@ def plot_mass_temperature(result: SimulationResult, path: Path) -> None:
         ):
             mass_rows.append({"theta": th, "mass": float(m), "series": "Condenser"})
             temp_rows.append({"theta": th, "T": float(t), "series": "Condenser"})
-    fig, axes = plt.subplots(2, 1, figsize=(10, 7), sharex=True, constrained_layout=True)
-    sns.lineplot(data=pd.DataFrame(mass_rows), x="theta", y="mass", hue="series", ax=axes[0], linewidth=1.3)
-    sns.lineplot(data=pd.DataFrame(temp_rows), x="theta", y="T", hue="series", ax=axes[1], linewidth=1.3)
+    fig, axes = plt.subplots(2, 1, figsize=figure_size(width=10.0, nrows=2, ncols=1), sharex=True, constrained_layout=True)
+    lineplot(data=pd.DataFrame(mass_rows), x="theta", y="mass", hue="series", ax=axes[0], linewidth=1.3)
+    lineplot(data=pd.DataFrame(temp_rows), x="theta", y="T", hue="series", ax=axes[1], linewidth=1.3)
     for ax in axes:
         _mark_tdc_bdc(ax, period)
         ax.set_xlim(0.0, period)
@@ -600,15 +1043,13 @@ def plot_mass_temperature(result: SimulationResult, path: Path) -> None:
     axes[0].set_ylabel("Mass [kg]")
     axes[1].set_ylabel("Temperature [K]")
     axes[1].set_xlabel("Global crank angle [deg] (cyl-1 TDC @ 0° / 360°)")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
+    save_figure(fig, path, "NL-CH-07")
 
 
 def plot_valve_mdot(result: SimulationResult, path: Path) -> None:
     period = float(result.cfg.engine.cycle_degrees)
     n_cyl = len(result.cylinders)
-    fig, axes = plt.subplots(n_cyl, 1, figsize=(10, 2.2 * n_cyl), sharex=True, constrained_layout=True)
+    fig, axes = plt.subplots(n_cyl, 1, figsize=figure_size(width=10.0, nrows=n_cyl, ncols=1), sharex=True, constrained_layout=True)
     if n_cyl == 1:
         axes = [axes]
     for ax, c in zip(axes, result.cylinders):
@@ -616,26 +1057,23 @@ def plot_valve_mdot(result: SimulationResult, path: Path) -> None:
         for th, mi, me in zip(c.history["theta_global"], c.history["mdot_int"], c.history["mdot_exh"]):
             rows.append({"theta": th, "mdot": float(mi), "flow": "Intake→cyl"})
             rows.append({"theta": th, "mdot": float(me), "flow": "Cyl→exh"})
-        sns.lineplot(data=pd.DataFrame(rows), x="theta", y="mdot", hue="flow", ax=ax, linewidth=1.2)
+        lineplot(data=pd.DataFrame(rows), x="theta", y="mdot", hue="flow", ax=ax, linewidth=1.2)
         _mark_tdc_bdc(ax, period)
         ax.set_ylabel(f"Cyl {c.cylinder_id}\nmdot [kg/s]")
         ax.set_xlim(0.0, period)
         ax.legend(fontsize=8, title=None)
     axes[-1].set_xlabel("Global crank angle [deg] (cyl-1 TDC @ 0° / 360°)")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
+    save_figure(fig, path, "NL-CH-08")
 
 
 def plot_pv_diagram(result: SimulationResult, path: Path) -> None:
-    """P–V loops in crank-angle order (do not use seaborn lineplot on V).
+    """P–V loops in crank-angle order (plain ``ax.plot`` — not grouped by volume).
 
-    Seaborn lineplot groups/aggregates by x; a cycle revisits each V twice
-    (compression + expansion), which produces fake CI bands and criss-cross
-    chords through the loop interior.
+    A cycle revisits each volume twice (compression + expansion); hue-grouped
+    line plots would criss-cross through the loop interior.
     """
-    fig, ax = plt.subplots(figsize=(7, 6), constrained_layout=True)
-    colors = sns.color_palette("deep", n_colors=max(len(result.cylinders), 1))
+    fig, ax = plt.subplots(figsize=figure_size(width=8.0), constrained_layout=True)
+    colors = color_palette(n_colors=max(len(result.cylinders), 1))
     for c, color in zip(result.cylinders, colors):
         V = np.asarray(c.history["V"], dtype=float) * 1e6
         P = np.asarray(c.history["P"], dtype=float) / 1e5
@@ -647,13 +1085,11 @@ def plot_pv_diagram(result: SimulationResult, path: Path) -> None:
     ax.set_title("Cylinder P–V (last cycle, time order)")
     ax.legend(title=None, fontsize=8)
     ax.grid(True, alpha=0.35)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
+    save_figure(fig, path, "NL-CH-09")
 
 
 def plot_compositions(result: SimulationResult, path: Path) -> None:
-    """Mass-fraction histories for cylinders and manifolds (Seaborn)."""
+    """Mass-fraction histories for cylinders and manifolds."""
     period = float(result.cfg.engine.cycle_degrees)
     species = _species_names(result)
     if not species:
@@ -700,36 +1136,24 @@ def plot_compositions(result: SimulationResult, path: Path) -> None:
     if not rows:
         return
     df = pd.DataFrame(rows)
-    # Prefer locations that actually vary or carry meaningful mass fractions
     locations = list(dict.fromkeys(df["location"]))
-    g = sns.relplot(
-        data=df,
+    fig, axes = facet_lineplot(
+        df,
         x="theta",
         y="Y",
         hue="species",
         col="location",
         col_wrap=min(3, len(locations)),
-        kind="line",
-        height=3.2,
-        aspect=1.35,
         linewidth=1.3,
-        facet_kws={"sharey": False},
+        sharey=False,
     )
-    g.set_axis_labels("Global crank angle [deg]", "Mass fraction Y [-]")
-    g.set_titles("{col_name}")
-    if getattr(g, "legend", None) is not None:
-        g.legend.set_title("Species")
-    elif g._legend is not None:
-        g._legend.set_title("Species")
-    for ax in g.axes.flat:
-        if ax is None:
-            continue
+    for ax in axes:
         _mark_tdc_bdc(ax, period)
         ax.set_xlim(0.0, period)
         ax.set_ylim(bottom=0.0)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    g.savefig(path, dpi=150)
-    plt.close(g.fig)
+    fig.supxlabel("Global crank angle [deg]")
+    fig.supylabel("Mass fraction Y [-]")
+    save_figure(fig, path, "NL-CH-10")
 
 
 def plot_composition_stack(result: SimulationResult, path: Path, *, cylinder_id: int = 1) -> None:
@@ -752,10 +1176,16 @@ def plot_composition_stack(result: SimulationResult, path: Path, *, cylinder_id:
     if cd is not None and isinstance(cd.get("Y"), dict):
         panels.append(("Condenser", cd["theta"], cd["Y"]))
 
-    fig, axes = plt.subplots(len(panels), 1, figsize=(10, 3.0 * len(panels)), sharex=True, constrained_layout=True)
+    fig, axes = plt.subplots(
+        len(panels),
+        1,
+        figsize=figure_size(width=10.0, nrows=len(panels), ncols=1),
+        sharex=True,
+        constrained_layout=True,
+    )
     if len(panels) == 1:
         axes = [axes]
-    palette = sns.color_palette("tab10", n_colors=len(species))
+    palette = color_palette("tab10", n_colors=len(species))
     for ax, (title, ths, yhist) in zip(axes, panels):
         th = np.asarray(ths, dtype=float)
         ys = []
@@ -779,33 +1209,84 @@ def plot_composition_stack(result: SimulationResult, path: Path, *, cylinder_id:
         ax.set_title(title)
         ax.legend(loc="upper right", ncol=min(4, len(labels)), fontsize=7)
     axes[-1].set_xlabel("Global crank angle [deg] (cyl-1 TDC @ 0° / 360°)")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
+    save_figure(fig, path, "NL-CH-11")
 
 
 def plot_condensate(result: SimulationResult, path: Path) -> None:
-    """Liquid water knockout rate from the condenser."""
+    """Condenser H₂O knockout effectiveness (composition, saturation, η, ṁ)."""
     cd = result.condenser_history
+    em = result.exhaust_manifold_history
+    im = result.intake_manifold_history
     if not cd or "mdot_condensate" not in cd:
         return
     period = float(result.cfg.engine.cycle_degrees)
-    rows = [
-        {"theta": float(th), "mdot": float(m)}
-        for th, m in zip(cd["theta"], cd["mdot_condensate"])
-    ]
-    if not rows:
+    th = np.asarray(cd["theta"], dtype=float)
+    y_cd = np.asarray(cd.get("Y", {}).get("H2O", []), dtype=float)
+    y_em = np.asarray(em.get("Y", {}).get("H2O", []), dtype=float) if em else np.array([])
+    y_im = np.asarray(im.get("Y", {}).get("H2O", []), dtype=float) if im else np.array([])
+    mdot = np.asarray(cd.get("mdot_condensate", []), dtype=float)
+    if len(th) == 0:
         return
-    fig, ax = plt.subplots(figsize=(10, 4), constrained_layout=True)
-    sns.lineplot(data=pd.DataFrame(rows), x="theta", y="mdot", ax=ax, color="#1f4e79", linewidth=1.4)
-    _mark_tdc_bdc(ax, period)
-    ax.set_xlim(0.0, period)
-    ax.set_xlabel("Global crank angle [deg]")
-    ax.set_ylabel("Condensate ṁ [kg/s]")
-    ax.set_title("Exhaust condenser — liquid H2O knockout")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
+
+    knockout_eta = np.where(y_em > 1e-8, np.clip(1.0 - y_cd / y_em, 0.0, 1.0), np.nan)
+
+    fig, axes = plt.subplots(4, 1, figsize=figure_size(width=10.0, nrows=4, ncols=1), sharex=True, constrained_layout=True)
+    ax0, ax1, ax2, ax3 = axes
+
+    if len(y_em) == len(th):
+        ax0.plot(th, 100.0 * y_em, color="#d62728", linewidth=1.4, label="EM (in)")
+    ax0.plot(th, 100.0 * y_cd, color="#1f4e79", linewidth=1.4, label="Condenser CV")
+    if len(y_im) == len(th):
+        ax0.plot(th, 100.0 * y_im, color="#1f77b4", linewidth=1.4, label="IM (recycle out)")
+    ax0.set_ylabel("H2O mass %")
+    ax0.legend(loc="upper right", fontsize=8)
+    ax0.set_title("H2O along exhaust -> condenser -> recycle path")
+
+    ax1.plot(th, 100.0 * y_cd, color="#1f4e79", linewidth=1.4, label="Y_H2O in CV")
+    ax1.axhline(0.0, color="#2ca02c", linestyle="--", linewidth=1.2, label="Perfect-dryer target")
+    ax1.set_ylabel("H2O mass %")
+    ax1.legend(loc="upper right", fontsize=8)
+    ax1.set_title("Condenser dryness (perfect stripper)")
+
+    ax2.plot(th, 100.0 * knockout_eta, color="#9467bd", linewidth=1.6, label="η knockout")
+    eta_mean = float(np.nanmean(knockout_eta))
+    ax2.axhline(100.0 * eta_mean, color="#9467bd", linestyle=":", alpha=0.6)
+    ax2.text(
+        0.99,
+        100.0 * eta_mean,
+        f"mean η ≈ {100.0 * eta_mean:.0f} %",
+        transform=ax2.get_yaxis_transform(),
+        ha="right",
+        va="bottom",
+        fontsize=8,
+        color="#9467bd",
+    )
+    ax2.set_ylabel("Knockout η [%]")
+    ax2.set_ylim(0.0, 105.0)
+
+    if len(mdot) == len(th):
+        lineplot(x=th, y=mdot, ax=ax3, color="#1f4e79", linewidth=1.4)
+    ax3.set_ylabel("ṁ [kg/s]")
+    ax3.set_xlabel("Global crank angle [deg] (cyl-1 TDC @ 0° / 360°)")
+
+    for ax in axes:
+        _mark_tdc_bdc(ax, period)
+        ax.set_xlim(0.0, period)
+    save_figure(fig, path, "NL-CH-12")
+
+
+def _boundary_station_label(port_id: str) -> str:
+    if port_id in BOUNDARY_STATION_LABELS:
+        return BOUNDARY_STATION_LABELS[port_id]
+    for prefix, label in (
+        ("int_run_out_cyl", "out of intake runner"),
+        ("cyl_out_cyl", "out of cylinder"),
+        ("exh_run_out_cyl", "out of exhaust runner"),
+    ):
+        if port_id.startswith(prefix):
+            cid = port_id[len(prefix) :]
+            return f"{label} (cyl {cid})"
+    return port_id
 
 
 def plot_injection_mdot(result: SimulationResult, path: Path) -> None:
@@ -822,17 +1303,15 @@ def plot_injection_mdot(result: SimulationResult, path: Path) -> None:
     for iid in ids:
         for th, m in zip(ths, inj[iid]):
             rows.append({"theta": float(th), "mdot": float(m), "injector": iid})
-    fig, ax = plt.subplots(figsize=(10, 4), constrained_layout=True)
-    sns.lineplot(data=pd.DataFrame(rows), x="theta", y="mdot", hue="injector", ax=ax, linewidth=1.4)
+    fig, ax = plt.subplots(figsize=figure_size(width=10.0), constrained_layout=True)
+    lineplot(data=pd.DataFrame(rows), x="theta", y="mdot", hue="injector", ax=ax, linewidth=1.4)
     _mark_tdc_bdc(ax, period)
     ax.set_xlim(0.0, period)
     ax.set_xlabel("Global crank angle [deg]")
     ax.set_ylabel("Injection ṁ [kg/s]")
     ax.set_title("Injector mass flow")
     ax.legend(title=None, fontsize=8)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
+    save_figure(fig, path, "NL-CH-13")
 
 
 def _cycle_period_s(cfg: SimulatorConfig) -> float:
@@ -975,9 +1454,13 @@ def engine_performance(result: SimulationResult) -> dict[str, Any]:
     V_d_total = V_d * n_cyl
 
     works: list[float] = []
+    works_closed: list[float] = []
     imeps: list[float] = []
+    cmeps: list[float] = []
+    pmeps: list[float] = []
     p_peak: list[float] = []
     t_peak: list[float] = []
+    dP_dtheta_max: list[float] = []
     for c in result.cylinders:
         P = np.asarray(c.history["P"], dtype=float)
         V = np.asarray(c.history["V"], dtype=float)
@@ -987,6 +1470,13 @@ def engine_performance(result: SimulationResult) -> dict[str, Any]:
         imeps.append(W / V_d)
         p_peak.append(float(np.max(P)))
         t_peak.append(float(np.max(c.history["T"])))
+        th = np.asarray(c.history["theta_local"], dtype=float)
+        if len(P) >= 2 and len(th) == len(P):
+            # Maximum pressure-rise rate vs crank angle [Pa/degCA]
+            dP_dth = np.gradient(P, th)
+            dP_dtheta_max.append(float(np.max(dP_dth)))
+        else:
+            dP_dtheta_max.append(0.0)
 
     W_total = float(sum(works))
     # Fired engines should produce positive ∮PdV; if sign is inverted, flip for reporting
@@ -995,7 +1485,24 @@ def engine_performance(result: SimulationResult) -> dict[str, Any]:
     W_total_p = sign * W_total
     imeps_p = [w / V_d for w in works_p]
 
+    for i, c in enumerate(result.cylinders):
+        w_cl = sign * float(c.indicated_work_closed_J)
+        works_closed.append(w_cl)
+        w_pump = works_p[i] - w_cl
+        cmeps.append(w_cl / V_d)
+        pmeps.append(w_pump / V_d)
+
+    W_closed_total = float(sum(works_closed))
+    cmep_mean = float(np.mean(cmeps)) if cmeps else 0.0
+    pmep_mean = float(np.mean(pmeps)) if pmeps else 0.0
+    cmep_bar = cmep_mean / 1e5
+    pmep_bar = pmep_mean / 1e5
+    # Positive magnitude when gas-exchange work opposes net output (signed PMEP < 0)
+    pmep_loss_bar = max(-pmep_bar, 0.0)
+
     P_indicated_W = W_total_p * cycle_rate_Hz
+    P_pumping_W = pmep_mean * V_d_total * cycle_rate_Hz
+    P_closed_W = cmep_mean * V_d_total * cycle_rate_Hz
     imep_mean = float(np.mean(imeps_p)) if imeps_p else 0.0
 
     # Fuel energy: prefer closed-cycle burned mass / Q_comb; else H2 injected
@@ -1043,11 +1550,29 @@ def engine_performance(result: SimulationResult) -> dict[str, Any]:
     ve = result.summary.get("volumetric_efficiency") or []
     ve_mean = float(np.mean(ve)) if ve else float("nan")
 
-    # Generation estimate (not modeled physics — assumed drivetrain/generator)
-    eta_mech = 0.88  # friction / auxiliaries
-    eta_gen = 0.94  # generator / inverter
-    P_brake_W = eta_mech * P_indicated_W
-    P_electric_W = eta_gen * P_brake_W
+    imep_bar = imep_mean / 1e5
+    from noble_loop.friction import friction_estimate
+
+    fric = friction_estimate(
+        cfg.friction,
+        stroke_m=float(cfg.geometry.stroke_m),
+        speed_rpm=rpm,
+        displacement_m3_per_cyl=V_d,
+        cycle_rate_Hz=cycle_rate_Hz,
+        imep_bar=imep_bar,
+    )
+    fmep_pa = fric.fmep_Pa
+    fmep_bar = fric.fmep_bar
+    P_friction_W = fric.friction_power_W * n_cyl
+    P_brake_W = P_indicated_W - P_friction_W
+    bmep_pa = imep_mean - fmep_pa
+    bmep_bar = bmep_pa / 1e5
+    eta_mech = float(P_brake_W / P_indicated_W) if abs(P_indicated_W) > 1e-9 else float("nan")
+    # Brake thermal efficiency: brake work / heat released (same Q basis as η_i).
+    W_brake_J = float(P_brake_W / cycle_rate_Hz) if cycle_rate_Hz > 1e-12 else 0.0
+    eta_brake = float(W_brake_J / Q_released) if Q_released > 1e-12 else 0.0
+    eta_gen = float(cfg.friction.eta_generator)
+    P_electric_W = eta_gen * P_brake_W if P_brake_W > 0.0 else eta_gen * P_brake_W
 
     return {
         "speed_rpm": rpm,
@@ -1057,10 +1582,27 @@ def engine_performance(result: SimulationResult) -> dict[str, Any]:
         "displacement_m3_total": V_d_total,
         "indicated_work_J_per_cyl": works_p,
         "indicated_work_J_total": W_total_p,
+        "closed_cycle_work_J_per_cyl": works_closed,
+        "closed_cycle_work_J_total": W_closed_total,
+        "pumping_work_J_per_cyl": [works_p[i] - works_closed[i] for i in range(len(works_p))],
+        "pumping_work_J_total": W_total_p - W_closed_total,
         "IMEP_Pa_per_cyl": imeps_p,
         "IMEP_Pa_mean": imep_mean,
         "IMEP_bar_mean": imep_mean / 1e5,
+        "CMEP_Pa_per_cyl": cmeps,
+        "CMEP_Pa_mean": cmep_mean,
+        "CMEP_bar_mean": cmep_bar,
+        "PMEP_Pa_per_cyl": pmeps,
+        "PMEP_Pa_mean": pmep_mean,
+        "PMEP_bar_mean": pmep_bar,
+        "PMEP_loss_bar_mean": pmep_loss_bar,
+        "pumping_power_W": P_pumping_W,
+        "pumping_power_kW": P_pumping_W / 1000.0,
+        "closed_cycle_power_kW": P_closed_W / 1000.0,
         "P_peak_Pa_per_cyl": p_peak,
+        "dP_dtheta_max_Pa_per_deg_per_cyl": dP_dtheta_max,
+        "dP_dtheta_max_Pa_per_deg": float(np.mean(dP_dtheta_max)) if dP_dtheta_max else 0.0,
+        "dP_dtheta_max_bar_per_deg": float(np.mean(dP_dtheta_max) / 1e5) if dP_dtheta_max else 0.0,
         "T_peak_K_per_cyl": t_peak,
         "fuel_mass_kg_cycle": m_fuel,
         "fuel_mass_injected_kg_cycle": m_fuel_injected,
@@ -1070,22 +1612,38 @@ def engine_performance(result: SimulationResult) -> dict[str, Any]:
         "Q_fuel_J_cycle": Q_fuel,
         "Q_released_J_cycle": Q_released,
         "eta_indicated_thermal": eta_indicated,
+        "eta_brake_thermal": eta_brake,
         "eta_on_LHV_no_eta_c": eta_on_LHV,
         "eta_on_heat_released": eta_on_released,
         "eta_vs_injected_fuel": eta_vs_injected,
         "efficiency_anomalous": anomalous,
         "ISFC_g_per_kWh": isfc_g_per_kWh,
         "volumetric_efficiency_mean": ve_mean,
+        "mean_piston_speed_m_s": fric.mean_piston_speed_m_s,
+        "FMEP_Pa_mean": fmep_pa,
+        "FMEP_bar_mean": fmep_bar,
+        "BMEP_Pa_mean": bmep_pa,
+        "BMEP_bar_mean": bmep_bar,
+        "friction_power_W": P_friction_W,
+        "friction_power_kW": P_friction_W / 1000.0,
+        "friction_model": cfg.friction.model,
         "indicated_power_W": P_indicated_W,
         "indicated_power_kW": P_indicated_W / 1000.0,
+        "mechanical_efficiency": eta_mech,
         "assumed_eta_mechanical": eta_mech,
         "assumed_eta_generator": eta_gen,
+        "brake_power_W": P_brake_W,
         "brake_power_est_kW": P_brake_W / 1000.0,
         "electric_power_est_kW": P_electric_W / 1000.0,
         "notes": (
             "eta_i = oint(P dV) / Q_comb; Q_comb = eta_c*m_H2_burned*LHV (bookkeeping). "
+            "eta_b = (W_ind − FMEP·V_d) / Q_comb (brake thermal). "
             "Burn chemistry updates Cantera composition without adding LHV again to U. "
-            "Indicated power = W*(rpm/120). Brake/electric use assumed eta_mech*eta_gen."
+            "Indicated power = W*(rpm/120). "
+            "IMEP = CMEP + PMEP (signed) from full-cycle vs IVC→EVO closed work. "
+            f"FMEP from Chen–Flynn / configured friction model '{cfg.friction.model}'. "
+            "BMEP = IMEP − FMEP; brake power = indicated − friction; "
+            "electric = eta_generator * brake. PMEP < 0 is gas-exchange pumping loss."
         ),
     }
 
@@ -1112,43 +1670,60 @@ def write_mass_balance_csv(balance: dict[str, Any], path: Path) -> None:
 
 def plot_engine_kpis(perf: dict[str, Any], path: Path) -> None:
     """Bar/KPI figure: IMEP, efficiency, power (indicated + generation estimate)."""
-    fig, axes = plt.subplots(1, 3, figsize=(12.5, 4.2), constrained_layout=True)
+    fig, axes = plt.subplots(1, 3, figsize=figure_size(width=12.0, nrows=1, ncols=3), constrained_layout=True)
 
     # 1) IMEP per cylinder
     ax = axes[0]
     imeps = [p / 1e5 for p in perf.get("IMEP_Pa_per_cyl", [])]
     labels = [f"Cyl {i+1}" for i in range(len(imeps))]
-    sns.barplot(x=labels, y=imeps, ax=ax, color="#3d6b8c")
-    ax.axhline(perf.get("IMEP_bar_mean", 0.0), color="#111", linestyle="--", linewidth=1.0)
-    ax.set_ylabel("IMEP [bar]")
-    ax.set_title("Indicated mean effective pressure")
+    barplot(x=labels, y=imeps, ax=ax, color="#3d6b8c")
+    ax.axhline(perf.get("IMEP_bar_mean", 0.0), color="#111", linestyle="--", linewidth=1.0, label="IMEP")
+    cmep_b = perf.get("CMEP_bar_mean")
+    pmep_b = perf.get("PMEP_bar_mean")
+    fmep_b = perf.get("FMEP_bar_mean")
+    bmep_b = perf.get("BMEP_bar_mean")
+    if cmep_b is not None:
+        ax.axhline(float(cmep_b), color="#1d4ed8", linestyle="-", linewidth=1.0, label="CMEP")
+    if pmep_b is not None:
+        ax.axhline(float(pmep_b), color="#0f766e", linestyle="-", linewidth=1.0, label="PMEP (signed)")
+    if fmep_b is not None:
+        ax.axhline(float(fmep_b), color="#be123c", linestyle=":", linewidth=1.0, label="FMEP")
+    if bmep_b is not None:
+        ax.axhline(float(bmep_b), color="#64748b", linestyle="-.", linewidth=1.0, label="BMEP")
+    if any(
+        perf.get(k) is not None
+        for k in ("CMEP_bar_mean", "PMEP_bar_mean", "FMEP_bar_mean", "BMEP_bar_mean")
+    ):
+        ax.legend(fontsize=7, loc="best")
+    ax.set_ylabel("MEP [bar]")
+    ax.set_title("MEP breakdown (IMEP = CMEP + PMEP; BMEP = IMEP − FMEP)")
     ax.set_xlabel("")
 
     # 2) Efficiencies [%]
     ax = axes[1]
-    eff_names = ["η_i", "η on Q_rel", "η_c", "VE"]
+    eff_names = ["η_i", "η_b", "η_c", "VE"]
     eff_vals = [
         100.0 * float(perf.get("eta_indicated_thermal") or 0.0),
-        100.0 * float(perf.get("eta_on_heat_released") or 0.0),
+        100.0 * float(perf.get("eta_brake_thermal") or 0.0),
         100.0 * float(perf.get("combustion_efficiency") or 0.0),
         100.0 * float(perf.get("volumetric_efficiency_mean") or 0.0)
         if np.isfinite(perf.get("volumetric_efficiency_mean", float("nan")))
         else 0.0,
     ]
-    sns.barplot(x=eff_names, y=eff_vals, ax=ax, color="#6a8f71")
+    barplot(x=eff_names, y=eff_vals, ax=ax, color="#6a8f71")
     ax.set_ylabel("[%]")
     ax.set_title("Efficiencies")
     ax.tick_params(axis="x", rotation=20)
 
     # 3) Power cascade
     ax = axes[2]
-    p_names = ["Indicated", "Brake (est.)", "Electric (est.)"]
+    p_names = ["Indicated", "Brake", "Electric"]
     p_vals = [
         float(perf.get("indicated_power_kW") or 0.0),
         float(perf.get("brake_power_est_kW") or 0.0),
         float(perf.get("electric_power_est_kW") or 0.0),
     ]
-    sns.barplot(x=p_names, y=p_vals, ax=ax, color="#8b6b4a")
+    barplot(x=p_names, y=p_vals, ax=ax, color="#8b6b4a")
     ax.set_ylabel("Power [kW]")
     ax.set_title(f"Power @ {perf.get('speed_rpm', 0):.0f} rpm")
     ax.tick_params(axis="x", rotation=15)
@@ -1156,12 +1731,202 @@ def plot_engine_kpis(perf: dict[str, Any], path: Path) -> None:
     fig.suptitle(
         f"Engine KPIs — Ẇ_i={perf.get('indicated_power_kW', 0):.2f} kW, "
         f"η_i={100*float(perf.get('eta_indicated_thermal') or 0):.1f}%, "
+        f"η_b={100*float(perf.get('eta_brake_thermal') or 0):.1f}%, "
         f"ISFC={perf.get('ISFC_g_per_kWh', float('nan')):.0f} g/kWh",
         fontsize=11,
     )
+    save_figure(fig, path, "NL-CH-14")
+
+
+def plot_system_mass_total(summary: dict[str, Any], path: Path) -> None:
+    """Total gas-path inventory vs cycle (IM + EM + condenser + cylinders)."""
+    hist = summary.get("convergence_history") or []
+    if not hist:
+        return
+    df = pd.DataFrame(hist)
+    if "cycle" not in df.columns:
+        return
+    total = system_total_mass_from_convergence_df(df)
+    if total.empty or not total.notna().any():
+        return
+    fig, ax = plt.subplots(figsize=figure_size(width=9.0), constrained_layout=True)
+    ax.plot(df["cycle"], total, "o-", color="#2563eb", linewidth=1.6, markersize=3)
+    warmup = (summary.get("valve_timing_opt") or {}).get("warmup_cycles")
+    if warmup is not None and np.isfinite(warmup):
+        ax.axvline(
+            float(warmup),
+            color="#b91c1c",
+            linestyle="--",
+            linewidth=1.0,
+            label="timing opt warmup",
+        )
+        ax.legend(fontsize=8)
+    uses_eoc = "m_system_total_kg" in df.columns and df["m_system_total_kg"].notna().any()
+    ax.set_xlabel("Cycle")
+    ax.set_ylabel("Total mass [kg]")
+    ax.set_title(
+        "Total gas-path mass vs cycle"
+        + (" (end of cycle)" if uses_eoc else " (sum of cycle means)")
+    )
+    ax.grid(True, alpha=0.35)
+    save_figure(fig, path, "NL-CH-19")
+
+
+def plot_injection_vs_condensate(summary: dict[str, Any], path: Path) -> None:
+    """Per-cycle injection in vs condensate out, plus net inventory growth."""
+    hist = summary.get("convergence_history") or []
+    if not hist:
+        return
+    df = pd.DataFrame(hist)
+    if "cycle" not in df.columns:
+        return
+    if "cycle_mass_in_kg" in df.columns:
+        m_in = pd.to_numeric(df["cycle_mass_in_kg"], errors="coerce")
+    elif "cycle_h2_in_kg" in df.columns and "cycle_o2_in_kg" in df.columns:
+        m_in = pd.to_numeric(df["cycle_h2_in_kg"], errors="coerce") + pd.to_numeric(
+            df["cycle_o2_in_kg"], errors="coerce"
+        )
+    else:
+        return
+    if "cycle_condensate_kg" in df.columns:
+        m_out = pd.to_numeric(df["cycle_condensate_kg"], errors="coerce")
+    elif "cycle_mass_out_kg" in df.columns:
+        m_out = pd.to_numeric(df["cycle_mass_out_kg"], errors="coerce")
+    else:
+        return
+    if "boundary_net_kg" in df.columns:
+        m_net = pd.to_numeric(df["boundary_net_kg"], errors="coerce")
+    else:
+        m_net = m_in - m_out
+
+    scale = 1.0e3  # g/cycle
+    fig, axes = plt.subplots(
+        2, 1, figsize=figure_size(width=9.0, nrows=2), sharex=True, constrained_layout=True
+    )
+    ax = axes[0]
+    ax.plot(df["cycle"], m_in * scale, "o-", color="#4C72B0", linewidth=1.5, markersize=3, label="Injection in")
+    ax.plot(df["cycle"], m_out * scale, "s-", color="#C44E52", linewidth=1.5, markersize=3, label="Condensate out")
+    ax.set_ylabel("Mass [g/cycle]")
+    ax.set_title("Injected H2+O2 vs condensate removed")
+    ax.legend(fontsize=8, loc="best")
+    ax.grid(True, alpha=0.35)
+
+    ax = axes[1]
+    ax.plot(df["cycle"], m_net * scale, "o-", color="#DD8452", linewidth=1.5, markersize=3)
+    ax.axhline(0.0, color="#6b7280", linestyle=":", linewidth=1.0)
+    ax.fill_between(df["cycle"], m_net * scale, 0.0, alpha=0.15, color="#DD8452")
+    ax.set_xlabel("Cycle")
+    ax.set_ylabel("Net [g/cycle]")
+    ax.set_title("Net = injection - condensate (inventory growth if > 0)")
+    ax.grid(True, alpha=0.35)
+    save_figure(fig, path, "NL-CH-20")
+
+
+def plot_flame_speed_burn_duration(result: SimulationResult, path: Path) -> None:
+    """Ambient laminar flame speed and Wiebe burn duration vs cycle index."""
+    hist = result.convergence_history or result.summary.get("convergence_history") or []
+    if not hist:
+        return
+    df = pd.DataFrame(hist)
+    if "burn_duration_deg" not in df.columns and "laminar_flame_speed_m_per_s" not in df.columns:
+        return
+    has_sl = "laminar_flame_speed_m_per_s" in df.columns and bool(
+        np.isfinite(pd.to_numeric(df["laminar_flame_speed_m_per_s"], errors="coerce")).any()
+    )
+    n_panels = 1 + int(has_sl)
+    fig, axes = plt.subplots(
+        n_panels,
+        1,
+        figsize=figure_size(width=9.5, nrows=n_panels, ncols=1),
+        sharex=True,
+        constrained_layout=True,
+    )
+    if n_panels == 1:
+        axes = [axes]
+    ax_i = 0
+    if has_sl:
+        ax = axes[ax_i]
+        sl = pd.to_numeric(df["laminar_flame_speed_m_per_s"], errors="coerce")
+        ax.plot(df["cycle"], sl, "o-", color="#b45309", linewidth=1.4, label="cycle mean")
+        for col in sorted(
+            c for c in df.columns if c.startswith("SL_cyl") and c.endswith("_m_per_s")
+        ):
+            y = pd.to_numeric(df[col], errors="coerce")
+            if not y.notna().any():
+                continue
+            ax.plot(
+                df["cycle"],
+                y,
+                ":",
+                linewidth=1.0,
+                alpha=0.7,
+                label=col.replace("_m_per_s", ""),
+            )
+        ax.axhline(
+            0.40,
+            color="#6b7280",
+            linestyle="--",
+            linewidth=1.0,
+            label="gasoline ref 0.40 m/s",
+        )
+        ax.set_ylabel(r"Ambient $S_L$ [m/s]")
+        ax.set_title("Laminar flame speed and burn duration vs cycle")
+        ax.legend(fontsize=7, ncol=2)
+        ax.grid(True, alpha=0.35)
+        ax_i += 1
+    ax = axes[ax_i]
+    dur = pd.to_numeric(df["burn_duration_deg"], errors="coerce")
+    ax.plot(df["cycle"], dur, "o-", color="#0f766e", linewidth=1.4, label="cycle mean")
+    for col in sorted(
+        c for c in df.columns if c.startswith("burn_duration_cyl") and c.endswith("_deg")
+    ):
+        y = pd.to_numeric(df[col], errors="coerce")
+        if not y.notna().any():
+            continue
+        ax.plot(
+            df["cycle"],
+            y,
+            ":",
+            linewidth=1.0,
+            alpha=0.7,
+            label=col.replace("_deg", ""),
+        )
+    ax.set_xlabel("Cycle")
+    ax.set_ylabel(r"Burn duration $\Delta\theta$ [deg CA]")
+    if not has_sl:
+        ax.set_title("Burn duration vs cycle")
+    ax.legend(fontsize=7, ncol=2)
+    ax.grid(True, alpha=0.35)
+    save_figure(fig, path, "NL-CH-21")
+
+
+def write_combustion_vs_cycle_csv(result: SimulationResult, path: Path) -> Path | None:
+    """Write cycle-mean (and per-cylinder) SL / burn duration history."""
+    hist = result.convergence_history or result.summary.get("convergence_history") or []
+    if not hist:
+        return None
+    df = pd.DataFrame(hist)
+    cols = [
+        "cycle",
+        "combustion_events",
+        "soc_deg",
+        "laminar_flame_speed_m_per_s",
+        "burn_duration_deg",
+    ]
+    cols += sorted(
+        c
+        for c in df.columns
+        if c.startswith("SL_cyl")
+        or c.startswith("burn_duration_cyl")
+        or c.startswith("soc_cyl")
+    )
+    keep = [c for c in cols if c in df.columns]
+    if "burn_duration_deg" not in keep and "laminar_flame_speed_m_per_s" not in keep:
+        return None
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
+    df.loc[:, keep].to_csv(path, index=False)
+    return path
 
 
 def plot_mass_balance(balance: dict[str, Any], path: Path) -> None:
@@ -1170,8 +1935,8 @@ def plot_mass_balance(balance: dict[str, Any], path: Path) -> None:
     if not rows:
         return
     df = pd.DataFrame(rows)
-    fig, ax = plt.subplots(figsize=(9, 4.2), constrained_layout=True)
-    sns.barplot(
+    fig, ax = plt.subplots(figsize=figure_size(width=9.0), constrained_layout=True)
+    barplot_hue(
         data=df,
         x="stream",
         y="mass_kg_cycle",
@@ -1186,9 +1951,7 @@ def plot_mass_balance(balance: dict[str, Any], path: Path) -> None:
         f"(rel {balance.get('system_balance_rel', 0):.2e})"
     )
     ax.tick_params(axis="x", rotation=25)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
+    save_figure(fig, path, "NL-CH-15")
 
 
 def component_cycle_means(result: SimulationResult) -> dict[str, dict[str, Any]]:
@@ -1337,13 +2100,38 @@ def export_all(
     paths["csv"] = out_dir / "cycle.csv"
     write_cycle_csv(result, paths["csv"])
     _log("  wrote cycle.csv")
+    if result.boundary_history:
+        paths["boundary_stations"] = out_dir / "boundary_stations.csv"
+        write_boundary_stations_csv(result, paths["boundary_stations"])
+        _log("  wrote boundary_stations.csv")
+        station_means = boundary_station_means(result)
+        paths["boundary_station_means"] = out_dir / "boundary_station_means.csv"
+        write_boundary_station_means_csv(station_means, paths["boundary_station_means"])
+        _log("  wrote boundary_station_means.csv")
+    else:
+        station_means = []
     paths["pressure"] = out_dir / "pressure_traces.png"
     plot_pressure_traces(result, paths["pressure"])
     paths["manifold_pressure"] = out_dir / "manifold_pressure.png"
     plot_manifold_pressure(result, paths["manifold_pressure"])
     paths["convergence"] = out_dir / "convergence.png"
     plot_convergence(result, paths["convergence"])
-    _log("  wrote pressure / manifold / convergence plots")
+    paths["system_mass_total"] = out_dir / "system_mass_total.png"
+    plot_system_mass_total(result.summary, paths["system_mass_total"])
+    paths["injection_vs_condensate"] = out_dir / "injection_vs_condensate.png"
+    plot_injection_vs_condensate(result.summary, paths["injection_vs_condensate"])
+    if any(
+        ("burn_duration_deg" in e) or ("laminar_flame_speed_m_per_s" in e)
+        for e in (result.convergence_history or [])
+    ):
+        paths["flame_speed_burn_duration"] = out_dir / "flame_speed_burn_duration.png"
+        plot_flame_speed_burn_duration(result, paths["flame_speed_burn_duration"])
+        csv_path = write_combustion_vs_cycle_csv(
+            result, out_dir / "combustion_vs_cycle.csv"
+        )
+        if csv_path is not None:
+            paths["combustion_vs_cycle"] = csv_path
+    _log("  wrote pressure / manifold / convergence / mass-balance plots")
     paths["mass_temp"] = out_dir / "mass_temperature.png"
     plot_mass_temperature(result, paths["mass_temp"])
     paths["mdot"] = out_dir / "valve_mdot.png"
@@ -1368,23 +2156,24 @@ def export_all(
     paths["layout"] = out_dir / "engine_layout.png"
     plot_engine_layout(result.cfg, paths["layout"])
     if result.summary.get("mode") == "fired" or getattr(result.cfg, "combustion_placeholder", None):
-        cp = result.cfg.combustion_placeholder
-        # Representative trapped fuel for HRR scale (φ / (φ+AFR) · mean trapped mass)
-        trapped = result.summary.get("trapped_mass_kg") or [5e-4]
-        m_trap = float(np.mean(trapped))
-        phi = cp.equivalence_ratio
-        afr = cp.stoichiometric_AFR
-        m_fuel = m_trap * phi / (phi + afr)
+        wp = resolve_run_wiebe_params(result=result)
         paths["wiebe"] = out_dir / "wiebe_mfb.png"
         plot_wiebe_mfb(
-            wiebe_a=cp.wiebe_a,
-            wiebe_m=cp.wiebe_m,
-            soc_deg=cp.start_of_combustion_deg,
-            duration_deg=cp.duration_deg,
+            wiebe_a=wp["wiebe_a"],
+            wiebe_m=wp["wiebe_m"],
+            soc_deg=wp["soc_deg"],
+            duration_deg=wp["duration_deg"],
             output_path=paths["wiebe"],
-            combustion_efficiency=cp.combustion_efficiency,
-            fuel_mass_kg=m_fuel,
-            LHV_J_per_kg=cp.LHV_J_per_kg,
+            combustion_efficiency=wp["combustion_efficiency"],
+            fuel_mass_kg=wp["fuel_mass_kg"],
+            LHV_J_per_kg=wp["LHV_J_per_kg"],
+            param_source=wp["param_source"],
+            combustion_duration_model=wp["combustion_duration_model"],
+            title_note=(
+                f"cycle {wp['last_cycle']}"
+                if wp.get("last_cycle") is not None
+                else ""
+            ),
         )
 
     # Work metrics
@@ -1408,16 +2197,30 @@ def export_all(
             "IMEP_Pa": perf["IMEP_Pa_per_cyl"],
             "diagnostics": diag,
             "component_means": means,
+            "boundary_station_means": station_means,
             "mass_flow_balance": balance,
             "engine_performance": perf,
             "converged": result.converged,
             "cycles_run": result.cycles_run,
             "max_rel_state_diff": result.max_rel_state_diff,
             "indicated_power_kW": perf["indicated_power_kW"],
+            "brake_power_est_kW": perf["brake_power_est_kW"],
             "electric_power_est_kW": perf["electric_power_est_kW"],
+            "IMEP_bar_mean": perf["IMEP_bar_mean"],
+            "CMEP_bar_mean": perf["CMEP_bar_mean"],
+            "PMEP_bar_mean": perf["PMEP_bar_mean"],
+            "FMEP_bar_mean": perf["FMEP_bar_mean"],
+            "BMEP_bar_mean": perf["BMEP_bar_mean"],
+            "mechanical_efficiency": perf["mechanical_efficiency"],
             "eta_indicated_thermal": perf["eta_indicated_thermal"],
+            "eta_brake_thermal": perf["eta_brake_thermal"],
         }
     )
+    if "o2_mass_pct" in result.summary:
+        summary["o2_mass_pct"] = result.summary["o2_mass_pct"]
+        perf = dict(summary["engine_performance"])
+        perf["o2_mass_pct"] = result.summary["o2_mass_pct"]
+        summary["engine_performance"] = perf
     paths["summary"] = out_dir / "cycle_summary.json"
     paths["summary"].write_text(json.dumps(summary, indent=2), encoding="utf-8")
     paths["diagnostic_report"] = out_dir / "diagnostic_report.json"
@@ -1429,6 +2232,9 @@ def export_all(
     write_mass_balance_csv(balance, paths["mass_balance"])
     paths["mass_balance_plot"] = out_dir / "mass_flow_balance.png"
     plot_mass_balance(balance, paths["mass_balance_plot"])
+    from noble_loop.mass_balance import export_mass_balance
+
+    paths.update(export_mass_balance(result, out_dir))
     paths["engine_kpis"] = out_dir / "engine_kpis.png"
     plot_engine_kpis(perf, paths["engine_kpis"])
     paths["performance"] = out_dir / "engine_performance.json"

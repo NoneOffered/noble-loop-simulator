@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import pytest
 
+from pathlib import Path
+
 from noble_loop.closed_cycle.base import ClosedCycleModel, EngineGeometryView, EVOState, IVCState
 from noble_loop.closed_cycle.motored import MotoredClosedCycleModel
 from noble_loop.config import load_config
@@ -111,7 +113,10 @@ def test_four_cylinders_call_adapter_independently() -> None:
     cfg = load_config(CONFIG)
     cfg.numerics.max_cycles = 1
     cfg.numerics.ca_step_deg = 2.0
-    backend = ThermoBackend(cfg.thermo.mechanism)
+    mech = cfg.thermo.mechanism_path or cfg.thermo.mechanism
+    if not Path(mech).is_absolute():
+        mech = str(ROOT / mech)
+    backend = ThermoBackend(mech)
     spy = Spy(backend)
     eng = Engine(cfg, closed_cycle=spy)
     eng.run(max_cycles=1, ca_step_deg=2.0)

@@ -67,7 +67,7 @@ def render_schematic_svg(selected: str) -> str:
         nodes.append(_node(cx, cy, f"cylinder_{i}", f"Cyl {i}", "cylinder", selected))
     nodes.append(_node(*iv, "intake_valve", "Intake valves", "valve", selected))
     nodes.append(_node(*ev, "exhaust_valve", "Exhaust valves", "valve", selected))
-    nodes.append(_node(*comb, "combustion", "Wiebe / burn", "combustion", selected))
+    nodes.append(_node(*comb, "combustion", "Wiebe / H2 duration", "combustion", selected))
     nodes.append(_node(*crank, "crankshaft", "Crank / phasing", "crank", selected))
     nodes.append(_node(*num, "numerics", "Numerics", "numerics", selected))
     nodes.append(_node(*thermo, "thermo", "Thermo / inject", "thermo", selected))

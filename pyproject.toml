@@ -16,8 +16,8 @@ dependencies = [
     "pydantic-settings>=2.0",
     "PyYAML>=6.0",
     "matplotlib>=3.8",
-    "seaborn>=0.13",
     "pandas>=2.0",
+    "seaborn>=0.13",
 ]
 
 [project.optional-dependencies]
@@ -26,7 +26,8 @@ dev = [
     "pytest-cov>=4.0",
 ]
 ui = [
-    "streamlit>=1.28",
+    "streamlit>=1.58",
+    "plotly>=5.18",
 ]
 fast = [
     "numba>=0.59",

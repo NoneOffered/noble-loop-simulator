@@ -14,6 +14,7 @@ from noble_loop.flow import (
     isentropic_orifice_mdot,
     subsonic_mass_flow_parameter,
 )
+from noble_loop.plotting import figure_size
 
 
 def nasa_phi(pr: float, gamma: float) -> float:
@@ -63,7 +64,7 @@ def run_benchmark(out_dir: Path) -> dict:
     max_rel = float(np.max(rel_err))
     abs_near_unity = float(abs(mdots[-1]))
 
-    fig, ax = plt.subplots(figsize=(7, 5), constrained_layout=True)
+    fig, ax = plt.subplots(figsize=figure_size(width=8.0), constrained_layout=True)
     ax.plot(prs, phi_nasa, "k-", label="NASA Φ")
     ax.plot(prs, phi_code, "r--", label="noble_loop Φ")
     ax.axvline(critical_pressure_ratio(gamma), color="gray", ls=":", label="pr_crit")

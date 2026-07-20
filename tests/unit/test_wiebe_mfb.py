@@ -96,6 +96,61 @@ def test_heat_release_scales_with_xb() -> None:
 
 @pytest.mark.unit
 @pytest.mark.gate5
+def test_xb_monotone_increasing_during_burn() -> None:
+    """x_b(θ) must be non-decreasing from SOC to EOC."""
+    soc, dur, a, m = -10.0, 40.0, 5.0, 2.0
+    thetas = np.linspace(soc, soc + dur, 41)
+    xb = np.asarray(
+        wiebe_mass_fraction_burned(thetas, soc_deg=soc, duration_deg=dur, a=a, m=m),
+        dtype=float,
+    )
+    assert np.all(np.diff(xb) >= -1e-15)
+
+
+@pytest.mark.unit
+@pytest.mark.gate5
+def test_burn_rate_integral_matches_xb_at_eoc() -> None:
+    """∫ dx_b/dθ dθ over [SOC, EOC] ≈ x_b(EOC) (trapezoidal)."""
+    soc, dur, a, m = -8.0, 35.0, 5.0, 2.5
+    n = 4000
+    th = np.linspace(soc, soc + dur, n)
+    rate = np.asarray(
+        wiebe_burn_rate_per_deg(th, soc_deg=soc, duration_deg=dur, a=a, m=m),
+        dtype=float,
+    )
+    integral = float(np.trapezoid(rate, th))
+    xb_end = float(wiebe_mass_fraction_burned(soc + dur, soc_deg=soc, duration_deg=dur, a=a, m=m))
+    assert integral == pytest.approx(xb_end, rel=1e-3)
+
+
+@pytest.mark.unit
+@pytest.mark.gate5
+def test_wiebe_vectorized_matches_scalar() -> None:
+    """Array inputs return the same values as scalar evaluation."""
+    soc, dur, a, m = -10.0, 40.0, 5.0, 2.0
+    thetas = np.array([-20.0, -5.0, 0.0, 20.0, 50.0])
+    xb_arr = np.asarray(
+        wiebe_mass_fraction_burned(thetas, soc_deg=soc, duration_deg=dur, a=a, m=m),
+        dtype=float,
+    )
+    for i, th in enumerate(thetas):
+        xb_s = float(wiebe_mass_fraction_burned(th, soc_deg=soc, duration_deg=dur, a=a, m=m))
+        assert xb_arr[i] == pytest.approx(xb_s, rel=0.0, abs=1e-15)
+
+
+@pytest.mark.unit
+@pytest.mark.gate5
+def test_wiebe_invalid_params_raise() -> None:
+    with pytest.raises(ValueError, match="duration_deg"):
+        wiebe_mass_fraction_burned(0.0, soc_deg=0.0, duration_deg=0.0)
+    with pytest.raises(ValueError, match="Wiebe a"):
+        wiebe_mass_fraction_burned(0.0, soc_deg=0.0, duration_deg=10.0, a=0.0)
+    with pytest.raises(ValueError, match="x_end"):
+        wiebe_a_for_end_fraction(1.0)
+
+
+@pytest.mark.unit
+@pytest.mark.gate5
 def test_hrr_is_distributed_not_instantaneous() -> None:
     """Heat release must be spread over Δθ_b — not a single-step delta.
 
@@ -134,14 +189,19 @@ def test_closed_cycle_wiebe_raises_peak_pressure() -> None:
     st = backend.set_TPX(320.0, 1.2e5, {"O2": 0.21, "N2": 0.79})
     V = float(geom.volume(570.0))
     mass = st.density * V
+    fuel_mass = 0.02 * mass
+    # Seed trapped H2 so Wiebe composition burn can consume fuel_species
+    species = {sp: mass * y for sp, y in st.Y.items()}
+    species["H2"] = fuel_mass
+    mass_tot = mass + fuel_mass
     ivc = IVCState(
         cylinder_id=1,
-        mass_kg=mass,
-        species_masses_kg={sp: mass * y for sp, y in st.Y.items()},
+        mass_kg=mass_tot,
+        species_masses_kg=species,
         volume_m3=V,
         pressure_Pa=st.P,
         temperature_K=st.T,
-        total_internal_energy_J=st.u * mass,
+        total_internal_energy_J=st.u * mass_tot,
         engine_speed_rpm=2000.0,
         ivc_deg_local=570.0,
         evo_deg_local=150.0,
@@ -154,19 +214,26 @@ def test_closed_cycle_wiebe_raises_peak_pressure() -> None:
         wiebe_m=2.0,
         start_of_combustion_deg=-10.0,
         duration_deg=40.0,
-        fuel_mass_kg=0.02 * mass,
-        LHV_J_per_kg=50e6,
+        fuel_mass_kg=fuel_mass,
+        fuel_species="H2",
+        LHV_J_per_kg=120e6,
         ca_step_deg=0.5,
         heat_transfer_coeff_W_m2K=0.0,
     ).integrate(ivc)
     assert fired.diagnostic_limits["P_max_Pa"] > mot.pressure_Pa
     assert fired.fuel_consumed_kg > 0.0
+    assert fired.fuel_consumed_kg <= fuel_mass + 1e-12
+    assert fired.fuel_consumed_kg <= species["H2"] + 1e-12
     assert fired.diagnostic_limits["Q_comb_J"] > 0.0
     assert max(fired.diagnostic_limits["xb_final"], 0.0) > 0.9
     assert len(fired.diagnostic_limits) > 0
     # Trajectory recorded
     model = SimpleWiebeClosedCycleModel(
-        backend, fuel_mass_kg=0.02 * mass, heat_transfer_coeff_W_m2K=0.0, ca_step_deg=0.5
+        backend,
+        fuel_mass_kg=fuel_mass,
+        fuel_species="H2",
+        heat_transfer_coeff_W_m2K=0.0,
+        ca_step_deg=0.5,
     )
     model.integrate(ivc)
     assert max(model.last_trajectory["xb"]) == pytest.approx(model.wiebe.xb_at_eoc(), abs=1e-3)

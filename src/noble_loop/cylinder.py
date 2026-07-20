@@ -62,16 +62,17 @@ class Cylinder:
         *,
         ivc_deg: float | None = None,
         evo_deg: float | None = None,
+        record_species: bool = True,
     ) -> None:
         st = self.cv.state
         P, T, mass, V = st.P, st.T, self.cv.mass_kg, self.cv.volume_m3
-        Y_src = dict(self.cv.Y)
+        Y_src = dict(self.cv.Y) if record_species else {}
         # During IVC→EVO, prefer closed-cycle trajectory (includes Wiebe burn).
         if self.ivc_latched and self.closed_trajectory and ivc_deg is not None and evo_deg is not None:
             hit = _sample_closed_trajectory(self.closed_trajectory, theta_l, ivc_deg, evo_deg)
             if hit is not None:
                 P, T, V, Y_hit = hit
-                if Y_hit:
+                if record_species and Y_hit:
                     Y_src = dict(Y_hit)
                 if self.closed_trajectory.get("mass"):
                     mass = float(self.closed_trajectory["mass"][0])
@@ -83,6 +84,8 @@ class Cylinder:
         self.history["V"].append(V)
         self.history["mdot_int"].append(mdot_i)
         self.history["mdot_exh"].append(mdot_e)
+        if not record_species:
+            return
         for sp, yv in Y_src.items():
             self.species_history.setdefault(sp, []).append(float(yv))
         # Keep aligned length for previously seen species that drop to ~0

@@ -1,8 +1,16 @@
 """Exhaust water condenser / knockout (0-D).
 
-Cool gas in a control volume after the exhaust manifold; remove H2O mass
-when partial pressure exceeds saturation at the local gas temperature.
-Liquid condensate is drained (mass + energy sink).
+Simplified **perfect dryer** for the closed noble loop: remove all H₂O from the
+condenser control volume (and strip wet EM→CD inflow). No saturation / VLE
+residual — that leftover vapour was the main reason injectant outpaced
+condensate and loop mass grew.
+
+Energy: the gas CV loses the *vapour* enthalpy of the H₂O removed (same thermo
+reference as Cantera). Do **not** use liquid sensible enthalpy (cp·ΔT), which is
+~13 MJ/kg too high vs NASA/Cantera H₂O(g) and collapses CV temperature.
+
+Wall heat transfer on the condenser CV is optional and separate; defaults are
+adiabatic on the gas side so a cold wall does not reverse-cool the EM.
 """
 
 from __future__ import annotations
@@ -29,19 +37,32 @@ _MW: dict[str, float] = {
     "CH4": 16.043,
 }
 
+# Fallback when no thermo backend is supplied: Cantera-like H₂O(g) near 298 K
+_H2O_VAPOR_H_REF_J_PER_KG = -1.342e7  # ≈ Cantera h at 298.15 K, 1 bar
+_H2O_VAPOR_CP_J_PER_KG_K = 1860.0
+_H2O_VAPOR_T_REF_K = 298.15
+
 
 def mw(species: str) -> float:
     if species in _MW:
         return _MW[species]
-    # Fallback: treat unknown as N2-like
     return 28.0
 
 
+def approx_h2o_vapor_enthalpy_J_per_kg(T_K: float) -> float:
+    """Rough Cantera-compatible H₂O(g) enthalpy [J/kg] (no mechanism load)."""
+    return _H2O_VAPOR_H_REF_J_PER_KG + _H2O_VAPOR_CP_J_PER_KG_K * (
+        float(T_K) - _H2O_VAPOR_T_REF_K
+    )
+
+
 def water_psat_Pa(T_K: float) -> float:
-    """Saturation vapour pressure of pure water [Pa] (Antoine, ~1–100 °C; clipped)."""
+    """Saturation vapour pressure of pure water [Pa] (Antoine, ~1–100 °C; clipped).
+
+    Kept for diagnostic plots only — the knockout model no longer uses VLE.
+    """
     T = float(np.clip(T_K, 273.16, 373.15))
     Tc = T - 273.15
-    # Antoine: log10(P / mmHg) = A - B / (C + T_C)
     log10_mmHg = 8.07131 - 1730.63 / (233.426 + Tc)
     return float(10.0**log10_mmHg * 133.322368)
 
@@ -62,39 +83,52 @@ def mole_fractions(Y: dict[str, float]) -> dict[str, float]:
 
 
 def y_h2o_sat(Y: dict[str, float], T: float, P: float, water: str = "H2O") -> float:
-    """Mass fraction of water at vapour–liquid equilibrium (dry-gas frame)."""
+    """Mass fraction of water at VLE (diagnostic helper only)."""
     P = max(float(P), 1.0)
     Psat = water_psat_Pa(T)
     X_sat = min(0.999, max(0.0, Psat / P))
     if X_sat <= 1e-12:
         return 0.0
-    # Build dry composition (no water), then set X_water = X_sat
     Y_dry = {sp: max(0.0, y) for sp, y in Y.items() if sp != water}
     s_dry = sum(Y_dry.values())
     if s_dry <= 1e-15:
-        return float(X_sat)  # pure steam → mass ≈ mole for order-of-magnitude
+        return float(X_sat)
     Y_dry = {sp: y / s_dry for sp, y in Y_dry.items()}
     X_dry = mole_fractions(Y_dry)
-    # Mean MW of dry gas
     W_dry = 0.0
     for sp, x in X_dry.items():
         W_dry += x * mw(sp)
     W_dry = max(W_dry, 1.0)
     W_w = mw(water)
-    # X_w * W_w / (X_w*W_w + (1-X_w)*W_dry)
     return float(X_sat * W_w / (X_sat * W_w + (1.0 - X_sat) * W_dry))
 
 
 @dataclass
 class CondenserModel:
-    """First-order knockout of super-saturated water vapour."""
+    """Perfect H₂O stripper (no saturation residual).
+
+    - Drain CV inventory toward dry: ``η · m_H2O / τ``
+    - Strip water that would leave with CD→IM recycle: ``η · ṁ_out · y_H2O``
+      so wet gas cannot bypass the knockout into the intake manifold
+    - Cap by inventory: ``min(…, m_H2O · max_rate_1_per_s)``
+    """
 
     water_species: str = "H2O"
-    time_constant_s: float = 0.1
+    time_constant_s: float = 0.05
     efficiency: float = 1.0
     wall_temperature_K: float = 320.0
-    # Never remove more than this fraction of water inventory per second
-    max_rate_1_per_s: float = 20.0
+    max_rate_1_per_s: float = 50.0
+    # Cantera H₂O(g) enthalpy at Tw (engine sets this); None → approx fallback
+    h_vapor_at_wall_J_per_kg: float | None = None
+
+    def enthalpy_removed_J_per_kg(self, T_gas_K: float) -> float:
+        """Enthalpy leaving the gas CV with condensate [J/kg] (vapour reference)."""
+        Tw = float(self.wall_temperature_K)
+        if self.h_vapor_at_wall_J_per_kg is not None:
+            h_tw = float(self.h_vapor_at_wall_J_per_kg)
+        else:
+            h_tw = approx_h2o_vapor_enthalpy_J_per_kg(Tw)
+        return h_tw + _H2O_VAPOR_CP_J_PER_KG_K * (float(T_gas_K) - Tw)
 
     def condensate_mdot(
         self,
@@ -103,58 +137,62 @@ class CondenserModel:
         Y: dict[str, float],
         T: float,
         P: float,
+        mdot_in: float = 0.0,
+        Y_in: dict[str, float] | None = None,
+        mdot_out: float = 0.0,
     ) -> tuple[float, float]:
-        """Return (mdot_liquid_kg_s, h_removed_J_per_kg of condensate).
+        """Return (mdot_liquid_kg_s, h_removed_J_per_kg).
 
-        Film-condensation model: vapour–liquid equilibrium is judged at the cold
-        wall temperature (Tw), so liquid drains even while bulk gas is still warm.
-        Liquid enthalpy leaves at Tw; latent heat is left for wall cooling to remove.
+        Perfect dryer: drain CV water on timescale ``τ``, and also strip any
+        water that would leave with a recycle outflow (``mdot_out · y_H2O``)
+        so wet gas cannot bypass the knockout into the intake manifold.
+
+        ``mdot_in`` / ``Y_in`` / ``P`` kept for call-site compatibility.
         """
+        del P, mdot_in, Y_in
         water = self.water_species
-        y_w = float(Y.get(water, 0.0))
-        if y_w <= 1e-12 or mass <= 1e-12 or self.efficiency <= 0.0:
+        if self.efficiency <= 0.0:
             return 0.0, 0.0
-        Tw = float(self.wall_temperature_K)
-        if Tw < 273.16:
-            y_sat = 0.0
-        elif Tw >= 373.0:
+
+        y_w = max(0.0, float(Y.get(water, 0.0)))
+        m_h2o = float(mass) * y_w
+        if m_h2o <= 1e-15:
             return 0.0, 0.0
-        else:
-            y_sat = y_h2o_sat(Y, Tw, P, water=water)
-        excess = y_w - y_sat
-        if excess <= 1e-12:
+
+        eta = float(self.efficiency)
+        tau = max(float(self.time_constant_s), 1e-4)
+        mdot_out = max(float(mdot_out), 0.0)
+        # Inventory drain + prevent wet recycle bypass
+        mdot = eta * (m_h2o / tau + mdot_out * y_w)
+        mdot = min(mdot, m_h2o * float(self.max_rate_1_per_s))
+
+        if mdot <= 1e-12:
             return 0.0, 0.0
-        tau = max(float(self.time_constant_s), 1e-3)
-        mdot = float(self.efficiency) * mass * excess / tau
-        mdot = min(mdot, mass * y_w * float(self.max_rate_1_per_s))
-        mdot = min(mdot, mass * 0.5)  # hard safety: ≤ half CV mass per second
-        h_f = 4186.0 * max(Tw - 273.15, 0.0)  # liquid from 0 °C ref
-        return max(mdot, 0.0), h_f
+        return max(mdot, 0.0), self.enthalpy_removed_J_per_kg(T)
 
 
 def fold_condensation(
     dm: float,
     dU: float,
-    dY: np.ndarray,
+    ds: np.ndarray,
     mass: float,
-    Y: dict[str, float],
+    Y: dict[str, float] | np.ndarray,
     mdot_c: float,
     h_remove: float,
     sp: tuple[str, ...],
     water: str = "H2O",
 ) -> tuple[float, float, np.ndarray]:
-    """Apply pure-H2O condensate drain to CV rates (outflow of liquid water)."""
+    """Apply pure-H2O condensate drain to CV rates (outflow of condensed water).
+
+    ``ds`` are per-species *mass* rates (all tracked species). ``h_remove`` must
+    be the vapour specific enthalpy in the same reference as the CV internal
+    energy (typically Cantera H₂O(g) at the bulk gas T).
+    """
+    del mass, Y
     if mdot_c <= 0.0:
-        return dm, dU, dY
-    m = max(mass, 1e-12)
-    d_mY = {
-        name: float(dY[k]) * m + Y.get(name, 0.0) * dm for k, name in enumerate(sp[:-1])
-    }
-    dm2 = dm - mdot_c
-    dU2 = dU - mdot_c * h_remove
-    dY2 = np.zeros_like(dY)
-    for k, name in enumerate(sp[:-1]):
-        remove = mdot_c if name == water else 0.0
-        d_mY2 = d_mY[name] - remove
-        dY2[k] = (d_mY2 - Y.get(name, 0.0) * dm2) / m
-    return dm2, dU2, dY2
+        return dm, dU, ds
+    ds2 = np.asarray(ds, dtype=float).copy()
+    water_idx = next((i for i, name in enumerate(sp) if name == water), -1)
+    if water_idx >= 0:
+        ds2[water_idx] -= mdot_c
+    return dm - mdot_c, dU - mdot_c * h_remove, ds2

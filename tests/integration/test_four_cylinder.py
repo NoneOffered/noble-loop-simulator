@@ -83,22 +83,16 @@ def test_manifold_sees_all_cylinders(motored_result) -> None:
 def test_runner_change_couples(motored_result) -> None:
     """Changing one intake runner diameter alters that cylinder's trapped mass."""
     cfg = load_config(CONFIG)
-    cfg.numerics.max_cycles = 3
+    cfg.numerics.max_cycles = 8
     cfg.numerics.ca_step_deg = 2.0
-    eng_a = Engine(cfg, mode="motored")
-    ra = eng_a.run(max_cycles=3, ca_step_deg=2.0)
+    ra = Engine(cfg, mode="motored").run(max_cycles=8, ca_step_deg=2.0)
     eng_b = Engine(cfg, mode="motored")
     eng_b.intake_runners[1].diameter_m *= 0.5
     eng_b.intake_runners[1].mdot = 0.0
-    rb = eng_b.run(max_cycles=3, ca_step_deg=2.0)
-    # Runner inertia is soft-coupled; also shrink valve Cd for cyl1 as a stronger coupling proof
-    # Primary check: manifolds / cylinder 1 change when boundary area of cyl1 intake changes
-    eng_c = Engine(cfg, mode="motored")
-    eng_c.cylinders[0].valves.intake.discharge_coefficient *= 0.5
-    rc = eng_c.run(max_cycles=3, ca_step_deg=2.0)
+    rb = eng_b.run(max_cycles=8, ca_step_deg=2.0)
     m_a = ra.summary["trapped_mass_kg"][0]
-    m_c = rc.summary["trapped_mass_kg"][0]
-    assert abs(m_c - m_a) / m_a > 1e-4
+    m_b = rb.summary["trapped_mass_kg"][0]
+    assert abs(m_b - m_a) / m_a > 1e-4
 
 
 @pytest.mark.integration

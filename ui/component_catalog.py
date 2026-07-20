@@ -58,7 +58,7 @@ def build_catalog(cfg: SimulatorConfig) -> dict[str, ComponentDef]:
             id="intake_manifold",
             label="Intake manifold",
             kind="manifold",
-            blurb="Shared 0-D CV: stoich H2/O2 injectors + recycle from condenser.",
+            blurb="Shared 0-D CV: stoich H2/O2 injectors + recycle. Initial P = loop fill.",
             params_fn=lambda c: {
                 "volume_L": c.pipes.intake_manifold_volume_m3 * 1e3,
                 "wall_T_K": c.heat_transfer.intake_manifold_Tw_K,
@@ -88,7 +88,7 @@ def build_catalog(cfg: SimulatorConfig) -> dict[str, ComponentDef]:
             id="exhaust_manifold",
             label="Exhaust manifold",
             kind="manifold",
-            blurb="Shared 0-D control volume collecting all exhaust runners.",
+            blurb="Shared 0-D CV collecting exhaust runners. Initial P = loop fill (same as IM).",
             params_fn=lambda c: {
                 "volume_L": c.pipes.exhaust_manifold_volume_m3 * 1e3,
                 "wall_T_K": c.heat_transfer.exhaust_manifold_Tw_K,
@@ -104,7 +104,7 @@ def build_catalog(cfg: SimulatorConfig) -> dict[str, ComponentDef]:
             ],
             extra_images=[
                 ("manifold_pressure.png", "Cycle-mean IM / EM / condenser pressures"),
-                ("convergence.png", "Convergence (state + mean pressures)"),
+                ("convergence.png", "Convergence (state + η_i + IVC/EVO + mean P)"),
                 ("compositions.png", "Local compositions (all CVs)"),
                 ("composition_stack.png", "Composition stack (cyl1 / IM / EM)"),
             ],
@@ -113,7 +113,7 @@ def build_catalog(cfg: SimulatorConfig) -> dict[str, ComponentDef]:
             id="condenser",
             label="Condenser",
             kind="manifold",
-            blurb="Knock out liquid H2O; dry gas recycles orifice-linked back to the intake manifold.",
+            blurb="Perfect H2O stripper after the EM; dry gas recycles to the intake manifold.",
             params_fn=lambda c: {
                 "enabled": getattr(getattr(c, "condenser", None), "enabled", False),
                 "volume_L": getattr(getattr(c, "condenser", None), "volume_m3", 0.0) * 1e3,
@@ -133,6 +133,7 @@ def build_catalog(cfg: SimulatorConfig) -> dict[str, ComponentDef]:
             ],
             extra_images=[
                 ("condensate_mdot.png", "Liquid H2O knockout rate"),
+                ("injection_vs_condensate.png", "Injection vs condensate removed (per cycle)"),
                 ("compositions.png", "Local compositions (all CVs)"),
                 ("composition_stack.png", "Composition stack"),
             ],
@@ -225,19 +226,32 @@ def build_catalog(cfg: SimulatorConfig) -> dict[str, ComponentDef]:
             id="combustion",
             label="Combustion (Wiebe)",
             kind="combustion",
-            blurb="One-zone Wiebe MFB closed-cycle heat release (IVC→EVO). Not two-zone.",
+            blurb=(
+                "One-zone Wiebe MFB closed-cycle heat release (IVC→EVO). "
+                "hydrogen_scaled_wiebe uses data/flame_speed/… CSV + relative TKE; "
+                "gasoline reference SL is fixed at 0.40 m/s."
+            ),
             params_fn=lambda c: {
+                "duration_model": c.combustion_placeholder.combustion_duration_model,
                 "wiebe_a": c.combustion_placeholder.wiebe_a,
                 "wiebe_m": c.combustion_placeholder.wiebe_m,
-                "SOC_deg_aTDC": c.combustion_placeholder.start_of_combustion_deg,
-                "duration_deg": c.combustion_placeholder.duration_deg,
+                "SOC_deg_aTDC": c.combustion_placeholder.resolved_soc_deg_aTDC(),
+                "reference_duration_deg": c.combustion_placeholder.duration_deg,
                 "combustion_efficiency": c.combustion_placeholder.combustion_efficiency,
                 "phi": c.combustion_placeholder.equivalence_ratio,
                 "fuel_species": c.combustion_placeholder.fuel_species,
                 "LHV_MJ_per_kg": c.combustion_placeholder.LHV_J_per_kg / 1e6,
                 "stoich_AFR": c.combustion_placeholder.stoichiometric_AFR,
+                "gasoline_ref_SL_m_s": 0.40,
+                "flame_speed_table": c.combustion_placeholder.flame_speed_table_csv,
             },
-            extra_images=[("wiebe_mfb.png", "Wiebe MFB / heat-release rate")],
+            extra_images=[
+                ("wiebe_mfb.png", "Wiebe MFB / HRR as run (last-cycle SOC & Δθ)"),
+                (
+                    "flame_speed_burn_duration.png",
+                    "Ambient S_L and burn duration vs cycle",
+                ),
+            ],
         ),
         ComponentDef(
             id="crankshaft",
@@ -260,6 +274,24 @@ def build_catalog(cfg: SimulatorConfig) -> dict[str, ComponentDef]:
             ],
         ),
         ComponentDef(
+            id="friction",
+            label="Friction (FMEP)",
+            kind="numerics",
+            blurb=(
+                "Chen–Flynn FMEP vs mean piston speed. "
+                "BMEP = IMEP − FMEP; IMEP = CMEP + PMEP from simulation."
+            ),
+            params_fn=lambda c: {
+                "model": c.friction.model,
+                "c0_bar": c.friction.c0_bar,
+                "c1_bar_per_m_s": c.friction.c1_bar_per_m_s,
+                "c2_bar_per_m_s2": c.friction.c2_bar_per_m_s2,
+                "k_imep": c.friction.k_imep,
+                "eta_generator": c.friction.eta_generator,
+            },
+            extra_images=[("engine_kpis.png", "IMEP / FMEP / BMEP and power cascade")],
+        ),
+        ComponentDef(
             id="numerics",
             label="Numerics / solver",
             kind="numerics",
@@ -275,7 +307,7 @@ def build_catalog(cfg: SimulatorConfig) -> dict[str, ComponentDef]:
                 "fixed_substeps": c.numerics.fixed_substeps,
             },
             extra_images=[
-                ("convergence.png", "Cycle-to-cycle convergence + mean pressures"),
+                ("convergence.png", "Cycle-to-cycle convergence + η_i + IVC/EVO + mean P"),
                 ("manifold_pressure.png", "Cycle-mean manifold pressures"),
             ],
         ),

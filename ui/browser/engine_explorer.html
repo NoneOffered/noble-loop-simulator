@@ -225,9 +225,8 @@
       },
       combustion: {
         label: "Wiebe combustion", kind: "combustion",
-        ht: "Wall HT during IVC→EVO closed-cycle", htOn: true,
-        summary: "One-zone Wiebe MFB. Distributed heat release (not instantaneous).",
-        params: [["a / m", "5.0 / 2.0"], ["SOC", "−10° aTDC"], ["duration", "40°"], ["η_c", "0.98"]],
+        summary: "One-zone Wiebe. hydrogen_scaled_wiebe uses data/flame_speed/h2_o2_ar_h2o_laminar_flame_speed.csv; gas SL fixed 0.40 m/s.",
+        params: [["model", "hydrogen_scaled_wiebe"], ["a / m", "5.0 / 2.0"], ["SOC", "-10 deg aTDC"], ["ref duration", "40 deg"], ["eta_c", "0.98"], ["gas SL", "0.40 m/s"], ["SL table", "data/flame_speed/…csv"]],
       },
       thermo: {
         label: "Thermo / kinetics / inject", kind: "thermo",
@@ -282,7 +281,7 @@
           <thead><tr><th>Parameter</th><th>Value</th></tr></thead>
           <tbody>${rows}</tbody>
         </table>
-        <p class="foot">Source: config/conventional_engine.yaml · noble-loop conventional_i4_na</p>
+        <p class="foot">Source: config/conventional_engine.yaml · M274 2.0 L block · NA noble loop</p>
       `;
     }
 

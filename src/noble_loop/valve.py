@@ -65,6 +65,30 @@ def open_duration_deg(open_deg: float, close_deg: float, *, period: float = 720.
     return (period - o) + c
 
 
+def shift_events_fixed_duration(
+    *,
+    intake_open_deg: float,
+    intake_close_deg: float,
+    exhaust_open_deg: float,
+    exhaust_close_deg: float,
+    new_ivc_deg: float,
+    new_evo_deg: float,
+    period: float = 720.0,
+) -> tuple[float, float, float, float]:
+    """Return (IVO, IVC, EVO, EVC) with open durations unchanged.
+
+    Free coordinates are IVC and EVO; IVO and EVC shift by the same Δ so each
+    valve's open window length is preserved.
+    """
+    dur_in = open_duration_deg(intake_open_deg, intake_close_deg, period=period)
+    dur_ex = open_duration_deg(exhaust_open_deg, exhaust_close_deg, period=period)
+    ivc = wrap_angle(new_ivc_deg, period)
+    evo = wrap_angle(new_evo_deg, period)
+    ivo = wrap_angle(ivc - dur_in, period)
+    evc = wrap_angle(evo + dur_ex, period)
+    return ivo, ivc, evo, evc
+
+
 def elapsed_since_open_deg(
     theta_deg: float,
     open_deg: float,

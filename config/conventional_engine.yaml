@@ -65,19 +65,17 @@ thermo:
   mechanism_path: mechanisms/burke_h2/burke_h2_AR.yaml
   # Balance species last (AR bath)
   tracked_species: [O2, H2, H2O, HO2, CO2, N2, AR]
-  # Initial argon bath with stoich H2:O2 = 2:1 (mole)
+  # Standard oxidizer 20% O2 / 80% Ar by mass (H2 injected separately)
   intake_composition:
-    AR: 0.91
-    O2: 0.03
-    H2: 0.06
+    AR: 0.762134
+    O2: 0.237866
   intake_pressure_Pa: 101325.0
   intake_temperature_K: 320.0
   exhaust_pressure_Pa: 105000.0
   exhaust_temperature_K: 500.0
   exhaust_composition:
-    AR: 0.91
-    O2: 0.03
-    H2: 0.06
+    AR: 0.762134
+    O2: 0.237866
 
 condenser:
   enabled: true
@@ -89,8 +87,8 @@ condenser:
   time_constant_s: 0.1
   efficiency: 1.0
 
-# Load via O2/Ar mass ratio; H2 follows stoich (ṁ_O2 = 8 × ṁ_H2 when stoich_injection)
-# Baseline rates below set the reference O2/Ar at engine.speed_rpm.
+# Load = O2 mass % in O2+Ar (standard 20%). Absolute rates below = full load @ speed_rpm;
+# UI scales them with (%O2/20)*(rpm/rpm_cfg). H2 = O2/8 by mass (stoich_injection).
 injections:
   - id: h2_intake_manifold
     enabled: true
@@ -128,15 +126,45 @@ heat_transfer:
   exhaust_runner_h_W_m2K: 120.0
 
 combustion_placeholder:
+  # combustion_duration_model: fixed_wiebe | hydrogen_scaled_wiebe
+  # (legacy aliases: model: wiebe | flame_speed_wiebe)
+  combustion_duration_model: hydrogen_scaled_wiebe
   wiebe_a: 5.0
   wiebe_m: 2.0
   start_of_combustion_deg: -10.0
+  # Optional: spark_timing_deg_aTDC + ignition_delay_degCA → SOC
+  # Gasoline / fixed-Wiebe reference burn duration [deg CA]
   duration_deg: 40.0
   combustion_efficiency: 0.98
   fuel_species: H2
+  # H2–O2 always stoichiometric (φ = 1); injection mdot_H2 = mdot_O2/8 by mass
   equivalence_ratio: 1.0
   LHV_J_per_kg: 120.0e6
   stoichiometric_AFR: 34.3
+  # --- hydrogen_scaled_wiebe ---
+  flame_speed_table_csv: data/flame_speed/h2_o2_ar_h2o_laminar_flame_speed.csv
+  flame_speed_out_of_bounds: clamp
+  gasoline_reference_fuel: gasoline-air
+  gasoline_reference_equivalence_ratio: 1.0
+  gasoline_reference_temperature_K: 298.15
+  gasoline_reference_pressure_Pa: 101325.0
+  # Engineering assumption for stoichiometric gasoline–air at ambient T, P
+  gasoline_reference_laminar_flame_speed_m_per_s: 0.40
+  # Unused (N/N_ref scaling removed). Kept for config compatibility only.
+  gasoline_reference_speed_rpm: 2000.0
+  flame_speed_duration_exponent: 0.70
+  min_combustion_duration_deg: 3.0
+  max_combustion_duration_deg: 120.0
+  flame_speed_fallback_to_fixed_duration: true
+  early_burn_fraction: 0.25
+  # Relative TKE shape (engineering assumptions — calibrate on engine)
+  theta_tke_peak_deg_aTDC: -5.0
+  pre_tdc_growth_scale_deg: 60.0
+  post_tdc_decay_scale_deg: 45.5
+  minimum_tke_ratio: 0.10
+  turbulence_relaxation_factor: 0.5
+  turbulence_max_iterations: 20
+  turbulence_convergence_tol_degCA: 0.01
 
 numerics:
   ca_step_deg: 1.0

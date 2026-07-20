@@ -1,0 +1,106 @@
+{
+  "generation_date_utc": "2026-07-17T13:05:07.671385+00:00",
+  "cantera_version": "3.2.0",
+  "mechanism": "C:\\Users\\User\\OneDrive - Durham University\\Documents\\GitHub\\noble-loop-simulator\\mechanisms\\wang_h2\\wang_h2.yaml",
+  "mechanism_name": "wang_h2.yaml",
+  "temperature_K": 298.15,
+  "pressure_Pa": 101325.0,
+  "equivalence_ratio": 1.0,
+  "transport_model": "multicomponent",
+  "soret_enabled": true,
+  "grid_settings": {
+    "width_m": 0.05,
+    "ratio": 3.0,
+    "slope": 0.08,
+    "curve": 0.16,
+    "prune": 0.02
+  },
+  "parallelism": {
+    "n_workers": 8,
+    "strategy": "one ProcessPool worker per X_O2_dry column; within-column water continuation via to_pandas()"
+  },
+  "axes": {
+    "X_O2_dry": {
+      "description": "Oxygen mole fraction in the dry stoichiometric H2/O2/Ar mixture",
+      "values": [
+        0.05,
+        0.075,
+        0.1,
+        0.125,
+        0.15,
+        0.175,
+        0.2,
+        0.225,
+        0.25,
+        0.275,
+        0.3,
+        0.3333333333333333
+      ]
+    },
+    "X_H2O_wet": {
+      "description": "Water mole fraction in the wet mixture; dry species scaled by (1-w)",
+      "values": [
+        0.0,
+        0.025,
+        0.05,
+        0.075,
+        0.1,
+        0.15,
+        0.2,
+        0.25,
+        0.3,
+        0.35,
+        0.4
+      ]
+    }
+  },
+  "mixture_definition": {
+    "X_H2_dry": "2 * X_O2_dry",
+    "X_Ar_dry": "1 - X_H2_dry - X_O2_dry",
+    "wet": "X_i = (1 - w) * X_i_dry for i in {H2,O2,Ar}; X_H2O = w"
+  },
+  "n_points": 132,
+  "n_converged": 125,
+  "n_failed": 7,
+  "failed_points": [
+    {
+      "X_O2_dry": 0.05,
+      "X_H2O_wet": 0.2,
+      "error_message": "CanteraError: Could not find a solution for the 1D problem | cantera._utils.CanteraError: Could not find a solution for the 1D problem"
+    },
+    {
+      "X_O2_dry": 0.05,
+      "X_H2O_wet": 0.25,
+      "error_message": "CanteraError: Could not find a solution for the 1D problem | cantera._utils.CanteraError: Could not find a solution for the 1D problem"
+    },
+    {
+      "X_O2_dry": 0.05,
+      "X_H2O_wet": 0.3,
+      "error_message": "CanteraError: Could not find a solution for the 1D problem | cantera._utils.CanteraError: Could not find a solution for the 1D problem"
+    },
+    {
+      "X_O2_dry": 0.05,
+      "X_H2O_wet": 0.35,
+      "error_message": "CanteraError: Could not find a solution for the 1D problem | cantera._utils.CanteraError: Could not find a solution for the 1D problem"
+    },
+    {
+      "X_O2_dry": 0.05,
+      "X_H2O_wet": 0.4,
+      "error_message": "CanteraError: Could not find a solution for the 1D problem | cantera._utils.CanteraError: Could not find a solution for the 1D problem"
+    },
+    {
+      "X_O2_dry": 0.075,
+      "X_H2O_wet": 0.35,
+      "error_message": "CanteraError: Could not find a solution for the 1D problem | cantera._utils.CanteraError: Could not find a solution for the 1D problem"
+    },
+    {
+      "X_O2_dry": 0.075,
+      "X_H2O_wet": 0.4,
+      "error_message": "CanteraError: Could not find a solution for the 1D problem | cantera._utils.CanteraError: Could not find a solution for the 1D problem"
+    }
+  ],
+  "outputs": {
+    "long_csv": "C:\\Users\\User\\OneDrive - Durham University\\Documents\\GitHub\\noble-loop-simulator\\data\\flame_speed\\h2_o2_ar_h2o_laminar_flame_speed.csv",
+    "rectangular_csv": "C:\\Users\\User\\OneDrive - Durham University\\Documents\\GitHub\\noble-loop-simulator\\data\\flame_speed\\h2_o2_ar_h2o_laminar_flame_speed_rect.csv"
+  }
+}

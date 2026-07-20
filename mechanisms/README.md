@@ -1,6 +1,6 @@
 # Mechanism / thermo files
 #
-# Default: **Burke 2011 H₂** (Cantera YAML), with Argon (`AR`) included.
+# Engine thermo default: **Burke 2011 H₂** (Cantera YAML), with Argon (`AR`) included.
 #
 #   thermo:
 #     mechanism: burke_h2_AR.yaml
@@ -17,3 +17,6 @@
 #
 # Species (typical): H, H2, O, OH, H2O, O2, HO2, H2O2, N2, AR, HE, CO, CO2
 # There is no CH4 — use H2 as fuel.
+#
+# Offline laminar flame-speed tables: **Wang–Slavinskaya–Haidn 2022** in `wang_h2/`.
+# See `wang_h2/README.md`.
