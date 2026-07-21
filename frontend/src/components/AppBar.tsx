@@ -129,7 +129,7 @@ export function AppBar() {
         </Button>
         <div
           className="npl-workers-input"
-          title={`Workers = maximum parallel width (1–${maxWorkers}). Local: use free machine CPUs up to this max. Hamilton: take available shared-node idle CPUs up to this max (values ≤32 still mean auto/full available).`}
+          title={`Workers = max concurrent tasks (1–${maxWorkers}). Local: process-pool width. Hamilton optimisation: max parallel 1-core Slurm array tasks across any free nodes. Sweeps: max cores on one allocation.`}
         >
           <label htmlFor="npl-n-workers">Workers</label>
           <input

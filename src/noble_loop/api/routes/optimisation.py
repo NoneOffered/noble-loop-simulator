@@ -49,11 +49,12 @@ def _hamilton_opt_job(
     n_points: int | None,
     n_workers: int | None = None,
 ) -> dict[str, Any]:
-    """Upload study tree, run on Hamilton Slurm, download study back.
+    """Upload study tree, run on Hamilton (1-core job array for sampling/map),
+    download study back.
 
-    CPU width is chosen in ``run_job_on_hamilton`` from live ``shared`` idle
-    capacity (same model for sampling, map confirm, smooth-confirm, robustness).
-    ``n_workers`` is only an optional upper clamp when set above the soft default.
+    Array throttle is sized from partition-wide idle CPUs so tasks can land on
+    any free node. ``n_workers`` is an optional concurrency ceiling (toolbar
+    Workers).
     """
     from noble_loop.api.hamilton_client import run_job_on_hamilton
 

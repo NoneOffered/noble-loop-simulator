@@ -184,6 +184,7 @@ def ensure_remote_code(client: paramiko.SSHClient, repo_root: Path, log: LogFn) 
 
         for rel in (
             "deploy/hamilton/run_ui_job.py",
+            "deploy/hamilton/merge_opt_shards.py",
             "deploy/hamilton/ui_job.sbatch",
             "deploy/hamilton/smoke.sbatch",
         ):
@@ -248,11 +249,40 @@ def stat_is_dir(attr: Any) -> bool:
 
 
 def probe_partition_idle_cpus(client: paramiko.SSHClient, partition: str = "shared") -> int | None:
-    """Largest idle CPU count on any single responding node in ``partition``.
+    """Sum of idle CPUs across responding nodes in ``partition``.
 
-    Uses per-node ``sinfo -N … %C`` (A/I/O/T). Summing partition-wide idle would
-    overstate what ``sbatch -c N`` can take (one allocation on one node).
+    Used to throttle 1-core job arrays (tasks may land on any node). For a
+    single multi-core ``sbatch -c N`` allocation, callers should also consider
+    per-node idle via ``probe_best_node_idle_cpus``.
     """
+    code, out, _err = _exec(
+        client,
+        f"sinfo -p {partition} -N --responding -h -o '%C' 2>/dev/null || "
+        f"sinfo -p {partition} -N -h -o '%C' 2>/dev/null",
+        timeout=30,
+    )
+    if code != 0 or not (out or "").strip():
+        return None
+    total = 0
+    saw = False
+    for line in out.splitlines():
+        line = line.strip()
+        if not line or "/" not in line:
+            continue
+        parts = line.split("/")
+        if len(parts) < 2:
+            continue
+        try:
+            idle = int(parts[1])
+            total += max(0, idle)
+            saw = True
+        except ValueError:
+            continue
+    return total if saw else None
+
+
+def probe_best_node_idle_cpus(client: paramiko.SSHClient, partition: str = "shared") -> int | None:
+    """Largest idle CPU count on any single responding node (for ``-c N``)."""
     code, out, _err = _exec(
         client,
         f"sinfo -p {partition} -N --responding -h -o '%C' 2>/dev/null || "
@@ -279,6 +309,17 @@ def probe_partition_idle_cpus(client: paramiko.SSHClient, partition: str = "shar
     return best if saw else None
 
 
+_OPT_ARRAY_KINDS = frozenset(
+    {
+        "optimisation_sampling",
+        "optimisation_batch",
+        "optimisation_map",
+        "optimisation_confirm",
+        "optimisation_smooth_confirm",
+    }
+)
+
+
 def run_job_on_hamilton(
     job: JobRecord,
     *,
@@ -299,19 +340,25 @@ def run_job_on_hamilton(
     relative paths before ``sbatch`` — used for optimisation study dirs that live
     under ``results/`` (skipped by the normal code sync).
 
-    CPU count is flexed against live ``shared`` idle capacity when possible so
-    jobs take whatever free capacity is useful (up to case count / node cap).
+    Optimisation sampling/map kinds submit a **1-core job array** (one case/cell
+    per task, any node). Other kinds keep a single multi-core allocation.
     """
-    from noble_loop.api.executor import MAX_SWEEP_WORKERS, hamilton_mem_for_cpus, resolve_flexible_cpus
+    from noble_loop.api.executor import (
+        MAX_SWEEP_WORKERS,
+        hamilton_mem_for_cpus,
+        resolve_array_throttle,
+        resolve_flexible_cpus,
+    )
 
     log = lambda msg: job.log(msg, source="hamilton")  # noqa: E731
+    kind = str(payload.get("kind") or job.kind or "")
+    use_array = kind in _OPT_ARRAY_KINDS
 
     log("Connecting to Hamilton...")
     client = connect()
     try:
         ensure_remote_code(client, repo_root, log)
 
-        requested = max(1, int(cpus))
         pts = n_points
         if pts is None and payload.get("n_points") is not None:
             try:
@@ -334,25 +381,44 @@ def run_job_on_hamilton(
                     break
                 except (TypeError, ValueError):
                     continue
-        # Aim at full useful width; live idle decides how much we actually take.
-        aspirational = min(MAX_SWEEP_WORKERS, max(1, int(pts or requested)))
-        idle = probe_partition_idle_cpus(client, partition)
-        cpus, flex_msg = resolve_flexible_cpus(
-            aspirational,
-            n_points=pts,
-            idle_cpus=idle,
-            user_max=user_max,
-        )
-        mem = hamilton_mem_for_cpus(cpus, floor_gb=32 if cpus >= 8 else 16, per_cpu_gb=2)
-        # Keep shared allocations startable: large -c with huge --mem often PENDING.
-        if cpus >= 32:
-            mem_gb = min(120, max(32, cpus * 2))
-            mem = f"{mem_gb}G"
-        log(flex_msg)
-        if idle is not None:
-            log(f"Partition {partition} idle CPUs on best node (sinfo) ~ {idle}")
-        if pts is not None:
-            log(f"Work items ≈ {pts} (pool width {cpus}; remainder queues in-process)")
+
+        n_tasks = max(1, int(pts or cpus or 1))
+        array_throttle = 1
+        if use_array:
+            idle_sum = probe_partition_idle_cpus(client, partition)
+            array_throttle, flex_msg = resolve_array_throttle(
+                n_tasks,
+                idle_cpus=idle_sum,
+                user_max=user_max,
+            )
+            cpus = 1
+            mem = "8G"
+            log(flex_msg)
+            if idle_sum is not None:
+                log(f"Partition {partition} idle CPUs (sum across nodes) ~ {idle_sum}")
+            log(
+                f"Job array: {n_tasks} × 1-core tasks, "
+                f"max {array_throttle} concurrent (any node)"
+            )
+        else:
+            requested = max(1, int(cpus))
+            aspirational = min(MAX_SWEEP_WORKERS, max(1, int(pts or requested)))
+            idle = probe_best_node_idle_cpus(client, partition)
+            cpus, flex_msg = resolve_flexible_cpus(
+                aspirational,
+                n_points=pts,
+                idle_cpus=idle,
+                user_max=user_max,
+            )
+            mem = hamilton_mem_for_cpus(cpus, floor_gb=16 if cpus < 8 else 32, per_cpu_gb=2)
+            if cpus >= 8:
+                mem_gb = min(64, max(16, cpus * 2))
+                mem = f"{mem_gb}G"
+            log(flex_msg)
+            if idle is not None:
+                log(f"Partition {partition} idle CPUs on best node (sinfo) ~ {idle}")
+            if pts is not None:
+                log(f"Work items ≈ {pts} (pool width {cpus}; remainder queues in-process)")
 
         job_token = f"{job.id[:8]}_{uuid.uuid4().hex[:6]}"
         remote_job_dir = posixpath.join(REMOTE_ROOT, "results", "hamilton_jobs", job_token)
@@ -361,19 +427,25 @@ def run_job_on_hamilton(
 
         remote_payload = dict(payload)
         remote_payload["job_id"] = job.id
-        remote_payload["n_workers"] = int(cpus)
-        # Keep relative paths so Hamilton writes under REMOTE_ROOT
+        remote_payload["n_workers"] = 1 if use_array else int(cpus)
+        remote_payload["n_array_tasks"] = n_tasks if use_array else 1
         _put_text(
             sftp,
             posixpath.join(remote_job_dir, "job.json"),
             json.dumps(remote_payload, indent=2, default=str),
         )
 
-        # Ensure LF sbatch on remote
         sbatch_local = repo_root / "deploy" / "hamilton" / "ui_job.sbatch"
         if sbatch_local.is_file():
             text = sbatch_local.read_text(encoding="utf-8")
             _put_text(sftp, posixpath.join(REMOTE_ROOT, "deploy/hamilton/ui_job.sbatch"), text)
+        merge_local = repo_root / "deploy" / "hamilton" / "merge_opt_shards.py"
+        if merge_local.is_file():
+            _put_file(
+                sftp,
+                merge_local,
+                posixpath.join(REMOTE_ROOT, "deploy/hamilton/merge_opt_shards.py"),
+            )
 
         for local_path in upload_artifacts or []:
             local_path = Path(local_path)
@@ -394,13 +466,30 @@ def run_job_on_hamilton(
 
         sftp.close()
 
-        submit_cmd = (
-            f"cd {REMOTE_ROOT} && "
-            f"sbatch -p {partition} -c {cpus} --mem={mem} -t {time_limit} "
-            f"--export=ALL,NPL_JOB_DIR={remote_job_dir} "
-            f"deploy/hamilton/ui_job.sbatch"
-        )
-        log(f"Submitting Slurm job ({cpus} cores, {partition}, mem={mem})...")
+        if use_array:
+            # One Slurm task per work item; %throttle caps concurrent 1-core slots.
+            array_spec = f"0-{n_tasks - 1}%{array_throttle}"
+            submit_cmd = (
+                f"cd {REMOTE_ROOT} && "
+                f"sbatch -p {partition} -c 1 --mem={mem} -t {time_limit} "
+                f"--array={array_spec} "
+                f"-o npl-ui-%A_%a.out -e npl-ui-%A_%a.err "
+                f"--export=ALL,NPL_JOB_DIR={remote_job_dir} "
+                f"deploy/hamilton/ui_job.sbatch"
+            )
+            log(
+                f"Submitting Slurm array ({array_spec}, 1 core/task, "
+                f"{partition}, mem={mem}/task)..."
+            )
+        else:
+            submit_cmd = (
+                f"cd {REMOTE_ROOT} && "
+                f"sbatch -p {partition} -c {cpus} --mem={mem} -t {time_limit} "
+                f"--export=ALL,NPL_JOB_DIR={remote_job_dir} "
+                f"deploy/hamilton/ui_job.sbatch"
+            )
+            log(f"Submitting Slurm job ({cpus} cores, {partition}, mem={mem})...")
+
         code, out, err = _exec(client, submit_cmd, timeout=60)
         if code != 0:
             raise RuntimeError(f"sbatch failed ({code}): {err or out}")
@@ -409,7 +498,7 @@ def run_job_on_hamilton(
             raise RuntimeError(f"Could not parse job id from: {out!r}")
         slurm_id = m.group(1)
         job.hamilton_slurm_id = slurm_id
-        log(f"Queued on Hamilton as Slurm job {slurm_id}")
+        log(f"Queued on Hamilton as Slurm job {slurm_id}" + (" (array)" if use_array else ""))
         job.progress = 0.05
 
         from noble_loop.api.jobs import JobCancelled
@@ -446,86 +535,33 @@ def run_job_on_hamilton(
                 _exec(client, f"scancel {slurm_id}", timeout=30)
                 raise JobCancelled(f"Cancelled Hamilton job {slurm_id}")
 
-            code, out, err = _exec(
-                client,
-                f"sacct -j {slurm_id} -n -X -o State --parsable2 | head -1",
-                timeout=30,
-            )
-            state = (out or "").strip().split()[0] if out.strip() else ""
-            detail = ""
-            if not state or state in {"PENDING", "CONFIGURING", "RUNNING"}:
-                _c, qout, _ = _exec(
-                    client,
-                    f"squeue -j {slurm_id} -h -o '%T|%R|%N|%M|%C'",
-                    timeout=30,
-                )
-                if qout.strip():
-                    parts = qout.strip().split("|")
-                    state = parts[0] or state or "UNKNOWN"
-                    reason = parts[1] if len(parts) > 1 else ""
-                    node = parts[2] if len(parts) > 2 else ""
-                    elapsed = parts[3] if len(parts) > 3 else ""
-                    cores = parts[4] if len(parts) > 4 else ""
-                    bits = [p for p in (reason, f"node={node}" if node else "", f"elapsed={elapsed}" if elapsed else "", f"cpus={cores}" if cores else "") if p]
-                    detail = " · ".join(bits)
-                elif not state:
-                    state = "UNKNOWN"
+            if use_array:
+                state, detail, done_frac = _array_progress(client, slurm_id, n_tasks)
+            else:
+                state, detail = _single_job_state(client, slurm_id)
+                done_frac = None
 
             state_msg = f"Slurm {slurm_id}: {state}" + (f" ({detail})" if detail else "")
             if state_msg != last_state:
                 emit_new(state_msg)
                 last_state = state_msg
-            elif state == "RUNNING":
-                # Keep a heartbeat so the UI doesn't look frozen
-                emit_new(f"Slurm {slurm_id}: still RUNNING" + (f" ({detail})" if detail else ""))
+            elif "RUNNING" in state or state == "MIXED":
+                emit_new(f"Slurm {slurm_id}: still active" + (f" ({detail})" if detail else ""))
 
             if state in {"PENDING", "CONFIGURING"}:
                 job.progress = min(0.15, job.progress + 0.01)
-            elif state in {"RUNNING", "COMPLETING"}:
-                # Prefer real remote progress; otherwise creep slowly toward 85%.
+            elif state not in terminal:
                 job.progress = max(job.progress, 0.2)
-                # Stream new remote stdout / progress lines into the UI diagnostics
-                _c, pout, _ = _exec(
+                _stream_remote_progress(
                     client,
-                    f"cd {REMOTE_ROOT} && "
-                    f"(tail -n 40 npl-ui-{slurm_id}.out 2>/dev/null; "
-                    f"echo '---'; "
-                    f"tail -n 40 {remote_job_dir}/progress.log 2>/dev/null; "
-                    f"echo '---'; "
-                    f"cat {remote_job_dir}/status.json 2>/dev/null)",
-                    timeout=30,
+                    remote_job_dir,
+                    slurm_id,
+                    job,
+                    emit_new,
+                    use_array=use_array,
                 )
-                remote_frac: float | None = None
-                for raw in (pout or "").splitlines():
-                    raw = raw.strip()
-                    if not raw or raw == "---":
-                        continue
-                    if raw.startswith("{") and "state" in raw:
-                        try:
-                            st = json.loads(raw)
-                        except json.JSONDecodeError:
-                            emit_new(f"remote status: {raw[:180]}", source="hamilton")
-                            continue
-                        if "progress" in st:
-                            try:
-                                remote_frac = float(st["progress"])
-                            except (TypeError, ValueError):
-                                pass
-                        msg = st.get("message")
-                        if msg:
-                            emit_new(str(msg), source=str(st.get("source") or "optimisation"))
-                        else:
-                            emit_new(f"remote status: {raw[:180]}", source="hamilton")
-                        continue
-                    # progress.log TSV: severity\tsource\ttext
-                    parts = raw.split("\t", 2)
-                    if len(parts) == 3 and parts[0] in {"info", "warning", "error"}:
-                        _sev, src, text = parts
-                        emit_new(text, source=src or "slurm")
-                    else:
-                        emit_new(raw, source="slurm")
-                if remote_frac is not None:
-                    job.progress = max(job.progress, min(0.99, remote_frac))
+                if done_frac is not None:
+                    job.progress = max(job.progress, min(0.95, 0.15 + 0.8 * done_frac))
                 else:
                     job.progress = min(0.85, job.progress + 0.02)
 
@@ -536,15 +572,27 @@ def run_job_on_hamilton(
         if state in {"CANCELLED", "PREEMPTED"} or job.is_cancel_requested():
             raise JobCancelled(f"Hamilton job {slurm_id} {state}")
         if state != "COMPLETED":
-            # Pull error logs if any
             _pull_job_logs(client, remote_job_dir, slurm_id, repo_root, log)
             raise RuntimeError(f"Hamilton job {slurm_id} ended with state {state}")
+
+        if use_array:
+            log("Merging array shards on Hamilton...")
+            code, mout, merr = _exec(
+                client,
+                f"cd {REMOTE_ROOT} && module load python/3.12.6 >/dev/null 2>&1; "
+                f"export PYTHONPATH={REMOTE_ROOT}/src:${{PYTHONPATH:-}}; "
+                f"python deploy/hamilton/merge_opt_shards.py {remote_job_dir}",
+                timeout=300,
+            )
+            if code != 0:
+                _pull_job_logs(client, remote_job_dir, slurm_id, repo_root, log)
+                raise RuntimeError(f"merge_opt_shards failed ({code}): {merr or mout}")
+            emit_new((mout or "").strip()[-500:] or "merge complete")
 
         log("Fetching results from Hamilton...")
         sftp = client.open_sftp()
         fetched = 0
         try:
-            # Download result.json
             remote_result = posixpath.join(remote_job_dir, "result.json")
             local_job_dir = repo_root / "results" / "hamilton_jobs" / job_token
             local_job_dir.mkdir(parents=True, exist_ok=True)
@@ -557,7 +605,6 @@ def run_job_on_hamilton(
 
             result = json.loads((local_job_dir / "result.json").read_text(encoding="utf-8"))
 
-            # Map remote artifact dirs/files back to requested local paths
             for local_path in local_artifacts:
                 local_path = Path(local_path)
                 rel = local_path
@@ -585,9 +632,188 @@ def run_job_on_hamilton(
         job.progress = 0.98
         result["hamilton_slurm_id"] = slurm_id
         result["hamilton_job_dir"] = remote_job_dir
+        if use_array:
+            result["array_tasks"] = n_tasks
+            result["array_throttle"] = array_throttle
         return result
     finally:
         client.close()
+
+
+def _single_job_state(client: paramiko.SSHClient, slurm_id: str) -> tuple[str, str]:
+    code, out, err = _exec(
+        client,
+        f"sacct -j {slurm_id} -n -X -o State --parsable2 | head -1",
+        timeout=30,
+    )
+    del code, err
+    state = (out or "").strip().split()[0] if out.strip() else ""
+    detail = ""
+    if not state or state in {"PENDING", "CONFIGURING", "RUNNING"}:
+        _c, qout, _ = _exec(
+            client,
+            f"squeue -j {slurm_id} -h -o '%T|%R|%N|%M|%C'",
+            timeout=30,
+        )
+        if qout.strip():
+            parts = qout.strip().split("|")
+            state = parts[0] or state or "UNKNOWN"
+            reason = parts[1] if len(parts) > 1 else ""
+            node = parts[2] if len(parts) > 2 else ""
+            elapsed = parts[3] if len(parts) > 3 else ""
+            cores = parts[4] if len(parts) > 4 else ""
+            bits = [
+                p
+                for p in (
+                    reason,
+                    f"node={node}" if node else "",
+                    f"elapsed={elapsed}" if elapsed else "",
+                    f"cpus={cores}" if cores else "",
+                )
+                if p
+            ]
+            detail = " · ".join(bits)
+        elif not state:
+            state = "UNKNOWN"
+    return state, detail
+
+
+def _array_progress(
+    client: paramiko.SSHClient, slurm_id: str, n_tasks: int
+) -> tuple[str, str, float | None]:
+    """Aggregate array task states. Returns (state, detail, done_frac)."""
+    _c, qout, _ = _exec(
+        client,
+        f"squeue -j {slurm_id} -h -o '%T' 2>/dev/null | sort | uniq -c",
+        timeout=30,
+    )
+    pending = running = 0
+    if qout.strip():
+        for line in qout.splitlines():
+            parts = line.strip().split()
+            if len(parts) < 2:
+                continue
+            try:
+                cnt = int(parts[0])
+            except ValueError:
+                continue
+            st = parts[1].upper()
+            if st in {"PENDING", "CONFIGURING"}:
+                pending += cnt
+            elif st in {"RUNNING", "COMPLETING"}:
+                running += cnt
+
+    _c, aout, _ = _exec(
+        client,
+        f"sacct -j {slurm_id} -n -X -o State --parsable2 2>/dev/null | sort | uniq -c",
+        timeout=30,
+    )
+    completed = failed = cancelled = 0
+    for line in (aout or "").splitlines():
+        parts = line.strip().split()
+        if len(parts) < 2:
+            continue
+        try:
+            cnt = int(parts[0])
+        except ValueError:
+            continue
+        st = parts[1].upper().split("+")[0]
+        if st == "COMPLETED":
+            completed += cnt
+        elif st in {"FAILED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY", "BOOT_FAIL"}:
+            failed += cnt
+        elif st in {"CANCELLED", "PREEMPTED"}:
+            cancelled += cnt
+
+    # sacct may count the array job itself + tasks; clamp to n_tasks
+    completed = min(completed, n_tasks)
+    failed = min(failed, n_tasks)
+    cancelled = min(cancelled, n_tasks)
+    done = completed + failed + cancelled
+    done_frac = done / max(1, n_tasks)
+
+    detail = (
+        f"done={completed}/{n_tasks} running={running} pending={pending}"
+        + (f" failed={failed}" if failed else "")
+        + (f" cancelled={cancelled}" if cancelled else "")
+    )
+
+    if cancelled and done >= n_tasks:
+        return "CANCELLED", detail, done_frac
+    if failed and done >= n_tasks:
+        return "FAILED", detail, done_frac
+    if completed >= n_tasks and running == 0 and pending == 0:
+        return "COMPLETED", detail, 1.0
+    if running or completed or failed:
+        return "MIXED", detail, done_frac
+    if pending:
+        return "PENDING", detail, done_frac
+    if done >= n_tasks:
+        return "COMPLETED" if failed == 0 else "FAILED", detail, 1.0
+    return "UNKNOWN", detail, done_frac
+
+
+def _stream_remote_progress(
+    client: paramiko.SSHClient,
+    remote_job_dir: str,
+    slurm_id: str,
+    job: JobRecord,
+    emit_new: Callable[..., None],
+    *,
+    use_array: bool,
+) -> None:
+    if use_array:
+        cmd = (
+            f"cd {REMOTE_ROOT} && "
+            f"(tail -n 30 {remote_job_dir}/progress.log 2>/dev/null; "
+            f"echo '---'; "
+            f"ls {remote_job_dir}/shards/status_*.json 2>/dev/null | wc -l; "
+            f"echo '---'; "
+            f"tail -n 5 {remote_job_dir}/shards/status_*.json 2>/dev/null | head -c 4000)"
+        )
+    else:
+        cmd = (
+            f"cd {REMOTE_ROOT} && "
+            f"(tail -n 40 npl-ui-{slurm_id}.out 2>/dev/null; "
+            f"echo '---'; "
+            f"tail -n 40 {remote_job_dir}/progress.log 2>/dev/null; "
+            f"echo '---'; "
+            f"cat {remote_job_dir}/status.json 2>/dev/null)"
+        )
+    _c, pout, _ = _exec(client, cmd, timeout=30)
+    remote_frac: float | None = None
+    for raw in (pout or "").splitlines():
+        raw = raw.strip()
+        if not raw or raw == "---":
+            continue
+        if raw.isdigit():
+            emit_new(f"array shard status files: {raw}", source="hamilton")
+            continue
+        if raw.startswith("{") and "state" in raw:
+            try:
+                st = json.loads(raw)
+            except json.JSONDecodeError:
+                emit_new(f"remote status: {raw[:180]}", source="hamilton")
+                continue
+            if "progress" in st:
+                try:
+                    remote_frac = float(st["progress"])
+                except (TypeError, ValueError):
+                    pass
+            msg = st.get("message")
+            if msg:
+                emit_new(str(msg), source=str(st.get("source") or "optimisation"))
+            else:
+                emit_new(f"remote status: {raw[:180]}", source="hamilton")
+            continue
+        parts = raw.split("\t", 2)
+        if len(parts) == 3 and parts[0] in {"info", "warning", "error"}:
+            _sev, src, text = parts
+            emit_new(text, source=src or "slurm")
+        else:
+            emit_new(raw, source="slurm")
+    if remote_frac is not None:
+        job.progress = max(job.progress, min(0.99, remote_frac))
 
 
 def _pull_job_logs(

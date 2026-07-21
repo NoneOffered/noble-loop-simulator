@@ -291,12 +291,18 @@ def evaluate_pending_samples(
     progress: Any = None,
     cancel_check: Any = None,
     job_id: str | None = None,
+    shard: tuple[int, int] | None = None,
+    persist: bool = True,
 ) -> OptimisationStudy:
     """Evaluate PENDING samples (skip cache hits and invalid).
 
     Local runs use a process pool sized like sweeps (all CPUs by default, or
     ``n_workers`` / the toolbar Workers value). Custom ``evaluator`` instances
     stay sequential (they may not pickle).
+
+    ``shard=(task_id, n_shards)`` evaluates ``pending[task_id::n_shards]`` only
+    (for Slurm job arrays). Set ``persist=False`` when array workers write shard
+    files so they do not race on ``study.json``.
     """
     from concurrent.futures import ProcessPoolExecutor, as_completed
 
@@ -307,17 +313,22 @@ def evaluate_pending_samples(
     # Constraint edits do not change input hashes — refresh status/margins first.
     reclassify_samples(study, repo_root=repo_root)
 
-    cache = ResultCache(study_dir(study.study_id, repo_root))
     pending = [
         s
         for s in study.samples
         if s.status == FeasibilityClass.PENDING and not s.excluded and not s.cached
     ]
+    if shard is not None:
+        task_id, n_shards = int(shard[0]), max(1, int(shard[1]))
+        pending = pending[task_id::n_shards]
     n = len(pending)
     if n == 0:
-        study.touch()
-        save_study(study, repo_root)
+        if persist:
+            study.touch()
+            save_study(study, repo_root)
         return study
+
+    cache = ResultCache(study_dir(study.study_id, repo_root))
 
     def _apply_result(case: SampleCase, outputs: dict[str, Any] | None, error: str | None) -> None:
         if error or outputs is None:
@@ -341,7 +352,8 @@ def evaluate_pending_samples(
             case.outputs["converged"] = 1.0 if outputs["converged"] else 0.0
         case.finished_at = datetime.now(timezone.utc).isoformat()
         case.job_id = job_id
-        cache.put(case.input_hash, case.model_dump(mode="json"))
+        if persist:
+            cache.put(case.input_hash, case.model_dump(mode="json"))
 
     def _progress_line(done: int, total: int, case: SampleCase, *, workers: int | None = None) -> str:
         spark = case.decision.get("spark_timing_deg_aTDC")
@@ -458,7 +470,8 @@ def evaluate_pending_samples(
     by_id = {s.case_id: s for s in pending}
     study.samples = [by_id.get(s.case_id, s) for s in study.samples]
     study.touch()
-    save_study(study, repo_root)
+    if persist:
+        save_study(study, repo_root)
     return study
 
 
@@ -481,12 +494,15 @@ def optimise_map(
     confirm: bool = True,
     n_workers: int | None = None,
     progress: Any = None,
+    shard: tuple[int, int] | None = None,
+    persist: bool = True,
 ) -> OptimisationStudy:
     """Per-cell surrogate optimisation + optional full-model confirmation.
 
     Surrogate search is sequential (cheap). Full-model confirms run in a
     process pool sized like sweeps (``n_workers`` / Slurm ``-c``).
     ``progress`` may be ``(frac, msg)`` or ``(frac, msg, source)``.
+    ``shard=(task_id, n_shards)`` handles only ``ops[task_id::n_shards]``.
     """
     from concurrent.futures import ProcessPoolExecutor, as_completed
 
@@ -504,6 +520,9 @@ def optimise_map(
 
     study = fit_surrogates(study)
     ops = operating_points(study)
+    if shard is not None:
+        task_id, n_shards = int(shard[0]), max(1, int(shard[1]))
+        ops = ops[task_id::n_shards]
     cells: list[MapCell] = []
     runs = []
     ev = evaluator or (MockEngineEvaluator() if use_mock else RealEngineEvaluator())
@@ -610,8 +629,9 @@ def optimise_map(
                         line = f"{line} | {err}"
                     _emit(0.15 + 0.84 * done / n_c, line, wtag)
 
+    # Array workers keep shard-only cells so merge can combine without races.
     study.map_cells = cells
-    study.optimisation_runs = runs
+    study.optimisation_runs = runs if shard is None else (list(study.optimisation_runs or []) + runs)
     pareto: list[dict[str, Any]] = []
     for run in runs:
         best = run.best or {}
@@ -623,14 +643,16 @@ def optimise_map(
                     "load_value": run.settings.get("load_value"),
                 }
             )
-    study.pareto_front = pareto
-    study.stage = StudyStage.MAP_REVIEW if not confirm else StudyStage.CONFIRMATION
-    study.status = (
-        StudyStatus.COMPLETE
-        if confirm and confirmation_coverage(study)["confirmed"] == len(cells)
-        else StudyStatus.OPTIMISING
-    )
-    save_study(study, repo_root)
+    if shard is None:
+        study.pareto_front = pareto
+        study.stage = StudyStage.MAP_REVIEW if not confirm else StudyStage.CONFIRMATION
+        study.status = (
+            StudyStatus.COMPLETE
+            if confirm and confirmation_coverage(study)["confirmed"] == len(cells)
+            else StudyStatus.OPTIMISING
+        )
+    if persist:
+        save_study(study, repo_root)
     _emit(1.0, f"Map optimisation finished: {len(cells)} cells")
     return study
 
@@ -683,6 +705,8 @@ def confirm_smoothed_maps(
     repo_root: Path | None = None,
     n_workers: int | None = None,
     progress: Any = None,
+    shard: tuple[int, int] | None = None,
+    persist: bool = True,
 ) -> OptimisationStudy:
     """Re-run full model on smoothed decisions; reject constraint violators."""
     from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -704,6 +728,9 @@ def confirm_smoothed_maps(
         "eta_brake_thermal",
     )
     cells = list(study.map_cells)
+    if shard is not None:
+        task_id, n_shards = int(shard[0]), max(1, int(shard[1]))
+        cells = cells[task_id::n_shards]
     jobs: list[tuple[Any, ...]] = []
     for i, cell in enumerate(cells):
         decision = cell.decision_smoothed or cell.decision_raw
@@ -753,8 +780,10 @@ def confirm_smoothed_maps(
 
     if not jobs:
         study.map_cells = cells
-        study.stage = StudyStage.CONFIRMATION
-        save_study(study, repo_root)
+        if shard is None:
+            study.stage = StudyStage.CONFIRMATION
+        if persist:
+            save_study(study, repo_root)
         return study
 
     workers = effective_sweep_workers(len(jobs), n_workers)
@@ -789,8 +818,10 @@ def confirm_smoothed_maps(
                 )
 
     study.map_cells = cells
-    study.stage = StudyStage.CONFIRMATION
-    save_study(study, repo_root)
+    if shard is None:
+        study.stage = StudyStage.CONFIRMATION
+    if persist:
+        save_study(study, repo_root)
     _emit(1.0, "Smooth confirmation finished")
     return study
 

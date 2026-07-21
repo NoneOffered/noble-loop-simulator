@@ -28,9 +28,13 @@ def set_executor(name: str) -> ExecutorName:
 # Soft cap for UI / API-requested worker counts.
 # Hamilton8 standard nodes: 128 CPU cores, ~246 GB RAM available to users.
 MAX_SWEEP_WORKERS = 128
-# Prefer bites that can start on ``shared``; full-node grabs often sit PENDING.
-DEFAULT_HAMILTON_PARALLEL = 32
-STARTABLE_HAMILTON_PARALLEL = 64
+# Soft / startable parallel width for *single-allocation* multi-core jobs
+# (sweeps). Optimisation uses 1-core job arrays instead — see
+# ``resolve_array_throttle``.
+DEFAULT_HAMILTON_PARALLEL = 16
+STARTABLE_HAMILTON_PARALLEL = 16
+# Concurrent 1-core array tasks when idle probe is unavailable.
+DEFAULT_ARRAY_THROTTLE = 32
 # Leave headroom under the ~246 GB node limit when requesting --mem.
 HAMILTON_MEM_CEILING_GB = 240
 
@@ -42,30 +46,63 @@ def hamilton_mem_for_cpus(cpus: int, *, per_cpu_gb: int = 2, floor_gb: int = 16)
     return f"{gb}G"
 
 
+def resolve_array_throttle(
+    n_tasks: int,
+    *,
+    idle_cpus: int | None = None,
+    user_max: int | None = None,
+    hard_cap: int = MAX_SWEEP_WORKERS,
+    default_throttle: int = DEFAULT_ARRAY_THROTTLE,
+) -> tuple[int, str]:
+    """Max concurrent 1-core array tasks across the partition.
+
+    Tasks may land on any free node; throttle is limited by partition-wide
+    idle cores (and optional Workers ceiling), not by a single node's size.
+    """
+    n = max(1, int(n_tasks))
+    ceiling = min(hard_cap, n)
+    if user_max is not None and int(user_max) > 0:
+        ceiling = min(ceiling, max(1, int(user_max)))
+    if idle_cpus is not None and idle_cpus >= 0:
+        # Small headroom: sinfo idle races with other users.
+        usable = max(1, int(idle_cpus) - max(2, int(0.05 * int(idle_cpus))))
+        throttle = max(1, min(ceiling, usable))
+        return (
+            throttle,
+            f"array throttle {throttle}/{n} "
+            f"(partition idle~{idle_cpus}, ceiling {ceiling})",
+        )
+    throttle = max(1, min(ceiling, default_throttle))
+    return (
+        throttle,
+        f"array throttle {throttle}/{n} (no idle probe; default {default_throttle})",
+    )
+
+
 def hamilton_defaults_for_kind(kind: str, n_points: int | None = None) -> dict:
     """Slurm resource defaults by job kind.
 
-    Defaults prefer a modest parallel width so jobs fit ``shared`` queue gaps.
-    Pending cases beyond that still run — they queue inside the process pool.
+    Optimisation kinds use 1-core array tasks (mem per task); sweeps still use
+    a modest multi-core allocation with an in-process pool.
     """
     if kind == "single":
         return {"cpus": 2, "mem": "8G", "time_limit": "1:0:0", "partition": "shared"}
     pts = max(1, int(n_points or 8))
-    soft = DEFAULT_HAMILTON_PARALLEL
-    if kind in ("optimisation_sampling", "optimisation_batch"):
-        cpus = min(soft, max(4, pts))
-        return {
-            "cpus": cpus,
-            "mem": hamilton_mem_for_cpus(cpus, floor_gb=32),
-            "time_limit": "24:0:0",
-            "partition": "shared",
-        }
     if kind in (
+        "optimisation_sampling",
+        "optimisation_batch",
         "optimisation_map",
         "optimisation_confirm",
         "optimisation_smooth_confirm",
-        "optimisation_robustness",
     ):
+        return {
+            "cpus": 1,
+            "mem": "8G",
+            "time_limit": "12:0:0" if "map" in kind or "confirm" in kind else "24:0:0",
+            "partition": "shared",
+        }
+    if kind == "optimisation_robustness":
+        soft = DEFAULT_HAMILTON_PARALLEL
         cpus = min(soft, max(2, pts))
         return {
             "cpus": cpus,
@@ -73,6 +110,7 @@ def hamilton_defaults_for_kind(kind: str, n_points: int | None = None) -> dict:
             "time_limit": "12:0:0",
             "partition": "shared",
         }
+    soft = DEFAULT_HAMILTON_PARALLEL
     cpus = min(soft, max(4, pts))
     return {
         "cpus": cpus,

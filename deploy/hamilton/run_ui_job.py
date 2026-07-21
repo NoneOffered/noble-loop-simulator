@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Run a CAE UI job payload on Hamilton (invoked by Slurm)."""
+"""Run a CAE UI job payload on Hamilton (invoked by Slurm).
+
+Supports Slurm job arrays for optimisation: each task handles a shard of
+cases/cells (any node, 1 core) and writes ``shards/<task_id>.json``.
+"""
 
 from __future__ import annotations
 
@@ -24,15 +28,23 @@ def main() -> int:
     status_path = job_dir / "status.json"
     result_path = job_dir / "result.json"
 
+    array_task = os.environ.get("SLURM_ARRAY_TASK_ID")
+    array_count = os.environ.get("SLURM_ARRAY_TASK_COUNT")
+
     def write_status(state: str, **extra: object) -> None:
-        status_path.write_text(
+        path = status_path
+        if array_task is not None:
+            shard_dir = job_dir / "shards"
+            shard_dir.mkdir(parents=True, exist_ok=True)
+            path = shard_dir / f"status_{array_task}.json"
+        path.write_text(
             json.dumps({"state": state, **extra}, indent=2),
             encoding="utf-8",
         )
 
     try:
         payload = json.loads(payload_path.read_text(encoding="utf-8"))
-        write_status("running", kind=payload.get("kind"))
+        write_status("running", kind=payload.get("kind"), array_task=array_task)
 
         from noble_loop.api.jobs import JobRecord, run_single_point_job, run_sweep_job
         from noble_loop.config import SimulatorConfig
@@ -42,6 +54,7 @@ def main() -> int:
 
         progress_log = job_dir / "progress.log"
         _orig_log = job.log
+        source_tag = f"worker-{array_task}" if array_task is not None else "hamilton-worker"
 
         def _log_and_file(text: str, *, severity: str = "info", source: str = "solver") -> None:
             _orig_log(text, severity=severity, source=source)
@@ -49,10 +62,21 @@ def main() -> int:
                 fh.write(f"{severity}\t{source}\t{text}\n")
 
         job.log = _log_and_file  # type: ignore[method-assign]
-        job.log(f"UI job starting kind={kind}", source="hamilton-worker")
+        job.log(
+            f"UI job starting kind={kind}"
+            + (f" array={array_task}/{array_count}" if array_task is not None else ""),
+            source=source_tag,
+        )
 
         if kind.startswith("optimisation_"):
-            result = _run_optimisation(job, payload, write_status=write_status)
+            result = _run_optimisation(
+                job,
+                payload,
+                write_status=write_status,
+                job_dir=job_dir,
+                array_task=int(array_task) if array_task is not None else None,
+                array_count=int(array_count) if array_count is not None else None,
+            )
         elif kind == "single":
             cfg = SimulatorConfig.model_validate(payload["config"])
             out_dir = Path(payload["out_dir"])
@@ -85,44 +109,67 @@ def main() -> int:
                 out_csv=out_csv,
             )
 
-        result_path.write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
-        write_status("complete", kind=kind)
+        if array_task is None:
+            result_path.write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
+            write_status("complete", kind=kind)
+        else:
+            write_status("complete", kind=kind, array_task=array_task)
         print("UI_JOB_COMPLETE", flush=True)
         return 0
     except Exception as exc:  # noqa: BLE001
-        write_status("failed", error=str(exc))
-        (job_dir / "error.txt").write_text(
+        write_status("failed", error=str(exc), array_task=array_task)
+        err_name = f"error_{array_task}.txt" if array_task is not None else "error.txt"
+        (job_dir / err_name).write_text(
             f"{exc}\n\n{traceback.format_exc()}", encoding="utf-8"
         )
         print(f"UI_JOB_FAILED: {exc}", file=sys.stderr, flush=True)
         return 1
 
 
-def _run_optimisation(job, payload: dict, *, write_status) -> dict:
+def _run_optimisation(
+    job,
+    payload: dict,
+    *,
+    write_status,
+    job_dir: Path,
+    array_task: int | None,
+    array_count: int | None,
+) -> dict:
     """Optimisation sampling / map confirm / smooth-confirm on the cluster."""
     from noble_loop.config import SimulatorConfig
     from noble_loop.optimisation import service as opt_service
     from noble_loop.optimisation.confirmation import confirmation_coverage
+    from noble_loop.optimisation.schema import FeasibilityClass
 
     kind = str(payload["kind"])
     study_id = str(payload["study_id"])
     study = opt_service.load_study(study_id, ROOT)
     cfg = SimulatorConfig.model_validate(payload.get("config") or study.baseline_config)
     use_mock = bool(payload.get("use_mock", False))
-    n_workers = int(
+    n_workers = 1 if array_task is not None else int(
         payload.get("n_workers") or os.environ.get("SLURM_CPUS_PER_TASK") or 1
     )
+    if array_count is None and payload.get("n_array_tasks") is not None:
+        try:
+            array_count = int(payload["n_array_tasks"])
+        except (TypeError, ValueError):
+            array_count = None
+    shard = None
+    if array_task is not None and array_count is not None and array_count > 0:
+        shard = (array_task, array_count)
+    source_tag = f"worker-{array_task}" if array_task is not None else "optimisation"
 
     def progress(frac: float, msg: str, source: str = "optimisation") -> None:
         job.progress = min(0.99, float(frac))
-        job.log(msg, source=source)
+        job.log(msg, source=source if source != "optimisation" else source_tag)
         try:
             write_status(
                 "running",
                 kind=kind,
                 progress=job.progress,
                 message=msg,
-                source=source,
+                source=source_tag,
+                array_task=array_task,
             )
         except OSError:
             pass
@@ -132,8 +179,17 @@ def _run_optimisation(job, payload: dict, *, write_status) -> dict:
             study = opt_service.prepare_sampling(study, cfg=cfg, repo_root=ROOT)
             job.log(
                 f"Prepared sample plan: {len(study.samples)} cases",
-                source="optimisation",
+                source=source_tag,
             )
+        pending_ids = [
+            s.case_id
+            for s in study.samples
+            if s.status == FeasibilityClass.PENDING and not s.excluded and not s.cached
+        ]
+        mine_ids = pending_ids
+        if shard is not None:
+            task_id, n_shards = shard
+            mine_ids = pending_ids[task_id::n_shards]
         study = opt_service.evaluate_pending_samples(
             study,
             cfg=cfg,
@@ -144,7 +200,23 @@ def _run_optimisation(job, payload: dict, *, write_status) -> dict:
             repo_root=ROOT,
             progress=progress,
             job_id=job.id,
+            shard=shard,
+            persist=array_task is None,
         )
+        if array_task is not None:
+            by_id = {s.case_id: s for s in study.samples}
+            shard_samples = [
+                by_id[cid].model_dump(mode="json")
+                for cid in mine_ids
+                if cid in by_id
+            ]
+            _write_shard(job_dir, array_task, {"samples": shard_samples, "map_cells": []})
+            return {
+                "study_id": study.study_id,
+                "shard": array_task,
+                "n_samples": len(shard_samples),
+                "executor": "hamilton",
+            }
         return {
             "study_id": study.study_id,
             "completed": study.n_completed_samples,
@@ -159,8 +231,10 @@ def _run_optimisation(job, payload: dict, *, write_status) -> dict:
         confirm = bool(payload.get("confirm", True))
         n_cells = len(opt_service.operating_points(study))
         job.log(
-            f"Map optimisation confirm={confirm} cells≈{n_cells} workers={n_workers}",
-            source="optimisation",
+            f"Map optimisation confirm={confirm} cells≈{n_cells} "
+            f"workers={n_workers}"
+            + (f" shard={array_task}/{array_count}" if shard else ""),
+            source=source_tag,
         )
         study = opt_service.optimise_map(
             study,
@@ -170,7 +244,18 @@ def _run_optimisation(job, payload: dict, *, write_status) -> dict:
             n_workers=n_workers,
             repo_root=ROOT,
             progress=progress,
+            shard=shard,
+            persist=array_task is None,
         )
+        if array_task is not None:
+            shard_cells = [c.model_dump(mode="json") for c in study.map_cells]
+            _write_shard(job_dir, array_task, {"samples": [], "map_cells": shard_cells})
+            return {
+                "study_id": study.study_id,
+                "shard": array_task,
+                "n_cells": len(shard_cells),
+                "executor": "hamilton",
+            }
         cov = confirmation_coverage(study)
         return {
             "study_id": study.study_id,
@@ -184,7 +269,7 @@ def _run_optimisation(job, payload: dict, *, write_status) -> dict:
     if kind == "optimisation_smooth_confirm":
         job.log(
             f"Confirming smoothed maps… workers={n_workers}",
-            source="optimisation",
+            source=source_tag,
         )
         study = opt_service.confirm_smoothed_maps(
             study,
@@ -193,7 +278,18 @@ def _run_optimisation(job, payload: dict, *, write_status) -> dict:
             n_workers=n_workers,
             repo_root=ROOT,
             progress=progress,
+            shard=shard,
+            persist=array_task is None,
         )
+        if array_task is not None:
+            shard_cells = [c.model_dump(mode="json") for c in study.map_cells]
+            _write_shard(job_dir, array_task, {"samples": [], "map_cells": shard_cells})
+            return {
+                "study_id": study.study_id,
+                "shard": array_task,
+                "n_cells": len(shard_cells),
+                "executor": "hamilton",
+            }
         return {
             "study_id": study.study_id,
             "confirmation": confirmation_coverage(study),
@@ -203,7 +299,7 @@ def _run_optimisation(job, payload: dict, *, write_status) -> dict:
 
     if kind == "optimisation_robustness":
         n_samples = int(payload.get("n_samples") or 24)
-        job.log(f"Robustness n_samples={n_samples}", source="optimisation")
+        job.log(f"Robustness n_samples={n_samples}", source=source_tag)
         study = opt_service.run_study_robustness(
             study,
             cfg=cfg,
@@ -218,6 +314,13 @@ def _run_optimisation(job, payload: dict, *, write_status) -> dict:
         }
 
     raise ValueError(f"Unknown optimisation kind: {kind}")
+
+
+def _write_shard(job_dir: Path, task_id: int, payload: dict) -> None:
+    shard_dir = job_dir / "shards"
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    path = shard_dir / f"{int(task_id):05d}.json"
+    path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
 
 
 if __name__ == "__main__":

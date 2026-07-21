@@ -65,7 +65,7 @@ const STAGES = [
     label: '5. Sampling',
     title: 'Sampling & simulations',
       summary:
-      'Build a set of decision samples and run the engine at each. With HPC=hamilton, Slurm jobs take available shared-node capacity (remaining cases queue in-pool). With Local, they use a process pool on this machine. Leave synthetic off for real physics.',
+      'Build a set of decision samples and run the engine at each. With HPC=hamilton, each case is a 1-core Slurm array task (any free node; concurrency from partition idle / Workers). With Local, they use a process pool on this machine. Leave synthetic off for real physics.',
     doNext: 'Prepare the sample plan, then Submit simulations. When enough cases finish, continue to surrogates.',
     next: 'surrogate',
   },
@@ -83,7 +83,7 @@ const STAGES = [
     label: '7. Optimise',
     title: 'Map optimisation',
     summary:
-      'At each map cell, search the decision space on the surrogates, then re-run the full engine on the best candidate to confirm feasibility. Confirmation uses the same Hamilton flexible-capacity model as sampling.',
+      'At each map cell, search the decision space on the surrogates, then re-run the full engine on the best candidate to confirm feasibility. Confirmation uses the same Hamilton 1-core job-array model as sampling.',
     doNext: 'Run map optimisation + confirmation. When it finishes you will move to map review.',
     next: 'map_review',
   },
@@ -1244,7 +1244,7 @@ export function OptimisationTab() {
                   <li>
                     Submit simulations — runs pending cases
                     {executor === 'hamilton'
-                      ? ' on Hamilton (takes available shared-node capacity; remaining cases queue in the pool)'
+                      ? ' on Hamilton (1-core Slurm array tasks on any free nodes; Workers caps concurrency)'
                       : ' in parallel on this machine (uses available CPUs up to the Workers maximum)'}
                     .
                   </li>
@@ -1547,7 +1547,7 @@ export function OptimisationTab() {
                 <p className="npl-opt__hint" style={{ fontSize: '0.85rem', color: 'var(--npl-muted)' }}>
                   Surrogate search is cheap; full-model confirmation of each map cell runs in parallel
                   {executor === 'hamilton'
-                    ? ' on Hamilton (same flexible capacity model as sampling — uses free shared-node cores).'
+                    ? ' on Hamilton (same 1-core job-array model as sampling — any free nodes).'
                     : ' locally (uses available CPUs up to the Workers maximum).'}{' '}
                   Watch per-worker lines under Diagnostics → Messages.
                 </p>
