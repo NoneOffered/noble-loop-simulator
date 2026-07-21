@@ -94,20 +94,12 @@ def hamilton_defaults_for_kind(kind: str, n_points: int | None = None) -> dict:
         "optimisation_map",
         "optimisation_confirm",
         "optimisation_smooth_confirm",
+        "optimisation_robustness",
     ):
         return {
             "cpus": 1,
             "mem": "8G",
-            "time_limit": "12:0:0" if "map" in kind or "confirm" in kind else "24:0:0",
-            "partition": "shared",
-        }
-    if kind == "optimisation_robustness":
-        soft = DEFAULT_HAMILTON_PARALLEL
-        cpus = min(soft, max(2, pts))
-        return {
-            "cpus": cpus,
-            "mem": hamilton_mem_for_cpus(cpus, floor_gb=32),
-            "time_limit": "12:0:0",
+            "time_limit": "12:0:0" if ("map" in kind or "confirm" in kind or "robust" in kind) else "24:0:0",
             "partition": "shared",
         }
     soft = DEFAULT_HAMILTON_PARALLEL

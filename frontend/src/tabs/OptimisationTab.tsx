@@ -16,11 +16,15 @@ import {
 import { api, type JobRecord } from '../api/client';
 import { useAppStore } from '../store/appStore';
 import { PlotContainer } from '../components/PlotContainer';
+import { PlotPicker } from '../components/PlotPicker';
 import { jobEtaLabel } from '../lib/jobEta';
 import {
   OPT_MAP_QUANTITIES,
+  buildOptimisedMapQuantities,
+  buildSamplingMapQuantities,
   limitingConstraintMap,
   optimisationHeatmap,
+  samplesAsMapCells,
 } from '../charts/optimisationMaps';
 
 const STAGES = [
@@ -56,7 +60,7 @@ const STAGES = [
     label: '4. Constraints',
     title: 'Engineering constraints',
     summary:
-      'Hard (and advisory) limits such as peak pressure, knock integral, and convergence. Infeasible cases are excluded from the surrogate fit. Editing limits reclassifies completed samples immediately (no engine re-run); use Clear run cache only if you need new simulations.',
+      'Hard (and advisory) limits such as peak pressure, knock integral, and convergence. Infeasible cases are excluded from the surrogate fit. Editing limits reclassifies completed samples immediately (no engine re-run). Use Clear run cache to discard the sample plan if you need a fresh Prepare + Submit.',
     doNext: 'Enable the limits you need, edit values (commit on blur), then continue to sampling.',
     next: 'sampling',
   },
@@ -101,8 +105,8 @@ const STAGES = [
     label: '9. Export',
     title: 'Confirmation & export',
     summary:
-      'Check how many cells were confirmed by the full model, optionally run a robustness check, then export maps and a study report.',
-    doNext: 'Export a draft anytime, or final export when all cells are confirmed.',
+      'Check how many cells were confirmed by the full model, optionally run a robustness check (same parallel / Hamilton array model as map optimise), then export maps and a study report.',
+    doNext: 'Export a draft anytime, or final export when all cells are confirmed. Robustness uses Workers / Hamilton like sampling; export is local file write only.',
     next: null,
   },
 ] as const;
@@ -115,6 +119,42 @@ const DISCLAIMER =
 function num(v: unknown, fallback = 0): number {
   const n = Number(v);
   return Number.isFinite(n) ? n : fallback;
+}
+
+const DECISION_SHORT_LABELS: Record<string, string> = {
+  spark_timing_deg_aTDC: 'Spark',
+  ivo_deg: 'IVO',
+  ivc_deg: 'IVC',
+  evo_deg: 'EVO',
+  evc_deg: 'EVC',
+  system_pressure_bar: 'P_sys',
+};
+
+function enabledDecisionColumns(variables: Record<string, unknown>[]) {
+  return variables
+    .filter((v) => Boolean(v.enabled))
+    .map((v) => {
+      const key = String(v.key);
+      return {
+        key,
+        label: DECISION_SHORT_LABELS[key] ?? String(v.label ?? key),
+      };
+    });
+}
+
+function formatDecisionValue(key: string, v: unknown): string {
+  if (v == null || !Number.isFinite(Number(v))) return '—';
+  const n = Number(v);
+  if (key === 'system_pressure_bar') return n.toFixed(2);
+  return n.toFixed(1);
+}
+
+function cellDecision(
+  cell: Record<string, unknown>,
+  field: 'decision_raw' | 'decision_smoothed' | 'decision_confirmed' = 'decision_raw',
+): Record<string, number> {
+  const d = (cell[field] ?? cell.decision_raw ?? {}) as Record<string, number>;
+  return d && typeof d === 'object' ? d : {};
 }
 
 /** Carbon NumberInput onChange may be (e, { value }) or a single event. */
@@ -159,7 +199,14 @@ export function OptimisationTab() {
   const [quality, setQuality] = useState<Record<string, unknown> | null>(null);
   const [useMock, setUseMock] = useState(false);
   const [exportPaths, setExportPaths] = useState<Record<string, string> | null>(null);
-  const [mapQty, setMapQty] = useState(OPT_MAP_QUANTITIES[0].key);
+  const [mapQtys, setMapQtys] = useState<string[]>([
+    'spark_timing_deg_aTDC',
+    'eta_brake_thermal',
+  ]);
+  const [sampleMapQtys, setSampleMapQtys] = useState<string[]>([
+    'feasible_fraction',
+    'eta_brake_thermal',
+  ]);
   const [decisionField, setDecisionField] = useState<
     'decision_raw' | 'decision_smoothed' | 'decision_confirmed'
   >('decision_raw');
@@ -361,16 +408,58 @@ export function OptimisationTab() {
   const waitJob = async (job: JobRecord) => {
     adoptJob(job);
     let cur = job;
+    let lastStudyPoll = 0;
     while (cur.state === 'queued' || cur.state === 'running') {
       await new Promise((r) => setTimeout(r, 400));
       cur = await api.getJob(cur.id);
       syncAdoptedJob(cur);
+      // Refresh sampling table as Hamilton shards / local saves land.
+      const sid = studyIdRef.current;
+      if (sid && Date.now() - lastStudyPoll > 2000) {
+        lastStudyPoll = Date.now();
+        try {
+          const fresh = await api.optGetStudy(sid);
+          setStudy(fresh.study);
+          if (fresh.header) setHeader(fresh.header);
+        } catch {
+          /* keep waiting */
+        }
+      }
     }
     syncAdoptedJob(cur);
     if (cur.state === 'failed' || cur.state === 'cancelled') {
       throw new Error(cur.error || cur.state);
     }
     return cur;
+  };
+
+  const rerunSample = async (caseId: string) => {
+    if (!studyId) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      setStatusMsg(`Re-running ${caseId}…`);
+      const res = await api.optRerunSample(studyId, caseId, {
+        use_mock: useMock,
+        n_workers: nWorkers,
+        cancel_running_task: true,
+        run_now: true,
+      });
+      setStudy(res.study);
+      if (res.header) setHeader(res.header);
+      if (res.message) setStatusMsg(res.message);
+      if (res.job) {
+        await waitJob(res.job);
+        const fresh = await api.optGetStudy(studyId);
+        setStudy(fresh.study);
+        if (fresh.header) setHeader(fresh.header);
+        setStatusMsg(`Finished re-run of ${caseId}`);
+      }
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
   };
 
   /** Always create a fresh study and evaluate one real engine case (not mock). */
@@ -533,6 +622,30 @@ export function OptimisationTab() {
   const objectives = (study?.objectives as Record<string, unknown>[]) ?? [];
   const constraints = (study?.constraints as Record<string, unknown>[]) ?? [];
   const surrogateMetrics = (study?.surrogate_metrics as Record<string, unknown>[]) ?? [];
+  const decisionCols = enabledDecisionColumns(variables);
+  const sampleMapCells = useMemo(() => samplesAsMapCells(samples), [samples]);
+  const sampleQtyDefs = useMemo(() => buildSamplingMapQuantities(variables), [variables]);
+  const mapQtyDefs = useMemo(
+    () => buildOptimisedMapQuantities(variables, objectives),
+    [variables, objectives],
+  );
+
+  // Drop map selections that no longer exist (e.g. variable disabled).
+  useEffect(() => {
+    const keys = new Set(sampleQtyDefs.map((q) => q.key));
+    setSampleMapQtys((prev) => {
+      const kept = prev.filter((k) => keys.has(k));
+      return kept.length ? kept : [sampleQtyDefs[0]?.key ?? 'feasible_fraction'];
+    });
+  }, [sampleQtyDefs]);
+
+  useEffect(() => {
+    const keys = new Set(mapQtyDefs.map((q) => q.key));
+    setMapQtys((prev) => {
+      const kept = prev.filter((k) => keys.has(k));
+      return kept.length ? kept : [mapQtyDefs[0]?.key ?? OPT_MAP_QUANTITIES[0].key];
+    });
+  }, [mapQtyDefs]);
 
   const stageMeta = STAGES.find((s) => s.id === stage) ?? STAGES[0];
   const goNext = () => {
@@ -1250,8 +1363,8 @@ export function OptimisationTab() {
                   </li>
                   <li>Optional: add adaptive infill if coverage is thin.</li>
                   <li>
-                    Clear run cache — wipe stored case results so Submit re-runs the engine (not
-                    skip-as-cached).
+                    Clear run cache — wipe stored results <em>and</em> the sample case list so you
+                    start fresh (Prepare sample plan again, then Submit).
                   </li>
                 </ol>
                 <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', marginTop: '0.75rem' }}>
@@ -1328,19 +1441,23 @@ export function OptimisationTab() {
                     size="sm"
                     kind="danger--tertiary"
                     disabled={busy || !studyId}
-                    title="Delete cached case results and reset samples so Submit re-runs the engine"
+                    title="Delete cached results and discard the sample case list"
                     onClick={() => {
                       void (async () => {
                         if (
                           !window.confirm(
-                            'Clear this study’s case cache and reset sample results? Submit will re-run all cases.',
+                            'Clear this study’s run cache and discard the sample case list?\n\n' +
+                              'The table will be empty. Use “Prepare sample plan” to rebuild cases, then Submit.',
                           )
                         ) {
                           return;
                         }
                         setBusy(true);
                         try {
-                          const res = await api.optClearCache(studyId, true);
+                          const res = await api.optClearCache(studyId, {
+                            resetSamples: true,
+                            clearPlan: true,
+                          });
                           setStudy(res.study);
                           setHeader(res.header);
                           setPlan(res.plan);
@@ -1389,6 +1506,41 @@ export function OptimisationTab() {
                     <li>Estimated jobs: {String(plan.estimated_jobs)}</li>
                   </ul>
                 ) : null}
+                {sampleMapCells.length > 0 ? (
+                  <div style={{ marginTop: '0.75rem' }}>
+                    <PlotPicker
+                      title="Sampling map colour axes (pick any)"
+                      options={sampleQtyDefs.map((q) => ({ id: q.key, label: q.label }))}
+                      selected={sampleMapQtys}
+                      onChange={setSampleMapQtys}
+                    />
+                    <p className="npl-opt__field-note">
+                      Each selected quantity is a separate speed–load map. Coloured if any sample
+                      at that cell is feasible; grey otherwise. Enabled decisions (spark, IVC,
+                      EVO, …) appear here so you can plot all of them.
+                    </p>
+                    {sampleMapQtys.map((key) => {
+                      const def =
+                        sampleQtyDefs.find((q) => q.key === key) ?? sampleQtyDefs[0];
+                      if (!def) return null;
+                      const hm = optimisationHeatmap(sampleMapCells, def.key, def.from, {
+                        scale: def.scale ?? 1,
+                        decisionField: 'decision_raw',
+                        title: def.label,
+                      });
+                      return (
+                        <PlotContainer
+                          key={`sample-map-${key}`}
+                          title={def.label}
+                          chartId={`NL-OPT-SAMPLE-MAP-${key}`}
+                          data={hm.data}
+                          layout={hm.layout}
+                          styleTraces={false}
+                        />
+                      );
+                    })}
+                  </div>
+                ) : null}
                 <div className="npl-opt__scroll">
                   <table className="npl-data-table">
                     <thead>
@@ -1396,23 +1548,32 @@ export function OptimisationTab() {
                         <th>Case</th>
                         <th>N [rpm]</th>
                         <th>Load</th>
+                        {decisionCols.map((col) => (
+                          <th key={col.key}>{col.label}</th>
+                        ))}
                         <th>Status</th>
                         <th>η_b</th>
                         <th>P_peak</th>
                         <th>Limiting</th>
                         <th>Cached</th>
+                        <th />
                       </tr>
                     </thead>
                     <tbody>
-                      {samples.slice(0, 200).map((s) => {
+                      {samples.map((s) => {
                         const outs = (s.outputs as Record<string, number> | undefined) ?? {};
+                        const dec = (s.decision as Record<string, number> | undefined) ?? {};
+                        const cid = String(s.case_id);
                         return (
-                          <tr key={String(s.case_id)}>
+                          <tr key={cid}>
                             <td>
-                              <code>{String(s.case_id).slice(0, 18)}</code>
+                              <code>{cid.slice(0, 18)}</code>
                             </td>
                             <td>{num(s.speed_rpm).toFixed(0)}</td>
                             <td>{num(s.load_value).toFixed(2)}</td>
+                            {decisionCols.map((col) => (
+                              <td key={col.key}>{formatDecisionValue(col.key, dec[col.key])}</td>
+                            ))}
                             <td>{String(s.status)}</td>
                             <td>
                               {outs.eta_brake_thermal != null
@@ -1424,6 +1585,17 @@ export function OptimisationTab() {
                             </td>
                             <td>{String(s.limiting_constraint ?? '—')}</td>
                             <td>{s.cached ? 'yes' : ''}</td>
+                            <td>
+                              <Button
+                                size="sm"
+                                kind="ghost"
+                                disabled={busy || !studyId}
+                                title="Cancel stuck Slurm task if running, reset, and re-run this case"
+                                onClick={() => void rerunSample(cid)}
+                              >
+                                Re-run
+                              </Button>
+                            </td>
                           </tr>
                         );
                       })}
@@ -1623,17 +1795,6 @@ export function OptimisationTab() {
                 <p className="npl-opt__disclaimer">{DISCLAIMER}</p>
                 <div className="npl-opt__grid2">
                   <Select
-                    id="opt-map-qty"
-                    labelText="Map quantity"
-                    helperText="Which field to plot on the heatmap"
-                    value={mapQty}
-                    onChange={(e) => setMapQty(e.target.value)}
-                  >
-                    {OPT_MAP_QUANTITIES.map((q) => (
-                      <SelectItem key={q.key} value={q.key} text={q.label} />
-                    ))}
-                  </Select>
-                  <Select
                     id="opt-dec-field"
                     labelText="Decision layer"
                     helperText="Raw = independent cell optima. Smoothed = neighbour-regularised. Confirmed = full-model accepted."
@@ -1652,6 +1813,12 @@ export function OptimisationTab() {
                     <SelectItem value="decision_confirmed" text="Confirmed feasible" />
                   </Select>
                 </div>
+                <PlotPicker
+                  title="Map colour axes (pick any — decisions, objectives, …)"
+                  options={mapQtyDefs.map((q) => ({ id: q.key, label: q.label }))}
+                  selected={mapQtys}
+                  onChange={setMapQtys}
+                />
                 <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
                   <Button
                     size="sm"
@@ -1682,43 +1849,55 @@ export function OptimisationTab() {
                     Smooth maps + re-confirm
                   </Button>
                 </div>
-                {mapCells.length > 0
-                  ? (() => {
-                      const def =
-                        OPT_MAP_QUANTITIES.find((q) => q.key === mapQty) ?? OPT_MAP_QUANTITIES[0];
+                {mapCells.length > 0 ? (
+                  <>
+                    {mapQtys.map((key) => {
+                      const def = mapQtyDefs.find((q) => q.key === key) ?? mapQtyDefs[0];
+                      if (!def) return null;
                       const hm = optimisationHeatmap(mapCells, def.key, def.from, {
-                        scale: 'scale' in def ? Number(def.scale) : 1,
+                        scale: def.scale ?? 1,
                         decisionField,
                         title: def.label,
                       });
+                      return (
+                        <PlotContainer
+                          key={`opt-map-${key}`}
+                          title={def.label}
+                          chartId={`NL-OPT-MAP-${key}`}
+                          data={hm.data}
+                          layout={hm.layout}
+                          styleTraces={false}
+                        />
+                      );
+                    })}
+                    <p className="npl-opt__field-note">
+                      Full speed–load grid: coloured = feasible; grey = constraint
+                      violation, non-convergence, failure, pending, or unconfirmed
+                      (when viewing the confirmed decision layer).
+                    </p>
+                    {(() => {
                       const lim = limitingConstraintMap(mapCells);
                       return (
-                        <>
-                          <PlotContainer
-                            title={def.label}
-                            chartId="NL-OPT-MAP"
-                            data={hm.data}
-                            layout={hm.layout}
-                            styleTraces={false}
-                          />
-                          <PlotContainer
-                            title="Limiting constraint"
-                            chartId="NL-OPT-LIM"
-                            data={lim.data}
-                            layout={lim.layout}
-                            styleTraces={false}
-                          />
-                        </>
+                        <PlotContainer
+                          title="Limiting constraint"
+                          chartId="NL-OPT-LIM"
+                          data={lim.data}
+                          layout={lim.layout}
+                          styleTraces={false}
+                        />
                       );
-                    })()
-                  : null}
+                    })()}
+                  </>
+                ) : null}
                 <div className="npl-opt__scroll">
                   <table className="npl-data-table">
                     <thead>
                       <tr>
                         <th>N [rpm]</th>
                         <th>Load</th>
-                        <th>Spark</th>
+                        {decisionCols.map((col) => (
+                          <th key={col.key}>{col.label}</th>
+                        ))}
                         <th>η_b</th>
                         <th>Status</th>
                         <th>Confirmed</th>
@@ -1728,7 +1907,7 @@ export function OptimisationTab() {
                     </thead>
                     <tbody>
                       {mapCells.map((c, i) => {
-                        const raw = (c.decision_raw ?? {}) as Record<string, number>;
+                        const raw = cellDecision(c, decisionField);
                         const objs = (c.objectives ?? {}) as Record<string, number>;
                         return (
                           <tr
@@ -1738,7 +1917,9 @@ export function OptimisationTab() {
                           >
                             <td>{num(c.speed_rpm).toFixed(0)}</td>
                             <td>{num(c.load_value).toFixed(2)}</td>
-                            <td>{raw.spark_timing_deg_aTDC?.toFixed?.(1) ?? '—'}</td>
+                            {decisionCols.map((col) => (
+                              <td key={col.key}>{formatDecisionValue(col.key, raw[col.key])}</td>
+                            ))}
                             <td>
                               {objs.eta_brake_thermal != null
                                 ? (num(objs.eta_brake_thermal) * 100).toFixed(1) + '%'
@@ -1786,15 +1967,19 @@ export function OptimisationTab() {
                       <li>Limiting: {String(selectedCell.limiting_constraint ?? '—')}</li>
                       {(() => {
                         const objs = (selectedCell.objectives ?? {}) as Record<string, number>;
-                        const raw = (selectedCell.decision_raw ?? {}) as Record<string, number>;
+                        const raw = cellDecision(selectedCell, decisionField);
                         return (
                           <>
-                            <li>
-                              Spark:{' '}
-                              {raw.spark_timing_deg_aTDC != null
-                                ? `${num(raw.spark_timing_deg_aTDC).toFixed(1)}° aTDC`
-                                : '—'}
-                            </li>
+                            {decisionCols.map((col) => (
+                              <li key={col.key}>
+                                {col.label}: {formatDecisionValue(col.key, raw[col.key])}
+                                {col.key === 'spark_timing_deg_aTDC' && raw[col.key] != null
+                                  ? '° aTDC'
+                                  : col.key.endsWith('_deg') && raw[col.key] != null
+                                    ? '°CA'
+                                    : ''}
+                              </li>
+                            ))}
                             <li>
                               η_brake:{' '}
                               {objs.eta_brake_thermal != null
@@ -1803,7 +1988,9 @@ export function OptimisationTab() {
                             </li>
                             <li>
                               P_peak:{' '}
-                              {objs.P_peak_bar != null ? `${num(objs.P_peak_bar).toFixed(1)} bar` : '—'}
+                              {objs.P_peak_bar != null
+                                ? `${num(objs.P_peak_bar).toFixed(1)} bar`
+                                : '—'}
                             </li>
                           </>
                         );
@@ -1833,8 +2020,9 @@ export function OptimisationTab() {
                 </p>
                 <p className="npl-opt__disclaimer">{DISCLAIMER}</p>
                 <p className="npl-opt__field-note">
-                  Robustness (optional) perturbs modelling assumptions around a confirmed point to
-                  see objective spread and constraint risk.
+                  Robustness (optional) perturbs modelling assumptions around a confirmed point.
+                  Engine evaluations use the same parallel path as map optimise (local process pool
+                  or Hamilton 1-core job array). Export only writes files locally.
                 </p>
                 <Button
                   size="sm"

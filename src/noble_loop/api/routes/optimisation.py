@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -49,8 +51,7 @@ def _hamilton_opt_job(
     n_points: int | None,
     n_workers: int | None = None,
 ) -> dict[str, Any]:
-    """Upload study tree, run on Hamilton (1-core job array for sampling/map),
-    download study back.
+    """Upload study tree, run on Hamilton (1-core job array), download study back.
 
     Array throttle is sized from partition-wide idle CPUs so tasks can land on
     any free node. ``n_workers`` is an optional concurrency ceiling (toolbar
@@ -61,7 +62,6 @@ def _hamilton_opt_job(
     study_path = opt_service.study_dir(study_id, repo)
     resources = hamilton_defaults_for_kind(kind, n_points)
     user_workers = clamp_n_workers(n_workers, n_points=n_points)
-    # Soft default cpus are a fallback only; live idle sizing overwrites -c/mem.
     remote_payload = {
         **payload,
         "kind": kind,
@@ -74,7 +74,7 @@ def _hamilton_opt_job(
     job.log(
         f"Dispatching {kind} to Hamilton "
         f"(study={study_id}, work_items≈{n_points}; "
-        f"sizing from live shared idle capacity"
+        f"same 1-core array model as map optimise"
         + (f", workers_max={user_workers}" if user_workers and user_workers > 32 else "")
         + ")",
         source="optimisation",
@@ -88,6 +88,47 @@ def _hamilton_opt_job(
         n_points=n_points,
         **resources,
     )
+
+
+def _submit_opt_engine_job(
+    jobs: JobManager,
+    *,
+    job_kind: str,
+    repo: Path,
+    study_id: str,
+    hamilton_kind: str,
+    payload: dict[str, Any],
+    n_points: int,
+    n_workers: int | None,
+    use_mock: bool,
+    local_work,
+) -> JobRecord:
+    """Common runner: Hamilton 1-core arrays when selected, else local pool work.
+
+    Matches map-optimise behaviour for sampling, map confirm, smooth-confirm,
+    and robustness. Export stays synchronous (no engine evaluations).
+    """
+    executor = get_executor()
+
+    def work(job: JobRecord) -> dict[str, Any]:
+        if executor == "hamilton" and not use_mock:
+            # Ensure study is on disk before upload
+            try:
+                opt_service.load_study(study_id, repo)
+            except FileNotFoundError:
+                pass
+            return _hamilton_opt_job(
+                job,
+                repo=repo,
+                study_id=study_id,
+                kind=hamilton_kind,
+                payload=payload,
+                n_points=n_points,
+                n_workers=n_workers,
+            )
+        return local_work(job)
+
+    return jobs.submit(job_kind, work)
 
 class CreateStudyBody(BaseModel):
     name: str = "Untitled optimisation study"
@@ -104,6 +145,16 @@ class SampleBody(BaseModel):
     n_workers: int | None = None
     max_cycles: int | None = None
     ca_step_deg: float | None = None
+    case_ids: list[str] | None = None
+
+
+class SampleRerunBody(BaseModel):
+    use_mock: bool = False
+    n_workers: int | None = None
+    max_cycles: int | None = None
+    ca_step_deg: float | None = None
+    cancel_running_task: bool = True
+    run_now: bool = True
 
 
 class OptimiseBody(BaseModel):
@@ -191,17 +242,21 @@ def delete_study(study_id: str, request: Request) -> dict[str, Any]:
 
 class ClearCacheBody(BaseModel):
     reset_samples: bool = True
+    clear_plan: bool = True
 
 
 @router.post("/studies/{study_id}/clear-cache")
 def clear_cache(study_id: str, body: ClearCacheBody, request: Request) -> dict[str, Any]:
-    """Wipe on-disk case cache so Submit re-runs engine cases (not skip-as-cached)."""
+    """Wipe on-disk case cache and (by default) discard the sample plan."""
     try:
         study = opt_service.load_study(study_id, _repo(request))
     except FileNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
     info = opt_service.clear_study_cache(
-        study, reset_samples=body.reset_samples, repo_root=_repo(request)
+        study,
+        reset_samples=body.reset_samples,
+        clear_plan=body.clear_plan,
+        repo_root=_repo(request),
     )
     study = opt_service.load_study(study_id, _repo(request))
     pending = sum(1 for s in study.samples if s.status.value == "pending")
@@ -218,7 +273,9 @@ def clear_cache(study_id: str, body: ClearCacheBody, request: Request) -> dict[s
             "cases_per_job": study.cases_per_job,
             "estimated_jobs": max(
                 1, (pending + study.cases_per_job - 1) // max(study.cases_per_job, 1)
-            ),
+            )
+            if pending
+            else 0,
         },
     }
 
@@ -231,6 +288,185 @@ def patch_study(study_id: str, body: PatchStudyBody, request: Request) -> dict[s
         raise HTTPException(404, str(exc)) from exc
     study = opt_service.update_study(study, body.patch, _repo(request))
     return {"study": study.model_dump(mode="json"), "header": study.summary_header()}
+
+
+@router.post("/studies/{study_id}/samples/{case_id}/reset")
+def reset_sample(study_id: str, case_id: str, request: Request) -> dict[str, Any]:
+    """Reset one sample to pending (clears cache entry)."""
+    try:
+        study = opt_service.load_study(study_id, _repo(request))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    try:
+        opt_service.reset_sample(study, case_id, clear_cache=True, repo_root=_repo(request))
+    except KeyError as exc:
+        raise HTTPException(404, f"Unknown case_id {case_id}") from exc
+    study = opt_service.load_study(study_id, _repo(request))
+    return {"study": study.model_dump(mode="json"), "header": study.summary_header()}
+
+
+@router.post("/studies/{study_id}/samples/{case_id}/rerun")
+def rerun_sample(
+    study_id: str, case_id: str, body: SampleRerunBody, request: Request
+) -> dict[str, Any]:
+    """Cancel a stuck Slurm array task if needed, reset the case, optionally run it now."""
+    jobs = _jobs(request)
+    repo = _repo(request)
+    try:
+        study = opt_service.load_study(study_id, repo)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    if not any(s.case_id == case_id for s in study.samples):
+        raise HTTPException(404, f"Unknown case_id {case_id}")
+
+    cancelled_task: str | None = None
+    parent_job_id: str | None = None
+    if body.cancel_running_task:
+        case_ids: list[str] = []
+        slurm: str | None = None
+        for jdict in jobs.list_jobs():
+            if jdict.get("state") not in ("queued", "running"):
+                continue
+            result = jdict.get("result") or {}
+            rid = str(result.get("study_id") or "")
+            if rid and rid != study_id:
+                continue
+            kind = str(jdict.get("kind") or "")
+            if rid == "" and "optimisation" not in kind:
+                continue
+            case_ids = [str(x) for x in (result.get("array_case_ids") or [])]
+            slurm = jdict.get("hamilton_slurm_id") or result.get("hamilton_slurm_id")
+            if case_id in case_ids and slurm:
+                parent_job_id = str(jdict.get("id"))
+                break
+            case_ids = []
+            slurm = None
+
+        if not case_ids or not slurm:
+            meta_path = opt_service.study_dir(study_id, repo) / "active_array.json"
+            if meta_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    case_ids = [str(x) for x in (meta.get("array_case_ids") or [])]
+                    slurm = meta.get("hamilton_slurm_id")
+                except Exception:  # noqa: BLE001
+                    case_ids, slurm = [], None
+
+        if not case_ids:
+            case_ids = [s.case_id for s in study.samples if not s.excluded]
+
+        if case_id in case_ids and slurm:
+            task_id = case_ids.index(case_id)
+            parent_job_id = parent_job_id  # may be None after API restart
+            try:
+                from noble_loop.api.hamilton_client import scancel_array_task
+
+                cancelled_task = scancel_array_task(str(slurm), task_id)
+                if parent_job_id:
+                    parent = jobs.get(parent_job_id)
+                    if parent is not None:
+                        parent.log(
+                            f"Cancelled stuck array task {cancelled_task} for {case_id}",
+                            severity="warning",
+                            source="optimisation",
+                        )
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(
+                    502, f"Failed to cancel Slurm task for {case_id}: {exc}"
+                ) from exc
+
+    try:
+        opt_service.reset_sample(study, case_id, clear_cache=True, repo_root=repo)
+    except KeyError as exc:
+        raise HTTPException(404, f"Unknown case_id {case_id}") from exc
+
+    study = opt_service.load_study(study_id, repo)
+    out: dict[str, Any] = {
+        "study": study.model_dump(mode="json"),
+        "header": study.summary_header(),
+        "cancelled_slurm_task": cancelled_task,
+        "parent_job_id": parent_job_id,
+        "case_id": case_id,
+    }
+
+    if not body.run_now:
+        out["message"] = (
+            "Case reset to pending"
+            + (f"; cancelled {cancelled_task}" if cancelled_task else "")
+            + ". Click Submit simulations to re-run pending cases."
+        )
+        return out
+
+    if jobs.any_running():
+        out["job"] = None
+        out["message"] = (
+            "Case reset"
+            + (f" and Slurm task {cancelled_task} cancelled" if cancelled_task else "")
+            + ". Parent batch still running — click Submit after it finishes to re-run "
+            "this pending case."
+        )
+        return out
+
+    cfg0 = SimulatorConfig.model_validate(study.baseline_config)
+    use_mock = bool(body.use_mock)
+    n_workers = body.n_workers
+    max_cycles = body.max_cycles
+    ca_step_deg = body.ca_step_deg
+
+    def local_work(job: JobRecord) -> dict[str, Any]:
+        s = opt_service.load_study(study_id, repo)
+        cfg = SimulatorConfig.model_validate(s.baseline_config)
+
+        def progress(frac: float, msg: str, source: str = "optimisation") -> None:
+            if job.is_cancel_requested():
+                raise JobCancelled("Cancelled")
+            job.progress = min(0.99, float(frac))
+            job.log(msg, source=source)
+
+        s = opt_service.evaluate_pending_samples(
+            s,
+            cfg=cfg,
+            use_mock=use_mock,
+            max_cycles=max_cycles,
+            ca_step_deg=ca_step_deg,
+            n_workers=n_workers or 1,
+            repo_root=repo,
+            progress=progress,
+            cancel_check=job.is_cancel_requested,
+            job_id=job.id,
+            case_ids=[case_id],
+        )
+        return {
+            "study_id": s.study_id,
+            "case_id": case_id,
+            "completed": s.n_completed_samples,
+            "feasible": s.n_feasible_samples,
+            "total": len(s.samples),
+            "executor": "local",
+        }
+
+    job = _submit_opt_engine_job(
+        jobs,
+        job_kind="optimisation_batch",
+        repo=repo,
+        study_id=study_id,
+        hamilton_kind="optimisation_sampling",
+        payload={
+            "config": cfg0.model_dump(mode="json"),
+            "use_mock": False,
+            "max_cycles": max_cycles,
+            "ca_step_deg": ca_step_deg,
+            "case_ids": [case_id],
+            "array_case_ids": [case_id],
+        },
+        n_points=1,
+        n_workers=n_workers or 1,
+        use_mock=use_mock,
+        local_work=local_work,
+    )
+    out["job"] = job.to_dict()
+    out["message"] = f"Re-running {case_id}"
+    return out
 
 
 @router.post("/studies/{study_id}/prepare-sampling")
@@ -273,47 +509,42 @@ def run_sampling(study_id: str, body: SampleBody, request: Request) -> dict[str,
     max_cycles = body.max_cycles
     ca_step_deg = body.ca_step_deg
     n_workers = body.n_workers
-    executor = get_executor()
+    case_ids = [str(x) for x in (body.case_ids or [])] or None
 
-    def work(job: JobRecord) -> dict[str, Any]:
+    # Prepare plan before submit so Hamilton n_points is accurate.
+    cfg0 = SimulatorConfig.model_validate(study.baseline_config)
+    if not study.samples:
+        study = opt_service.prepare_sampling(study, cfg=cfg0, repo_root=repo)
+    pending_ids = [
+        c.case_id
+        for c in study.samples
+        if c.status.value == "pending" and not c.excluded and not c.cached
+    ]
+    if case_ids:
+        want = set(case_ids)
+        pending_ids = [cid for cid in pending_ids if cid in want]
+    pending0 = len(pending_ids)
+    opt_service.save_study(study, repo)
+    # Persist array mapping so Re-run can scancel a task after an API restart.
+    try:
+        run_meta = {
+            "study_id": study_id,
+            "array_case_ids": pending_ids,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        meta_path = opt_service.study_dir(study_id, repo) / "active_array.json"
+        meta_path.write_text(json.dumps(run_meta, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+    def local_work(job: JobRecord) -> dict[str, Any]:
         s = opt_service.load_study(study_id, repo)
         cfg = SimulatorConfig.model_validate(s.baseline_config)
-        if not s.samples:
-            s = opt_service.prepare_sampling(s, cfg=cfg, repo_root=repo)
-            job.log(
-                f"Prepared sample plan: {len(s.samples)} cases "
-                f"({sum(1 for c in s.samples if c.status.value == 'pending')} pending)",
-                source="optimisation",
-            )
-        pending0 = sum(
-            1
-            for c in s.samples
-            if c.status.value == "pending" and not c.excluded and not c.cached
-        )
         job.log(
             f"Optimisation sampling study={study_id} | pending={pending0} | "
-            f"executor={executor} | mock={use_mock} | workers={n_workers or 'auto'} | "
-            f"max_cycles={max_cycles or 'cfg'}",
+            f"executor=local | mock={use_mock} | workers={n_workers or 'auto'}",
             source="optimisation",
         )
-
-        # Real engine cases → Hamilton when selected; mock stays local.
-        if executor == "hamilton" and not use_mock:
-            opt_service.save_study(s, repo)
-            return _hamilton_opt_job(
-                job,
-                repo=repo,
-                study_id=study_id,
-                kind="optimisation_sampling",
-                payload={
-                    "config": cfg.model_dump(mode="json"),
-                    "use_mock": False,
-                    "max_cycles": max_cycles,
-                    "ca_step_deg": ca_step_deg,
-                },
-                n_points=pending0 or len(s.samples),
-                n_workers=n_workers,
-            )
 
         def progress(frac: float, msg: str, source: str = "optimisation") -> None:
             if job.is_cancel_requested():
@@ -332,6 +563,7 @@ def run_sampling(study_id: str, body: SampleBody, request: Request) -> dict[str,
             progress=progress,
             cancel_check=job.is_cancel_requested,
             job_id=job.id,
+            case_ids=pending_ids if case_ids else None,
         )
         job.log(
             f"Sampling finished: completed={s.n_completed_samples} "
@@ -349,7 +581,25 @@ def run_sampling(study_id: str, body: SampleBody, request: Request) -> dict[str,
             "executor": "local",
         }
 
-    job = jobs.submit("optimisation_batch", work)
+    job = _submit_opt_engine_job(
+        jobs,
+        job_kind="optimisation_batch",
+        repo=repo,
+        study_id=study_id,
+        hamilton_kind="optimisation_sampling",
+        payload={
+            "config": cfg0.model_dump(mode="json"),
+            "use_mock": False,
+            "max_cycles": max_cycles,
+            "ca_step_deg": ca_step_deg,
+            "case_ids": pending_ids if case_ids else None,
+            "array_case_ids": pending_ids,
+        },
+        n_points=pending0 or len(study.samples),
+        n_workers=n_workers,
+        use_mock=use_mock,
+        local_work=local_work,
+    )
     return job.to_dict()
 
 
@@ -382,38 +632,20 @@ def optimise(study_id: str, body: OptimiseBody, request: Request) -> dict[str, A
     use_mock = bool(body.use_mock)
     confirm = bool(body.confirm)
     n_workers = body.n_workers
-    executor = get_executor()
     n_ops = len(opt_service.operating_points(study0))
+    cfg0 = SimulatorConfig.model_validate(study0.baseline_config)
+    opt_service.save_study(study0, repo)
 
-    def work(job: JobRecord) -> dict[str, Any]:
+    def local_work(job: JobRecord) -> dict[str, Any]:
         s = opt_service.load_study(study_id, repo)
         cfg = SimulatorConfig.model_validate(s.baseline_config)
         job.log(
             f"Map optimisation study={study_id} | cells≈{n_ops} | "
-            f"executor={executor} | mock={use_mock} | confirm={confirm} | "
+            f"executor=local | mock={use_mock} | confirm={confirm} | "
             f"workers={n_workers or 'auto'}",
             source="optimisation",
         )
         job.progress = 0.05
-
-        # Full-model confirmation is the expensive part → Hamilton when selected.
-        if executor == "hamilton" and not use_mock and confirm:
-            opt_service.save_study(s, repo)
-            result = _hamilton_opt_job(
-                job,
-                repo=repo,
-                study_id=study_id,
-                kind="optimisation_map",
-                payload={
-                    "config": cfg.model_dump(mode="json"),
-                    "use_mock": False,
-                    "confirm": True,
-                },
-                n_points=n_ops,
-                n_workers=n_workers,
-            )
-            job.progress = 1.0
-            return result
 
         def progress(frac: float, msg: str, source: str = "optimisation") -> None:
             if job.is_cancel_requested():
@@ -448,7 +680,27 @@ def optimise(study_id: str, body: OptimiseBody, request: Request) -> dict[str, A
             "n_workers": n_workers,
         }
 
-    job = jobs.submit("optimisation_map", work)
+    # Surrogate-only (confirm=False) stays local — no full-model array needed.
+    if not confirm or use_mock:
+        job = jobs.submit("optimisation_map", local_work)
+        return job.to_dict()
+
+    job = _submit_opt_engine_job(
+        jobs,
+        job_kind="optimisation_map",
+        repo=repo,
+        study_id=study_id,
+        hamilton_kind="optimisation_map",
+        payload={
+            "config": cfg0.model_dump(mode="json"),
+            "use_mock": False,
+            "confirm": True,
+        },
+        n_points=n_ops,
+        n_workers=n_workers,
+        use_mock=False,
+        local_work=local_work,
+    )
     return job.to_dict()
 
 
@@ -480,35 +732,33 @@ def smooth_maps(study_id: str, body: SmoothBody, request: Request) -> dict[str, 
         return {"study": study.model_dump(mode="json"), "header": study.summary_header()}
 
     use_mock = bool(body.use_mock)
-    executor = get_executor()
     n_cells = len(study.map_cells)
     n_workers = body.n_workers
+    cfg0 = SimulatorConfig.model_validate(study.baseline_config)
+    opt_service.save_study(study, repo)
 
-    def work(job: JobRecord) -> dict[str, Any]:
+    def local_work(job: JobRecord) -> dict[str, Any]:
         s = opt_service.load_study(study_id, repo)
         cfg = SimulatorConfig.model_validate(s.baseline_config)
         job.log(
-            f"Confirming smoothed maps… executor={executor} mock={use_mock} "
+            f"Confirming smoothed maps… executor=local mock={use_mock} "
             f"cells≈{n_cells} workers={n_workers or 'auto'}",
             source="optimisation",
         )
-        if executor == "hamilton" and not use_mock:
-            opt_service.save_study(s, repo)
-            return _hamilton_opt_job(
-                job,
-                repo=repo,
-                study_id=study_id,
-                kind="optimisation_smooth_confirm",
-                payload={"config": cfg.model_dump(mode="json"), "use_mock": False},
-                n_points=n_cells,
-                n_workers=n_workers,
-            )
+
+        def progress(frac: float, msg: str, source: str = "optimisation") -> None:
+            if job.is_cancel_requested():
+                raise JobCancelled("Cancelled")
+            job.progress = min(0.99, float(frac))
+            job.log(msg, source=source)
+
         s = opt_service.confirm_smoothed_maps(
             s,
             cfg=cfg,
             use_mock=use_mock,
             n_workers=n_workers,
             repo_root=repo,
+            progress=progress,
         )
         from noble_loop.optimisation.confirmation import confirmation_coverage
 
@@ -518,65 +768,91 @@ def smooth_maps(study_id: str, body: SmoothBody, request: Request) -> dict[str, 
             "executor": "local",
         }
 
-    job = jobs.submit("optimisation_smooth_confirm", work)
+    job = _submit_opt_engine_job(
+        jobs,
+        job_kind="optimisation_smooth_confirm",
+        repo=repo,
+        study_id=study_id,
+        hamilton_kind="optimisation_smooth_confirm",
+        payload={"config": cfg0.model_dump(mode="json"), "use_mock": False},
+        n_points=n_cells,
+        n_workers=n_workers,
+        use_mock=use_mock,
+        local_work=local_work,
+    )
     return {"job": job.to_dict(), "study": study.model_dump(mode="json")}
 
 
 @router.post("/studies/{study_id}/robustness")
 def robustness(study_id: str, body: RobustnessBody, request: Request) -> dict[str, Any]:
     jobs = _jobs(request)
+    if jobs.any_running():
+        raise HTTPException(409, "A simulation job is already running")
     try:
         study = opt_service.load_study(study_id, _repo(request))
     except FileNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
-    cfg = SimulatorConfig.model_validate(study.baseline_config or _project(request).config)
-    use_mock = bool(body.use_mock)
-    n_samples = int(body.n_samples)
-    executor = get_executor()
-    repo = _repo(request)
-
-    # Cheap mock / local path stays synchronous; Hamilton runs as a job.
-    if executor != "hamilton" or use_mock:
-        try:
-            study = opt_service.run_study_robustness(
-                study,
-                cfg=cfg,
-                use_mock=use_mock,
-                n_samples=n_samples,
-                repo_root=repo,
-            )
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-        return {
-            "study": study.model_dump(mode="json"),
-            "header": study.summary_header(),
-            "robustness": study.robustness_results,
-            "executor": "local",
-        }
-
-    if jobs.any_running():
-        raise HTTPException(409, "A simulation job is already running")
     if not study.map_cells:
         raise HTTPException(400, "No map cells — run optimisation first")
 
-    def work(job: JobRecord) -> dict[str, Any]:
-        opt_service.save_study(study, repo)
-        return _hamilton_opt_job(
-            job,
-            repo=repo,
-            study_id=study_id,
-            kind="optimisation_robustness",
-            payload={
-                "config": cfg.model_dump(mode="json"),
-                "use_mock": False,
-                "n_samples": n_samples,
-            },
-            n_points=n_samples,
-            n_workers=body.n_workers,
+    repo = _repo(request)
+    cfg = SimulatorConfig.model_validate(study.baseline_config or _project(request).config)
+    use_mock = bool(body.use_mock)
+    n_samples = int(body.n_samples)
+    n_workers = body.n_workers
+    opt_service.save_study(study, repo)
+
+    def local_work(job: JobRecord) -> dict[str, Any]:
+        s = opt_service.load_study(study_id, repo)
+        cfg_i = SimulatorConfig.model_validate(s.baseline_config)
+        job.log(
+            f"Robustness n_samples={n_samples} executor=local "
+            f"workers={n_workers or 'auto'} mock={use_mock}",
+            source="optimisation",
         )
 
-    job = jobs.submit("optimisation_robustness", work)
-    return {"job": job.to_dict(), "executor": "hamilton"}
+        def progress(frac: float, msg: str, source: str = "optimisation") -> None:
+            if job.is_cancel_requested():
+                raise JobCancelled("Cancelled")
+            job.progress = min(0.99, float(frac))
+            job.log(msg, source=source)
+
+        try:
+            s = opt_service.run_study_robustness(
+                s,
+                cfg=cfg_i,
+                use_mock=use_mock,
+                n_samples=n_samples,
+                n_workers=n_workers,
+                repo_root=repo,
+                progress=progress,
+            )
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+        return {
+            "study_id": s.study_id,
+            "robustness": s.robustness_results,
+            "executor": "local",
+            "n_workers": n_workers,
+        }
+
+    job = _submit_opt_engine_job(
+        jobs,
+        job_kind="optimisation_robustness",
+        repo=repo,
+        study_id=study_id,
+        hamilton_kind="optimisation_robustness",
+        payload={
+            "config": cfg.model_dump(mode="json"),
+            "use_mock": False,
+            "n_samples": n_samples,
+        },
+        n_points=n_samples,
+        n_workers=n_workers,
+        use_mock=use_mock,
+        local_work=local_work,
+    )
+    return {"job": job.to_dict(), "executor": get_executor()}
 
 
 @router.post("/studies/{study_id}/export")

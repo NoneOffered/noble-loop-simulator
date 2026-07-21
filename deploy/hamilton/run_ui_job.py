@@ -186,6 +186,10 @@ def _run_optimisation(
             for s in study.samples
             if s.status == FeasibilityClass.PENDING and not s.excluded and not s.cached
         ]
+        want = payload.get("case_ids")
+        if want:
+            want_set = {str(x) for x in want}
+            pending_ids = [cid for cid in pending_ids if cid in want_set]
         mine_ids = pending_ids
         if shard is not None:
             task_id, n_shards = shard
@@ -202,6 +206,7 @@ def _run_optimisation(
             job_id=job.id,
             shard=shard,
             persist=array_task is None,
+            case_ids=pending_ids if want else None,
         )
         if array_task is not None:
             by_id = {s.case_id: s for s in study.samples}
@@ -299,14 +304,48 @@ def _run_optimisation(
 
     if kind == "optimisation_robustness":
         n_samples = int(payload.get("n_samples") or 24)
-        job.log(f"Robustness n_samples={n_samples}", source=source_tag)
+        job.log(
+            f"Robustness n_samples={n_samples}"
+            + (f" shard={array_task}/{array_count}" if shard else ""),
+            source=source_tag,
+        )
         study = opt_service.run_study_robustness(
             study,
             cfg=cfg,
             use_mock=use_mock,
             n_samples=n_samples,
+            n_workers=n_workers,
             repo_root=ROOT,
+            progress=progress,
+            shard=shard,
+            persist=array_task is None,
         )
+        if array_task is not None:
+            _write_shard(
+                job_dir,
+                array_task,
+                {
+                    "samples": [],
+                    "map_cells": [],
+                    "robustness_samples": list(
+                        (study.robustness_results or {}).get("samples") or []
+                    ),
+                    "robustness_meta": {
+                        "n_samples_total": n_samples,
+                        "objective_metric": (study.robustness_results or {}).get(
+                            "objective_metric"
+                        ),
+                    },
+                },
+            )
+            return {
+                "study_id": study.study_id,
+                "shard": array_task,
+                "n_robustness": len(
+                    (study.robustness_results or {}).get("samples") or []
+                ),
+                "executor": "hamilton",
+            }
         return {
             "study_id": study.study_id,
             "robustness": study.robustness_results,

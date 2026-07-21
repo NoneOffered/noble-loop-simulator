@@ -44,6 +44,29 @@ class ResultCache:
     def has(self, input_hash: str) -> bool:
         return self.get(input_hash) is not None
 
+    def delete(self, input_hash: str) -> bool:
+        """Remove one cached case by input hash. Returns True if a file was deleted."""
+        rel = self._index.pop(input_hash, None)
+        self._save_index()
+        removed = False
+        if rel:
+            path = self.study_dir / rel
+            if path.is_file():
+                try:
+                    path.unlink()
+                    removed = True
+                except OSError:
+                    pass
+        # Also try the conventional path if index was stale.
+        fallback = self.cache_dir / f"{input_hash}.json"
+        if fallback.is_file():
+            try:
+                fallback.unlink()
+                removed = True
+            except OSError:
+                pass
+        return removed
+
     def clear(self) -> int:
         """Delete all cached case results. Returns number of files removed."""
         n = 0

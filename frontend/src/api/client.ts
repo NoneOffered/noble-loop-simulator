@@ -297,17 +297,22 @@ export const api = {
       method: 'POST',
       body: '{}',
     }),
-  optClearCache: (id: string, resetSamples = true) =>
+  optClearCache: (id: string, opts: { resetSamples?: boolean; clearPlan?: boolean } = {}) =>
     request<{
       study: Record<string, unknown>;
       header: Record<string, unknown>;
       plan: Record<string, unknown>;
       cleared_files: number;
       samples_reset: number;
+      samples_removed?: number;
+      plan_cleared?: boolean;
       study_id: string;
     }>(`/api/optimisation/studies/${encodeURIComponent(id)}/clear-cache`, {
       method: 'POST',
-      body: JSON.stringify({ reset_samples: resetSamples }),
+      body: JSON.stringify({
+        reset_samples: opts.resetSamples ?? true,
+        clear_plan: opts.clearPlan ?? true,
+      }),
     }),
   optRunSampling: (
     id: string,
@@ -316,12 +321,41 @@ export const api = {
       max_cycles?: number | null;
       ca_step_deg?: number | null;
       n_workers?: number | null;
+      case_ids?: string[] | null;
     } = {},
   ) =>
     request<JobRecord>(`/api/optimisation/studies/${encodeURIComponent(id)}/run-sampling`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  optResetSample: (id: string, caseId: string) =>
+    request<{ study: Record<string, unknown>; header: Record<string, unknown> }>(
+      `/api/optimisation/studies/${encodeURIComponent(id)}/samples/${encodeURIComponent(caseId)}/reset`,
+      { method: 'POST', body: '{}' },
+    ),
+  optRerunSample: (
+    id: string,
+    caseId: string,
+    body: {
+      use_mock?: boolean;
+      max_cycles?: number | null;
+      ca_step_deg?: number | null;
+      n_workers?: number | null;
+      cancel_running_task?: boolean;
+      run_now?: boolean;
+    } = {},
+  ) =>
+    request<{
+      study: Record<string, unknown>;
+      header: Record<string, unknown>;
+      job?: JobRecord | null;
+      message?: string;
+      cancelled_slurm_task?: string | null;
+      case_id: string;
+    }>(
+      `/api/optimisation/studies/${encodeURIComponent(id)}/samples/${encodeURIComponent(caseId)}/rerun`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
   optFitSurrogate: (id: string) =>
     request<{
       study: Record<string, unknown>;

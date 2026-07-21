@@ -22,7 +22,7 @@ LogFn = Callable[[str], None]
 
 
 def scancel_job(slurm_id: str) -> None:
-    """Cancel a Slurm job on Hamilton."""
+    """Cancel a Slurm job or array task on Hamilton (e.g. ``123`` or ``123_45``)."""
     client = connect()
     try:
         code, out, err = _exec(client, f"scancel {slurm_id}", timeout=30)
@@ -30,6 +30,13 @@ def scancel_job(slurm_id: str) -> None:
             raise RuntimeError(f"scancel {slurm_id} failed: {err or out}")
     finally:
         client.close()
+
+
+def scancel_array_task(array_job_id: str, task_id: int) -> str:
+    """Cancel one array task. Returns the scancel target id."""
+    target = f"{array_job_id}_{int(task_id)}"
+    scancel_job(target)
+    return target
 
 
 def load_secrets() -> tuple[str, str]:
@@ -316,6 +323,7 @@ _OPT_ARRAY_KINDS = frozenset(
         "optimisation_map",
         "optimisation_confirm",
         "optimisation_smooth_confirm",
+        "optimisation_robustness",
     }
 )
 
@@ -498,6 +506,39 @@ def run_job_on_hamilton(
             raise RuntimeError(f"Could not parse job id from: {out!r}")
         slurm_id = m.group(1)
         job.hamilton_slurm_id = slurm_id
+        job.result = {
+            **(job.result or {}),
+            "study_id": str(payload.get("study_id") or ""),
+            "array_case_ids": [
+                str(x) for x in (payload.get("array_case_ids") or [])
+            ],
+            "hamilton_slurm_id": slurm_id,
+            "n_array_tasks": n_tasks if use_array else 1,
+        }
+        # Keep on-disk mapping for Re-run after API restarts.
+        study_id_disk = str(payload.get("study_id") or "")
+        if study_id_disk and use_array:
+            try:
+                meta_path = (
+                    repo_root / "results" / "opt_studies" / study_id_disk / "active_array.json"
+                )
+                meta_path.parent.mkdir(parents=True, exist_ok=True)
+                prev = {}
+                if meta_path.is_file():
+                    prev = json.loads(meta_path.read_text(encoding="utf-8"))
+                prev.update(
+                    {
+                        "study_id": study_id_disk,
+                        "hamilton_slurm_id": slurm_id,
+                        "array_case_ids": job.result.get("array_case_ids")
+                        or prev.get("array_case_ids")
+                        or [],
+                        "n_array_tasks": n_tasks,
+                    }
+                )
+                meta_path.write_text(json.dumps(prev, indent=2), encoding="utf-8")
+            except OSError:
+                pass
         log(f"Queued on Hamilton as Slurm job {slurm_id}" + (" (array)" if use_array else ""))
         job.progress = 0.05
 
@@ -516,6 +557,16 @@ def run_job_on_hamilton(
         }
         last_state = ""
         seen_lines: set[str] = set()
+        merged_shard_names: set[str] = set()
+        last_merge_t = 0.0
+        study_id_for_merge = str(payload.get("study_id") or "")
+        array_case_ids = payload.get("array_case_ids")
+        if isinstance(array_case_ids, list) and array_case_ids:
+            job.result = {
+                **(job.result or {}),
+                "study_id": study_id_for_merge,
+                "array_case_ids": [str(x) for x in array_case_ids],
+            }
 
         def emit_new(text: str, *, source: str = "hamilton") -> None:
             line = text.rstrip()
@@ -564,6 +615,30 @@ def run_job_on_hamilton(
                     job.progress = max(job.progress, min(0.95, 0.15 + 0.8 * done_frac))
                 else:
                     job.progress = min(0.85, job.progress + 0.02)
+                # Live-merge completed shards into local study so the UI table fills.
+                if (
+                    use_array
+                    and study_id_for_merge
+                    and (time.time() - last_merge_t) >= max(20.0, float(poll_s))
+                ):
+                    try:
+                        n_new = _incremental_merge_shards(
+                            client,
+                            remote_job_dir=remote_job_dir,
+                            repo_root=repo_root,
+                            study_id=study_id_for_merge,
+                            job_token=job_token,
+                            seen_names=merged_shard_names,
+                            log=log,
+                        )
+                        if n_new:
+                            emit_new(
+                                f"Live-merged {n_new} new shard file(s) into study "
+                                f"{study_id_for_merge}"
+                            )
+                    except Exception as exc:  # noqa: BLE001
+                        emit_new(f"Live shard merge skipped: {exc}")
+                    last_merge_t = time.time()
 
             if state in terminal:
                 break
@@ -638,6 +713,72 @@ def run_job_on_hamilton(
         return result
     finally:
         client.close()
+
+
+def _incremental_merge_shards(
+    client: paramiko.SSHClient,
+    *,
+    remote_job_dir: str,
+    repo_root: Path,
+    study_id: str,
+    job_token: str,
+    seen_names: set[str],
+    log: LogFn,
+) -> int:
+    """Download new shard JSON files and merge into the local study."""
+    from noble_loop.optimisation import service as opt_service
+
+    remote_shards = posixpath.join(remote_job_dir, "shards")
+    local_shards = repo_root / "results" / "hamilton_jobs" / job_token / "shards"
+    local_shards.mkdir(parents=True, exist_ok=True)
+
+    code, listing, _err = _exec(
+        client,
+        f"ls -1 {remote_shards}/*.json 2>/dev/null || true",
+        timeout=60,
+    )
+    del code
+    names: list[str] = []
+    for line in (listing or "").splitlines():
+        name = posixpath.basename(line.strip())
+        if not name or name.startswith("status_") or not name.endswith(".json"):
+            continue
+        if name in seen_names:
+            continue
+        names.append(name)
+    if not names:
+        return 0
+
+    sftp = client.open_sftp()
+    downloaded = 0
+    try:
+        for name in names:
+            remote = posixpath.join(remote_shards, name)
+            local = local_shards / name
+            try:
+                sftp.get(remote, str(local))
+                downloaded += 1
+            except OSError:
+                continue
+    finally:
+        sftp.close()
+
+    if downloaded == 0:
+        return 0
+    out = opt_service.merge_local_shard_dir(
+        study_id,
+        local_shards,
+        repo_root=repo_root,
+        seen_names=seen_names,
+    )
+    n_files = int(out.get("new_files") or 0)
+    if n_files:
+        log(
+            f"Live study update: +{n_files} shard(s), "
+            f"completed={out.get('completed')}/{out.get('total')} "
+            f"feasible={out.get('feasible')}"
+        )
+    return n_files
 
 
 def _single_job_state(client: paramiko.SSHClient, slurm_id: str) -> tuple[str, str]:

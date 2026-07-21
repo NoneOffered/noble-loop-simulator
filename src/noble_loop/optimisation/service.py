@@ -120,36 +120,185 @@ def clear_study_cache(
     study: OptimisationStudy,
     *,
     reset_samples: bool = True,
+    clear_plan: bool = True,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Wipe on-disk case cache and optionally reset samples to PENDING for re-run."""
+    """Wipe on-disk case cache and sample results.
+
+    ``reset_samples`` clears outputs/status so Submit re-runs.
+    ``clear_plan`` also discards the case list (Prepare sample plan again).
+    """
     cache = ResultCache(study_dir(study.study_id, repo_root))
     n_files = cache.clear()
     n_reset = 0
+    n_removed = 0
     if reset_samples and study.samples:
-        for case in study.samples:
-            if case.excluded:
-                continue
-            case.cached = False
-            case.status = FeasibilityClass.PENDING
-            case.status_reason = ""
-            case.error = ""
-            case.outputs = {}
-            case.constraint_values = {}
-            case.constraint_margins = {}
-            case.limiting_constraint = None
-            case.finished_at = None
-            case.job_id = None
-            n_reset += 1
+        if clear_plan:
+            n_removed = len(study.samples)
+            study.samples = []
+            n_reset = n_removed
+        else:
+            for case in study.samples:
+                if case.excluded:
+                    continue
+                case.cached = False
+                case.status = FeasibilityClass.PENDING
+                case.status_reason = ""
+                case.error = ""
+                case.outputs = {}
+                case.constraint_values = {}
+                case.constraint_margins = {}
+                case.limiting_constraint = None
+                case.finished_at = None
+                case.job_id = None
+                n_reset += 1
         study.stage = StudyStage.SAMPLING
         study.status = StudyStatus.SAMPLING
         study.surrogate_metrics = []
         study.map_cells = []
         study.optimisation_runs = []
         study.pareto_front = []
+        study.robustness_results = {}
         study.touch()
         save_study(study, repo_root)
-    return {"cleared_files": n_files, "samples_reset": n_reset, "study_id": study.study_id}
+    return {
+        "cleared_files": n_files,
+        "samples_reset": n_reset,
+        "samples_removed": n_removed,
+        "plan_cleared": bool(clear_plan and reset_samples),
+        "study_id": study.study_id,
+    }
+
+
+def reset_sample(
+    study: OptimisationStudy,
+    case_id: str,
+    *,
+    clear_cache: bool = True,
+    repo_root: Path | None = None,
+) -> SampleCase:
+    """Reset one sample to PENDING so it can be re-run."""
+    case = next((s for s in study.samples if s.case_id == case_id), None)
+    if case is None:
+        raise KeyError(case_id)
+    if clear_cache and case.input_hash:
+        ResultCache(study_dir(study.study_id, repo_root)).delete(case.input_hash)
+    case.cached = False
+    case.status = FeasibilityClass.PENDING
+    case.status_reason = ""
+    case.error = ""
+    case.outputs = {}
+    case.constraint_values = {}
+    case.constraint_margins = {}
+    case.limiting_constraint = None
+    case.finished_at = None
+    case.job_id = None
+    case.hamilton_slurm_id = None
+    case.excluded = False
+    case.exclude_reason = ""
+    study.stage = StudyStage.SAMPLING
+    study.status = StudyStatus.SAMPLING
+    study.touch()
+    save_study(study, repo_root)
+    return case
+
+
+def apply_shard_payloads(
+    study: OptimisationStudy,
+    shard_payloads: list[dict[str, Any]],
+    *,
+    repo_root: Path | None = None,
+    update_cache: bool = True,
+    persist: bool = True,
+) -> dict[str, Any]:
+    """Fold completed Hamilton shard JSON payloads into the local study."""
+    sample_by_id = {s.case_id: s for s in study.samples}
+    cell_by_key: dict[tuple[float, float], MapCell] = {
+        (float(c.speed_rpm), float(c.load_value)): c for c in study.map_cells
+    }
+    n_samples = 0
+    n_cells = 0
+    cache = ResultCache(study_dir(study.study_id, repo_root)) if update_cache else None
+    for data in shard_payloads:
+        for raw in data.get("samples") or []:
+            case = SampleCase.model_validate(raw)
+            sample_by_id[case.case_id] = case
+            n_samples += 1
+            if cache is not None and case.input_hash and case.status != FeasibilityClass.PENDING:
+                case.cached = True
+                cache.put(case.input_hash, case.model_dump(mode="json"))
+        for raw in data.get("map_cells") or []:
+            cell = MapCell.model_validate(raw)
+            cell_by_key[(float(cell.speed_rpm), float(cell.load_value))] = cell
+            n_cells += 1
+
+    if sample_by_id:
+        ordered: list[SampleCase] = []
+        seen: set[str] = set()
+        for s in study.samples:
+            ordered.append(sample_by_id.get(s.case_id, s))
+            seen.add(s.case_id)
+        for cid, s in sample_by_id.items():
+            if cid not in seen:
+                ordered.append(s)
+        study.samples = ordered
+
+    if cell_by_key:
+        if study.map_cells:
+            study.map_cells = [
+                cell_by_key.get((float(c.speed_rpm), float(c.load_value)), c)
+                for c in study.map_cells
+            ]
+            for key, cell in cell_by_key.items():
+                if not any(
+                    abs(float(c.speed_rpm) - key[0]) < 1e-9
+                    and abs(float(c.load_value) - key[1]) < 1e-9
+                    for c in study.map_cells
+                ):
+                    study.map_cells.append(cell)
+        else:
+            study.map_cells = list(cell_by_key.values())
+
+    study.touch()
+    if persist:
+        save_study(study, repo_root)
+    return {
+        "merged_samples": n_samples,
+        "merged_map_cells": n_cells,
+        "completed": study.n_completed_samples,
+        "feasible": study.n_feasible_samples,
+        "total": len(study.samples),
+    }
+
+
+def merge_local_shard_dir(
+    study_id: str,
+    shard_dir: Path,
+    *,
+    repo_root: Path | None = None,
+    seen_names: set[str] | None = None,
+) -> dict[str, Any]:
+    """Merge new ``*.json`` shard files from ``shard_dir`` into the local study."""
+    shard_dir = Path(shard_dir)
+    if not shard_dir.is_dir():
+        return {"merged_samples": 0, "new_files": 0}
+    study = load_study(study_id, repo_root)
+    payloads: list[dict[str, Any]] = []
+    new_names: list[str] = []
+    for path in sorted(shard_dir.glob("*.json")):
+        if path.name.startswith("status_"):
+            continue
+        if seen_names is not None and path.name in seen_names:
+            continue
+        payloads.append(json.loads(path.read_text(encoding="utf-8")))
+        new_names.append(path.name)
+    if not payloads:
+        return {"merged_samples": 0, "new_files": 0}
+    out = apply_shard_payloads(study, payloads, repo_root=repo_root, update_cache=True)
+    if seen_names is not None:
+        seen_names.update(new_names)
+    out["new_files"] = len(new_names)
+    return out
 
 
 def create_study(
@@ -293,6 +442,7 @@ def evaluate_pending_samples(
     job_id: str | None = None,
     shard: tuple[int, int] | None = None,
     persist: bool = True,
+    case_ids: list[str] | None = None,
 ) -> OptimisationStudy:
     """Evaluate PENDING samples (skip cache hits and invalid).
 
@@ -303,6 +453,8 @@ def evaluate_pending_samples(
     ``shard=(task_id, n_shards)`` evaluates ``pending[task_id::n_shards]`` only
     (for Slurm job arrays). Set ``persist=False`` when array workers write shard
     files so they do not race on ``study.json``.
+
+    ``case_ids`` restricts evaluation to those case ids (after pending filter).
     """
     from concurrent.futures import ProcessPoolExecutor, as_completed
 
@@ -313,10 +465,14 @@ def evaluate_pending_samples(
     # Constraint edits do not change input hashes — refresh status/margins first.
     reclassify_samples(study, repo_root=repo_root)
 
+    id_filter = {str(x) for x in case_ids} if case_ids else None
     pending = [
         s
         for s in study.samples
-        if s.status == FeasibilityClass.PENDING and not s.excluded and not s.cached
+        if s.status == FeasibilityClass.PENDING
+        and not s.excluded
+        and not s.cached
+        and (id_filter is None or s.case_id in id_filter)
     ]
     if shard is not None:
         task_id, n_shards = int(shard[0]), max(1, int(shard[1]))
@@ -410,6 +566,8 @@ def evaluate_pending_samples(
             except Exception as exc:  # noqa: BLE001
                 _apply_result(case, None, str(exc))
             _emit((i + 1) / max(n, 1), _progress_line(i + 1, n, case))
+            if persist:
+                save_study(study, repo_root)
     else:
         workers = effective_sweep_workers(n, n_workers)
         kind = "mock" if use_mock else "real"
@@ -437,6 +595,8 @@ def evaluate_pending_samples(
                 _idx, outputs, err, wtag = evaluate_sample_job(payloads[i])
                 _apply_result(case, outputs, err)
                 _emit((i + 1) / max(n, 1), _progress_line(i + 1, n, case), wtag)
+                if persist:
+                    save_study(study, repo_root)
         else:
             _emit(
                 0.0,
@@ -466,6 +626,8 @@ def evaluate_pending_samples(
                         _progress_line(done, n, pending[idx], workers=workers),
                         wtag,
                     )
+                    if persist:
+                        save_study(study, repo_root)
 
     by_id = {s.case_id: s for s in pending}
     study.samples = [by_id.get(s.case_id, s) for s in study.samples]
@@ -898,7 +1060,11 @@ def run_study_robustness(
     cfg: SimulatorConfig,
     use_mock: bool = False,
     n_samples: int = 24,
+    n_workers: int | None = None,
     repo_root: Path | None = None,
+    progress: Any = None,
+    shard: tuple[int, int] | None = None,
+    persist: bool = True,
 ) -> OptimisationStudy:
     from noble_loop.optimisation.robustness import run_robustness
 
@@ -915,8 +1081,12 @@ def run_study_robustness(
         n_samples=n_samples,
         seed=study.random_seed,
         use_mock=use_mock,
+        n_workers=n_workers,
+        progress=progress,
+        shard=shard,
     )
-    save_study(study, repo_root)
+    if persist:
+        save_study(study, repo_root)
     return study
 
 

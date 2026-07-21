@@ -30,6 +30,8 @@ def merge_shards(job_dir: Path) -> dict:
     }
     n_samples = 0
     n_cells = 0
+    robustness_samples: list[dict] = []
+    robustness_meta: dict = {}
     for path in sorted(shard_dir.glob("*.json")):
         if path.name.startswith("status_"):
             continue
@@ -42,6 +44,10 @@ def merge_shards(job_dir: Path) -> dict:
             cell = MapCell.model_validate(raw)
             cell_by_key[(float(cell.speed_rpm), float(cell.load_value))] = cell
             n_cells += 1
+        if data.get("robustness_samples"):
+            robustness_samples.extend(list(data["robustness_samples"]))
+        if data.get("robustness_meta"):
+            robustness_meta = dict(data["robustness_meta"])
 
     if sample_by_id:
         ordered = []
@@ -85,6 +91,28 @@ def merge_shards(job_dir: Path) -> dict:
     elif kind == "optimisation_smooth_confirm":
         study.stage = StudyStage.CONFIRMATION
         study.status = StudyStatus.OPTIMISING
+    elif kind == "optimisation_robustness" and robustness_samples:
+        from noble_loop.optimisation.robustness import summarize_robustness_samples
+
+        n_total = int(
+            robustness_meta.get("n_samples_total")
+            or payload.get("n_samples")
+            or len(robustness_samples)
+        )
+        metric = str(
+            robustness_meta.get("objective_metric")
+            or next(
+                (o.metric for o in study.objectives if o.enabled and o.primary),
+                "eta_brake_thermal",
+            )
+        )
+        study.robustness_results = summarize_robustness_samples(
+            robustness_samples,
+            n_samples=n_total,
+            obj_metric=metric,
+        )
+        study.stage = StudyStage.CONFIRMATION
+        study.status = StudyStatus.OPTIMISING
 
     study.touch()
     opt_service.save_study(study, ROOT)
@@ -92,6 +120,7 @@ def merge_shards(job_dir: Path) -> dict:
         "study_id": study.study_id,
         "merged_samples": n_samples,
         "merged_map_cells": n_cells,
+        "merged_robustness": len(robustness_samples),
         "completed": study.n_completed_samples,
         "feasible": study.n_feasible_samples,
         "total": len(study.samples),
@@ -99,6 +128,8 @@ def merge_shards(job_dir: Path) -> dict:
         "executor": "hamilton",
         "array_merge": True,
     }
+    if study.robustness_results:
+        result["robustness"] = study.robustness_results
     (job_dir / "result.json").write_text(
         json.dumps(result, indent=2, default=str), encoding="utf-8"
     )
