@@ -369,6 +369,54 @@ html[data-carbon-theme='g100'] .npl-plot-caption {
   color: #161616;
 }
 
+.npl-data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.78rem;
+}
+
+.npl-data-table th,
+.npl-data-table td {
+  border-bottom: 1px solid var(--npl-border);
+  padding: 0.35rem 0.5rem;
+  text-align: left;
+  vertical-align: top;
+  white-space: nowrap;
+}
+
+.npl-data-table th {
+  color: var(--npl-muted);
+  font-weight: 600;
+  position: sticky;
+  top: 0;
+  background: var(--npl-panel);
+  z-index: 1;
+}
+
+.npl-sweep-summary {
+  border: 1px solid var(--npl-border);
+  background: var(--npl-panel);
+  padding: 0.65rem 0.75rem;
+}
+
+.npl-sweep-summary__scroll {
+  max-height: 280px;
+  overflow: auto;
+  margin-top: 0.5rem;
+}
+
+.npl-sweep-summary__warn td {
+  background: rgba(218, 30, 40, 0.04);
+}
+
+.npl-sweep-summary__ok {
+  color: #198038;
+}
+
+html[data-carbon-theme='g100'] .npl-sweep-summary__ok {
+  color: #42be65;
+}
+
 .npl-msg-table {
   width: 100%;
   border-collapse: collapse;

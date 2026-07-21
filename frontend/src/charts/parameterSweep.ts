@@ -107,6 +107,63 @@ export function finiteNumber(raw: unknown): number | null {
   return Number.isFinite(v) ? v : null;
 }
 
+export function sweepRowConverged(row: Record<string, unknown>): boolean {
+  const v = row.converged;
+  if (v === true || v === 1) return true;
+  if (typeof v === 'string') return v.toLowerCase() === 'true';
+  return false;
+}
+
+/** Cycles executed for one sweep point (with optional max limit). */
+export function sweepCyclesLabel(row: Record<string, unknown>): string {
+  const run = finiteNumber(row.cycles_run);
+  const max = finiteNumber(row.max_cycles_limit);
+  if (run == null) return '—';
+  const n = Math.round(run);
+  if (sweepRowConverged(row)) return `${n}`;
+  if (max != null) return `${n} / ${Math.round(max)}`;
+  return `${n}`;
+}
+
+export interface SweepSummaryStats {
+  total: number;
+  converged: number;
+  failed: number;
+  minCycles: number | null;
+  maxCycles: number | null;
+  medianCycles: number | null;
+}
+
+export function sweepSummaryStats(rows: Record<string, unknown>[]): SweepSummaryStats {
+  const convergedRows = rows.filter((r) => sweepRowConverged(r));
+  const cycles = convergedRows
+    .map((r) => finiteNumber(r.cycles_run))
+    .filter((n): n is number => n != null)
+    .sort((a, b) => a - b);
+  const median =
+    cycles.length === 0
+      ? null
+      : cycles.length % 2 === 1
+        ? cycles[(cycles.length - 1) / 2]
+        : (cycles[cycles.length / 2 - 1] + cycles[cycles.length / 2]) / 2;
+  return {
+    total: rows.length,
+    converged: convergedRows.length,
+    failed: rows.length - convergedRows.length,
+    minCycles: cycles.length ? cycles[0] : null,
+    maxCycles: cycles.length ? cycles[cycles.length - 1] : null,
+    medianCycles: median,
+  };
+}
+
+export function formatAxisValue(id: SweepAxisId, raw: unknown): string {
+  const n = finiteNumber(raw);
+  if (n == null) return '—';
+  const step = axisDef(id).step;
+  const decimals = step >= 1 ? 0 : step >= 0.1 ? 1 : 2;
+  return n.toFixed(decimals);
+}
+
 function num(row: Record<string, unknown>, key: string): number | null {
   return finiteNumber(row[key]);
 }

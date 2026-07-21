@@ -492,6 +492,7 @@ def _kpi_row(
         "mdot_o2_kg_s": float(mdot_o2_kg_s),
         "converged": bool(result.converged),
         "cycles_run": int(result.cycles_run),
+        "max_cycles_limit": int(result.summary.get("max_cycles_limit") or result.cycles_run),
         "indicated_power_kW": float(perf.get("indicated_power_kW") or 0.0),
         "brake_power_est_kW": float(perf.get("brake_power_est_kW") or 0.0),
         "electric_power_est_kW": float(perf.get("electric_power_est_kW") or 0.0),

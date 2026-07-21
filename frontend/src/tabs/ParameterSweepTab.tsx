@@ -3,6 +3,7 @@ import { Button, NumberInput, Select, SelectItem, Toggle } from '@carbon/react';
 import { api } from '../api/client';
 import { PlotContainer } from '../components/PlotContainer';
 import { SweepKpiPicker } from '../components/PlotPicker';
+import { SweepSummaryTable } from '../components/SweepSummaryTable';
 import { SWEEP_KPI_DEFS } from '../charts/plotCatalog';
 import {
   FIG_HEIGHT_SINGLE,
@@ -459,6 +460,12 @@ export function ParameterSweepTab() {
 
       {rows.length > 0 && (
         <div style={{ display: 'grid', gap: '0.75rem' }}>
+          <SweepSummaryTable
+            rows={rows}
+            xAxis={xAxis}
+            seriesEnabled={seriesEnabled}
+            seriesAxis={seriesAxis}
+          />
           <SweepKpiPicker
             rows={rows}
             selected={kpiSeries.filter((k) => availableKpis.some((d) => d.key === k))}
