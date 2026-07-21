@@ -145,8 +145,8 @@
       "turbulence_convergence_tol_degCA": 0.01
     },
     "numerics": {
-      "ca_step_deg": 1.0,
-      "max_cycles": 25,
+      "ca_step_deg": 0.25,
+      "max_cycles": 50,
       "convergence_rel_tol": 0.005,
       "stop_on_convergence": true,
       "mass_residual_rel_tol": 0.0001,
@@ -261,8 +261,8 @@
       "speeds_rpm": null,
       "mdot_o2_g_s_list": null,
       "spark_timings_deg_aTDC": null,
-      "max_cycles": 25,
-      "ca_step_deg": 1.0,
+      "max_cycles": 50,
+      "ca_step_deg": 0.25,
       "notes": ""
     }
   ],

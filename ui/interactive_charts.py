@@ -2244,6 +2244,7 @@ def fig_load_map(
         "soc_deg": "SOC [deg aTDC]",
         "combustion_duration_deg": "Combustion duration [degCA]",
         "ISFC_g_per_kWh": "ISFC [g/kWh]",
+        "BSFC_g_per_kWh": "BSFC [g/kWh]",
         "brake_power_est_kW": "Brake power [kW]",
         "mdot_o2_g_s": "O₂ injection [g/s]",
         "load_pct": "O₂ injection [g/s]",

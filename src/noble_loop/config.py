@@ -288,8 +288,8 @@ class CombustionPlaceholderConfig(BaseModel):
 
 
 class NumericsConfig(BaseModel):
-    ca_step_deg: Annotated[float, Field(gt=0)] = 1.0
-    max_cycles: Annotated[int, Field(ge=1)] = 25
+    ca_step_deg: Annotated[float, Field(gt=0)] = 0.25
+    max_cycles: Annotated[int, Field(ge=1)] = 50
     convergence_rel_tol: Annotated[float, Field(gt=0)] = 5.0e-3
     # If True, exit the cycle loop once state convergence is met; if False, run to max_cycles.
     stop_on_convergence: bool = True
@@ -412,6 +412,9 @@ class CondenserConfig(BaseModel):
 
 class AutoignitionConfig(BaseModel):
     """Livengood–Wu end-gas autoignition overlay (enabled by default).
+
+    Computed only during Wiebe closed-cycle combustion (fired). Motored /
+    gas-exchange-only runs skip the integral entirely.
 
     Uses unburned-zone ``T_u`` and shared two-zone pressure ``P`` from the
     closed-cycle trajectory when ``combustion_zones: 2``. Does not replace

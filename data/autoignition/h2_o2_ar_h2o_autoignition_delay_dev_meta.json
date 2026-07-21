@@ -1,0 +1,79 @@
+{
+  "format": "noble_loop_autoignition_delay_v1",
+  "generation_date_utc": "2026-07-21T10:09:06.397043+00:00",
+  "mechanism_path": "C:\\Users\\User\\OneDrive - Durham University\\Documents\\GitHub\\noble-loop-simulator\\mechanisms\\wang_h2\\wang_h2.yaml",
+  "mechanism_sha256": "bde43866d1b652c6e85f309faba77bbb48fea7a6e92be3b28aa754b1b15dd6a4",
+  "cantera_version": "3.2.0",
+  "ignition_criterion": "time_of_max_dT_dt",
+  "secondary_criteria": {
+    "temperature_rise_K": 400.0,
+    "max_OH": true,
+    "max_dOH_dt": true
+  },
+  "reactor": "IdealGasReactor adiabatic constant-volume",
+  "solver_rtol": 1e-10,
+  "solver_atol": 1e-16,
+  "max_time_s": 1.0,
+  "tau_units": "s",
+  "pressure_units": "Pa",
+  "temperature_units": "K",
+  "dilution_basis": "wet_mole_fraction",
+  "species_definition": {
+    "X_H2O": "wet mole fraction of water",
+    "X_Ar": "wet mole fraction of argon",
+    "phi": "mole (X_H2/X_O2)/2",
+    "X_H2": "r*(2*phi)/(1+2*phi)",
+    "X_O2": "r/(1+2*phi)",
+    "r": "1-X_H2O-X_Ar"
+  },
+  "grids": {
+    "T_K": [
+      700.0,
+      850.0,
+      1000.0,
+      1200.0,
+      1400.0
+    ],
+    "p_Pa": [
+      100000.0,
+      1000000.0,
+      5000000.0,
+      10000000.0
+    ],
+    "phi": [
+      1.0
+    ],
+    "X_H2O": [
+      0.0,
+      0.2,
+      0.4
+    ],
+    "X_Ar": [
+      0.0,
+      0.4,
+      0.7
+    ]
+  },
+  "n_cases": 160,
+  "n_cases_raw_cartesian": 180,
+  "n_ignited": 124,
+  "n_no_ignition": 56,
+  "n_solver_failures": 0,
+  "invalid_dilution_policy": "skipped (X_H2O+X_Ar>=1 stored as NaN)",
+  "composition_definition": "X_H2O, X_Ar wet mole fractions; r=1-X_H2O-X_Ar; X_H2=r*(2*phi)/(1+2*phi); X_O2=r/(1+2*phi)",
+  "interpolation": "multilinear in log10(tau)",
+  "axes": [
+    "T_K",
+    "p_Pa",
+    "phi",
+    "X_H2O",
+    "X_Ar"
+  ],
+  "axis_sizes": {
+    "T_K": 5,
+    "p_Pa": 4,
+    "phi": 1,
+    "X_H2O": 3,
+    "X_Ar": 3
+  }
+}

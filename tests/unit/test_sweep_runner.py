@@ -368,12 +368,16 @@ def test_intake_flow_scales_with_rpm(cfg) -> None:
 
 @pytest.mark.unit
 def test_effective_sweep_workers() -> None:
-    cap = os.cpu_count() or 1
-    assert effective_sweep_workers(10, None) == min(10, cap)
-    assert effective_sweep_workers(10, 4) == 4
+    from noble_loop.api.executor import local_cpu_capacity
+
+    avail = local_cpu_capacity(reserve=1)
+    assert effective_sweep_workers(10, None) == min(10, avail)
+    assert effective_sweep_workers(10, 4) == min(10, 4, avail)
     assert effective_sweep_workers(2, 100) == 2
     assert effective_sweep_workers(1, None) == 1
     assert effective_sweep_workers(0, None) == 1
+    if avail >= 4:
+        assert effective_sweep_workers(100, 40) == min(40, avail)
 
 
 @pytest.mark.unit

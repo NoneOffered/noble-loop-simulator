@@ -42,6 +42,7 @@ export function AppBar() {
   const executor = useAppStore((s) => s.executor);
   const setExecutor = useAppStore((s) => s.setExecutor);
   const nWorkers = useAppStore((s) => s.nWorkers);
+  const maxWorkers = useAppStore((s) => s.maxWorkers);
   const setNWorkers = useAppStore((s) => s.setNWorkers);
   const openTab = useAppStore((s) => s.openTab);
   const validationErrors = useAppStore((s) => s.validationErrors);
@@ -92,6 +93,9 @@ export function AppBar() {
         <Button kind="ghost" size="sm" onClick={() => openTab('sweeps')}>
           Sweeps
         </Button>
+        <Button kind="ghost" size="sm" onClick={() => openTab('optimisation')}>
+          Optimisation
+        </Button>
         <Button
           className="npl-run-btn"
           kind="primary"
@@ -125,14 +129,14 @@ export function AppBar() {
         </Button>
         <div
           className="npl-workers-input"
-          title="Sweep parallel workers (1–32). Hamilton uses this for Slurm -c; local uses ProcessPool (Windows often stays at 1)."
+          title={`Workers = maximum parallel width (1–${maxWorkers}). Local: use free machine CPUs up to this max. Hamilton: take available shared-node idle CPUs up to this max (values ≤32 still mean auto/full available).`}
         >
           <label htmlFor="npl-n-workers">Workers</label>
           <input
             id="npl-n-workers"
             type="number"
             min={1}
-            max={32}
+            max={maxWorkers}
             step={1}
             value={nWorkers}
             disabled={running}

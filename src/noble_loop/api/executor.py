@@ -25,22 +25,89 @@ def set_executor(name: str) -> ExecutorName:
     return _executor
 
 
+# Soft cap for UI / API-requested worker counts.
+# Hamilton8 standard nodes: 128 CPU cores, ~246 GB RAM available to users.
+MAX_SWEEP_WORKERS = 128
+# Prefer bites that can start on ``shared``; full-node grabs often sit PENDING.
+DEFAULT_HAMILTON_PARALLEL = 32
+STARTABLE_HAMILTON_PARALLEL = 64
+# Leave headroom under the ~246 GB node limit when requesting --mem.
+HAMILTON_MEM_CEILING_GB = 240
+
+
+def hamilton_mem_for_cpus(cpus: int, *, per_cpu_gb: int = 2, floor_gb: int = 16) -> str:
+    """Slurm --mem string capped to a standard Hamilton node."""
+    cpus = max(1, int(cpus))
+    gb = min(HAMILTON_MEM_CEILING_GB, max(floor_gb, cpus * per_cpu_gb))
+    return f"{gb}G"
+
+
 def hamilton_defaults_for_kind(kind: str, n_points: int | None = None) -> dict:
-    """Slurm resource defaults by job kind."""
+    """Slurm resource defaults by job kind.
+
+    Defaults prefer a modest parallel width so jobs fit ``shared`` queue gaps.
+    Pending cases beyond that still run — they queue inside the process pool.
+    """
     if kind == "single":
         return {"cpus": 2, "mem": "8G", "time_limit": "1:0:0", "partition": "shared"}
     pts = max(1, int(n_points or 8))
-    cpus = min(32, max(4, pts))
+    soft = DEFAULT_HAMILTON_PARALLEL
+    if kind in ("optimisation_sampling", "optimisation_batch"):
+        cpus = min(soft, max(4, pts))
+        return {
+            "cpus": cpus,
+            "mem": hamilton_mem_for_cpus(cpus, floor_gb=32),
+            "time_limit": "24:0:0",
+            "partition": "shared",
+        }
+    if kind in (
+        "optimisation_map",
+        "optimisation_confirm",
+        "optimisation_smooth_confirm",
+        "optimisation_robustness",
+    ):
+        cpus = min(soft, max(2, pts))
+        return {
+            "cpus": cpus,
+            "mem": hamilton_mem_for_cpus(cpus, floor_gb=32),
+            "time_limit": "12:0:0",
+            "partition": "shared",
+        }
+    cpus = min(soft, max(4, pts))
     return {
         "cpus": cpus,
-        "mem": f"{max(16, cpus * 2)}G",
+        "mem": hamilton_mem_for_cpus(cpus),
         "time_limit": "4:0:0",
         "partition": "shared",
     }
 
 
-# Soft cap for UI / API-requested worker counts (Hamilton shared partition).
-MAX_SWEEP_WORKERS = 32
+def local_cpu_capacity(*, reserve: int = 1) -> int:
+    """Logical CPUs usable for local process pools (leave a little for the UI/OS)."""
+    total = max(1, int(os.cpu_count() or 1))
+    return max(1, total - max(0, int(reserve)))
+
+
+def resolve_local_workers(
+    n_points: int,
+    n_workers: int | None = None,
+    *,
+    soft_cap: int = DEFAULT_HAMILTON_PARALLEL,
+    hard_cap: int = MAX_SWEEP_WORKERS,
+    reserve: int = 1,
+) -> int:
+    """Local pool width: use available machine capacity up to a maximum.
+
+    ``n_workers`` is an optional ceiling (toolbar Workers). When omitted, use
+    all usable local CPUs (minus a small UI/OS reserve), capped by case count.
+    """
+    del soft_cap  # kept for call-site compatibility with Hamilton helpers
+    pts = max(1, int(n_points) if n_points and n_points > 0 else 1)
+    avail = local_cpu_capacity(reserve=reserve)
+    ceiling = min(hard_cap, pts, avail)
+    if n_workers is not None:
+        ceiling = min(ceiling, max(1, int(n_workers)))
+    return max(1, ceiling)
 
 
 def clamp_n_workers(n: int | None, *, n_points: int | None = None) -> int | None:
@@ -51,3 +118,55 @@ def clamp_n_workers(n: int | None, *, n_points: int | None = None) -> int | None
     if n_points is not None and n_points > 0:
         want = min(want, int(n_points))
     return want
+
+
+def resolve_flexible_cpus(
+    requested: int,
+    *,
+    n_points: int | None = None,
+    idle_cpus: int | None = None,
+    user_max: int | None = None,
+    soft_cap: int = DEFAULT_HAMILTON_PARALLEL,
+    hard_cap: int = MAX_SWEEP_WORKERS,
+    startable_cap: int = STARTABLE_HAMILTON_PARALLEL,
+    min_cpus: int = 4,
+    reserve: int = 16,
+) -> tuple[int, str]:
+    """Choose Slurm ``-c`` from live idle capacity.
+
+    Uses free capacity on a node, but caps the bite so the job is likely to
+    *start* on ``shared`` (near-full-node requests often sit PENDING/Resources).
+    Remaining cases still run in-pool.
+    """
+    pts = max(1, int(n_points) if n_points and n_points > 0 else int(requested) or 1)
+    ceiling = min(hard_cap, pts)
+    um = int(user_max) if user_max is not None and int(user_max) > 0 else None
+    if um is not None and um > soft_cap:
+        ceiling = min(ceiling, um)
+
+    # Always prefer a startable bite on shared (full-node asks often PENDING).
+    # user_max only lowers the ceiling; it does not force a near-full node grab.
+    take_cap = startable_cap
+
+    if idle_cpus is not None and idle_cpus >= 0:
+        # Leave free cores so shared can place the allocation (sinfo idle races).
+        headroom = max(int(reserve), int(0.15 * int(idle_cpus)))
+        usable = max(0, int(idle_cpus) - headroom)
+        if usable >= min_cpus:
+            fitted = max(min_cpus, min(ceiling, usable, take_cap))
+            return (
+                fitted,
+                f"flexible: startable share of capacity -> {fitted} cores "
+                f"(idle~{idle_cpus}, usable~{usable}, take_cap {take_cap}, "
+                f"ceiling {ceiling}, cases {pts})",
+            )
+        modest = min(ceiling, soft_cap, take_cap, max(min_cpus, usable or min_cpus))
+        return (
+            modest,
+            f"flexible: idle~{idle_cpus} (tight) -> requesting {modest} cores "
+            f"for a smaller queue slot (ceiling {ceiling})",
+        )
+
+    fallback = min(ceiling, soft_cap, take_cap)
+    return fallback, f"using {fallback} cores (no idle probe; ceiling {ceiling})"
+

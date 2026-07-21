@@ -25,7 +25,7 @@ import pandas as pd
 from noble_loop.plotting import figure_size, stamp_figure
 
 from noble_loop.config import SimulatorConfig
-from noble_loop.diagnostics import engine_performance, resolve_run_wiebe_params
+from noble_loop.diagnostics import engine_performance, export_sweep_point_ca, resolve_run_wiebe_params
 from noble_loop.engine import Engine, SimulationResult
 
 
@@ -495,6 +495,7 @@ def _kpi_row(
         "max_cycles_limit": int(result.summary.get("max_cycles_limit") or result.cycles_run),
         "indicated_power_kW": float(perf.get("indicated_power_kW") or 0.0),
         "brake_power_est_kW": float(perf.get("brake_power_est_kW") or 0.0),
+        "brake_torque_Nm": float(perf.get("brake_torque_Nm") or 0.0),
         "electric_power_est_kW": float(perf.get("electric_power_est_kW") or 0.0),
         "IMEP_bar_mean": float(perf.get("IMEP_bar_mean") or 0.0),
         "CMEP_bar_mean": float(perf.get("CMEP_bar_mean") or 0.0),
@@ -508,6 +509,8 @@ def _kpi_row(
         "eta_indicated_thermal": float(perf.get("eta_indicated_thermal") or 0.0),
         "eta_brake_thermal": float(perf.get("eta_brake_thermal") or 0.0),
         "ISFC_g_per_kWh": float(perf.get("ISFC_g_per_kWh") or float("nan")),
+        "BSFC_g_per_kWh": float(perf.get("BSFC_g_per_kWh") or float("nan")),
+        "system_total_mass_kg": float(perf.get("system_total_mass_kg") or float("nan")),
         "volumetric_efficiency_mean": float(
             perf.get("volumetric_efficiency_mean") or float("nan")
         ),
@@ -656,8 +659,8 @@ class SweepSpec:
     speeds_rpm: Sequence[float]
     mdot_o2_g_s: Sequence[float]
     mode: str = "fired"
-    max_cycles: int = 25
-    ca_step_deg: float = 2.0
+    max_cycles: int = 50
+    ca_step_deg: float = 0.25
     system_pressure_Pa: float | None = None
     intake_pressure_Pa: float | None = None  # legacy alias for system_pressure_Pa
     intake_temperature_K: float | None = None
@@ -665,14 +668,22 @@ class SweepSpec:
 
 
 def effective_sweep_workers(n_points: int, n_workers: int | None = None) -> int:
-    """Return worker count for a sweep (≥1, ≤ n_points, ≤ available CPUs)."""
+    """Return worker count for a sweep / opt pool (≥1, ≤ n_points).
+
+    On Slurm, honour the allocation. Locally, take available machine capacity
+    up to an optional Workers maximum (see ``resolve_local_workers``).
+    """
     if n_points <= 1:
         return 1
-    # Prefer Slurm allocation when running on Hamilton.
+    # Prefer Slurm / explicit env allocation when running on Hamilton.
     slurm = os.environ.get("SLURM_CPUS_PER_TASK") or os.environ.get("NPL_N_WORKERS")
-    cap = int(slurm) if slurm else (os.cpu_count() or 1)
-    want = cap if n_workers is None else max(1, int(n_workers))
-    return min(want, n_points, cap)
+    if slurm:
+        cap = max(1, int(slurm))
+        want = cap if n_workers is None else max(1, int(n_workers))
+        return min(want, n_points, cap)
+    from noble_loop.api.executor import resolve_local_workers
+
+    return resolve_local_workers(n_points, n_workers)
 
 
 def _failed_sweep_row(
@@ -709,13 +720,15 @@ def _sweep_point_job(
         float | None,
         float | None,
         float | None,
+        str | None,
     ],
 ) -> tuple[int, dict[str, Any]]:
     """Run one (speed, ṁ_O₂) point in a worker process."""
-    idx, cfg_dict, mode, rpm, o2_g_s, max_cycles, ca_step_deg, system_P, intake_T = payload
+    *core, points_dir = payload
+    idx, cfg_dict, mode, rpm, o2_g_s, max_cycles, ca_step_deg, system_P, intake_T = core
     cfg = SimulatorConfig.model_validate(cfg_dict)
     try:
-        row, _ = run_operating_point(
+        row, result = run_operating_point(
             cfg,
             mode=mode,
             speed_rpm=rpm,
@@ -727,6 +740,10 @@ def _sweep_point_job(
             progress=None,
         )
         row.setdefault("error", "")
+        if points_dir and not row.get("error"):
+            pt_dir = Path(points_dir) / f"pt_{idx:03d}"
+            export_sweep_point_ca(result, pt_dir)
+            row["point_dir"] = str(pt_dir)
     except Exception as exc:  # noqa: BLE001 — isolate worker failures
         row = _failed_sweep_row(
             speed_rpm=float(rpm), mdot_o2_g_s=float(o2_g_s), error=str(exc)
@@ -754,7 +771,7 @@ def _run_sweep_sequential(
                 f"| mdot_loop={mdot_loop:.4e}"
             )
         try:
-            row, _ = run_operating_point(
+            row, result = run_operating_point(
                 cfg,
                 mode=spec.mode,
                 speed_rpm=float(rpm),
@@ -767,6 +784,10 @@ def _run_sweep_sequential(
                 log_engine_cycles=False,
             )
             row.setdefault("error", "")
+            if not row.get("error"):
+                pt_dir = Path("results") / "sweeps" / "points" / f"pt_{i - 1:03d}"
+                export_sweep_point_ca(result, pt_dir)
+                row["point_dir"] = str(pt_dir)
         except Exception as exc:  # noqa: BLE001 — keep sweep going
             if progress:
                 progress(f"Sweep point FAILED @ {rpm:.0f} rpm / {o2_g_s:.2f} g/s: {exc}")
@@ -787,6 +808,7 @@ def _run_sweep_parallel(
 ) -> list[dict[str, Any]]:
     total = len(pts)
     cfg_dict = cfg.model_dump(mode="python")
+    points_dir = str(Path("results") / "sweeps" / "points")
     payloads = [
         (
             i,
@@ -798,6 +820,7 @@ def _run_sweep_parallel(
             spec.ca_step_deg,
             spec.system_pressure_Pa or spec.intake_pressure_Pa,
             spec.intake_temperature_K,
+            points_dir,
         )
         for i, (rpm, o2_g_s) in enumerate(pts)
     ]
@@ -856,8 +879,8 @@ def run_full_load_curve(
     speeds_rpm: Sequence[float],
     mdot_o2_g_s: float = STANDARD_O2_MDOT_G_S,
     mode: str = "fired",
-    max_cycles: int = 25,
-    ca_step_deg: float = 2.0,
+    max_cycles: int = 50,
+    ca_step_deg: float = 0.25,
     intake_pressure_Pa: float | None = None,
     system_pressure_Pa: float | None = None,
     intake_temperature_K: float | None = None,
@@ -890,8 +913,8 @@ def run_spark_timing_sweep(
     speed_rpm: float,
     mdot_o2_g_s: float = STANDARD_O2_MDOT_G_S,
     mode: str = "fired",
-    max_cycles: int = 25,
-    ca_step_deg: float = 2.0,
+    max_cycles: int = 50,
+    ca_step_deg: float = 0.25,
     intake_pressure_Pa: float | None = None,
     system_pressure_Pa: float | None = None,
     intake_temperature_K: float | None = None,
@@ -937,7 +960,14 @@ def run_spark_timing_sweep(
                 )
                 row["spark_timing_deg_aTDC"] = float(spark)
             rows.append(row)
-        return pd.DataFrame(rows)
+        df = pd.DataFrame(rows)
+        mbt = summarize_mbt_spark(df)
+        if progress and mbt:
+            progress(
+                f"MBT @ {mbt['mbt_spark_timing_deg_aTDC']:.1f}° aTDC | "
+                f"T_b={mbt['mbt_brake_torque_Nm']:.1f} N·m"
+            )
+        return df
 
     if progress:
         progress(f"Parallel spark sweep: {len(sparks)} points on {workers} workers")
@@ -978,7 +1008,14 @@ def run_spark_timing_sweep(
                         f"Spark sweep {done}/{len(sparks)} ({workers} workers): "
                         f"spark={spark:.1f}° aTDC | {rpm:.0f} rpm | O₂={o2:.2f} g/s"
                     )
-    return pd.DataFrame([r for r in rows_out if r is not None])
+    df = pd.DataFrame([r for r in rows_out if r is not None])
+    mbt = summarize_mbt_spark(df)
+    if progress and mbt:
+        progress(
+            f"MBT @ {mbt['mbt_spark_timing_deg_aTDC']:.1f}° aTDC | "
+            f"T_b={mbt['mbt_brake_torque_Nm']:.1f} N·m"
+        )
+    return df
 
 
 def run_compression_ratio_sweep(
@@ -988,8 +1025,8 @@ def run_compression_ratio_sweep(
     speed_rpm: float,
     mdot_o2_g_s: float = STANDARD_O2_MDOT_G_S,
     mode: str = "fired",
-    max_cycles: int = 25,
-    ca_step_deg: float = 2.0,
+    max_cycles: int = 50,
+    ca_step_deg: float = 0.25,
     intake_pressure_Pa: float | None = None,
     system_pressure_Pa: float | None = None,
     intake_temperature_K: float | None = None,
@@ -1090,8 +1127,8 @@ def run_valve_timing_sweep(
     speed_rpm: float,
     mdot_o2_g_s: float = STANDARD_O2_MDOT_G_S,
     mode: str = "fired",
-    max_cycles: int = 25,
-    ca_step_deg: float = 2.0,
+    max_cycles: int = 50,
+    ca_step_deg: float = 0.25,
     intake_duration_deg: float | None = None,
     exhaust_duration_deg: float | None = None,
     intake_pressure_Pa: float | None = None,
@@ -1488,6 +1525,7 @@ def plot_load_map(
         "FMEP_bar_mean": "Friction MEP map",
         "BMEP_bar_mean": "Brake MEP map",
         "brake_power_est_kW": "Brake power map",
+        "brake_torque_Nm": "Brake torque (MBT) map",
         "eta_indicated_thermal": "Indicated efficiency map",
         "eta_brake_thermal": "Brake efficiency map",
         "P_peak_bar": "Max in-cylinder pressure map",
@@ -1496,6 +1534,8 @@ def plot_load_map(
         "soc_deg": "SOC map",
         "combustion_duration_deg": "Combustion duration map",
         "ISFC_g_per_kWh": "ISFC map",
+        "BSFC_g_per_kWh": "BSFC map",
+        "system_total_mass_kg": "Total system mass map",
     }
     title = labels.get(quantity, quantity)
     fig = fig_load_map(df, quantity=quantity, y_column=y_column)
@@ -1510,6 +1550,37 @@ def save_sweep_csv(df: pd.DataFrame, path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(path, index=False)
     return path
+
+
+def summarize_mbt_spark(df: pd.DataFrame) -> dict[str, Any]:
+    """Spark timing [deg aTDC] and brake torque at MBT from a spark-timing sweep."""
+    if df is None or df.empty:
+        return {}
+    sub = df.copy()
+    if "error" in sub.columns:
+        sub = sub[sub["error"].astype(str).str.strip() == ""]
+    if sub.empty or "spark_timing_deg_aTDC" not in sub.columns:
+        return {}
+
+    torque_col = "brake_torque_Nm"
+    if torque_col not in sub.columns:
+        if "brake_power_est_kW" in sub.columns and "speed_rpm" in sub.columns:
+            from noble_loop.diagnostics import shaft_torque_Nm
+
+            sub = sub.copy()
+            sub[torque_col] = [
+                shaft_torque_Nm(float(p) * 1000.0, float(r))
+                for p, r in zip(sub["brake_power_est_kW"], sub["speed_rpm"], strict=True)
+            ]
+        else:
+            return {}
+
+    best = sub.loc[sub[torque_col].astype(float).idxmax()]
+    return {
+        "mbt_spark_timing_deg_aTDC": float(best["spark_timing_deg_aTDC"]),
+        "mbt_brake_torque_Nm": float(best[torque_col]),
+        "mbt_brake_power_est_kW": float(best.get("brake_power_est_kW") or float("nan")),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1597,8 +1668,8 @@ def run_parameter_sweep(
     intake_temperature_K: float | None = None,
     valve_event: str = "ivc",
     mode: str = "fired",
-    max_cycles: int = 25,
-    ca_step_deg: float = 2.0,
+    max_cycles: int = 50,
+    ca_step_deg: float = 0.25,
     n_workers: int | None = None,
     progress: ProgressFn = None,
 ) -> pd.DataFrame:
@@ -1635,6 +1706,13 @@ def run_parameter_sweep(
         for x_val in x_vals
     ]
     n_jobs = len(points)
+    # Fresh CA archive for this sweep (click-through from summary table).
+    points_root = Path("results") / "sweeps" / "points"
+    if points_root.exists():
+        import shutil
+
+        shutil.rmtree(points_root, ignore_errors=True)
+    points_root.mkdir(parents=True, exist_ok=True)
     workers = (
         1
         if sys.platform == "win32" and n_workers is None
@@ -1798,7 +1876,7 @@ def _parameter_point_job(
     _apply(x_ax, float(x_val))
 
     try:
-        row, _ = run_operating_point(
+        row, result = run_operating_point(
             point_cfg,
             mode=mode,
             speed_rpm=rpm,
@@ -1813,6 +1891,10 @@ def _parameter_point_job(
             log_engine_cycles=False,
         )
         row.setdefault("error", "")
+        if not row.get("error"):
+            pt_dir = Path("results") / "sweeps" / "points" / f"pt_{index:03d}"
+            export_sweep_point_ca(result, pt_dir)
+            row["point_dir"] = str(pt_dir)
     except Exception as exc:  # noqa: BLE001
         row = _failed_sweep_row(speed_rpm=rpm, mdot_o2_g_s=o2, error=str(exc))
 

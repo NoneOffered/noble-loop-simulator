@@ -164,6 +164,29 @@ export function formatAxisValue(id: SweepAxisId, raw: unknown): string {
   return n.toFixed(decimals);
 }
 
+/** Best spark timing and brake torque from a spark-timing sweep table. */
+export function sparkMbtFromRows(
+  rows: Record<string, unknown>[],
+): { spark_deg: number; torque_Nm: number } | null {
+  let best: { spark: number; torque: number } | null = null;
+  for (const r of rows) {
+    const err = String(r.error ?? '').trim();
+    if (err) continue;
+    const spark = finiteNumber(r.spark_timing_deg_aTDC) ?? finiteNumber(r.x_value);
+    let torque = finiteNumber(r.brake_torque_Nm);
+    if (torque == null) {
+      const pKw = finiteNumber(r.brake_power_est_kW);
+      const rpm = finiteNumber(r.speed_rpm);
+      if (pKw != null && rpm != null && rpm > 0) {
+        torque = (pKw * 1000 * 60) / (2 * Math.PI * rpm);
+      }
+    }
+    if (spark == null || torque == null) continue;
+    if (!best || torque > best.torque) best = { spark, torque };
+  }
+  return best ? { spark_deg: best.spark, torque_Nm: best.torque } : null;
+}
+
 function num(row: Record<string, unknown>, key: string): number | null {
   return finiteNumber(row[key]);
 }

@@ -203,8 +203,8 @@ autoignition:
   # octane_number: 90.0                 # douaud_eyzat only
 
 numerics:
-  ca_step_deg: 1.0
-  max_cycles: 25
+  ca_step_deg: 0.25
+  max_cycles: 50
   convergence_rel_tol: 5.0e-3
   mass_residual_rel_tol: 1.0e-4
   energy_residual_rel_tol: 5.0e-2

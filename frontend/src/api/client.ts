@@ -151,9 +151,12 @@ export const api = {
       executor?: 'local' | 'hamilton';
     }>('/api/jobs/status'),
   getExecutor: () =>
-    request<{ executor: 'local' | 'hamilton'; env_default: string; hint: string }>(
-      '/api/jobs/executor',
-    ),
+    request<{
+      executor: 'local' | 'hamilton';
+      env_default: string;
+      hint: string;
+      max_workers?: number;
+    }>('/api/jobs/executor'),
   setExecutor: (executor: 'local' | 'hamilton') =>
     request<{ executor: 'local' | 'hamilton' }>('/api/jobs/executor', {
       method: 'PUT',
@@ -200,8 +203,11 @@ export const api = {
       SOC_deg_aTDC: number;
       alpha: number;
     }>(`/api/results/duration-map?soc_deg=${soc_deg}`),
-  cyclePlot: (cylinder_id = 1) =>
-    request<{
+  cyclePlot: (cylinder_id = 1, out_dir?: string) => {
+    const q = new URLSearchParams();
+    q.set('cylinder_id', String(cylinder_id));
+    if (out_dir) q.set('out_dir', out_dir);
+    return request<{
       period_deg: number;
       cylinder_id: number;
       series: Record<string, { theta_deg: number[]; values: number[] }>;
@@ -211,7 +217,8 @@ export const api = {
         kind: string;
         color: string;
       }[];
-    }>(`/api/results/cycle-plot?cylinder_id=${cylinder_id}`),
+    }>(`/api/results/cycle-plot?${q.toString()}`);
+  },
   balances: (out_dir?: string) =>
     request<{
       out_dir: string;
@@ -257,4 +264,115 @@ export const api = {
         };
       };
     }>(`/api/results/balances${out_dir ? `?out_dir=${encodeURIComponent(out_dir)}` : ''}`),
+
+  // --- Optimisation studies ---
+  optCatalogue: () => request<Record<string, unknown>>('/api/optimisation/catalogue'),
+  optListStudies: () =>
+    request<{ studies: Record<string, unknown>[] }>('/api/optimisation/studies'),
+  optCreateStudy: (body: { name?: string; description?: string; preset?: string } = {}) =>
+    request<{ study: Record<string, unknown>; header: Record<string, unknown> }>(
+      '/api/optimisation/studies',
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  optGetStudy: (id: string) =>
+    request<{ study: Record<string, unknown>; header: Record<string, unknown> }>(
+      `/api/optimisation/studies/${encodeURIComponent(id)}`,
+    ),
+  optDeleteStudy: (id: string) =>
+    request<{ ok: boolean; study_id: string }>(
+      `/api/optimisation/studies/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+  optPatchStudy: (id: string, patch: Record<string, unknown>) =>
+    request<{ study: Record<string, unknown>; header: Record<string, unknown> }>(
+      `/api/optimisation/studies/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify({ patch }) },
+    ),
+  optPrepareSampling: (id: string) =>
+    request<{
+      study: Record<string, unknown>;
+      header: Record<string, unknown>;
+      plan: Record<string, unknown>;
+    }>(`/api/optimisation/studies/${encodeURIComponent(id)}/prepare-sampling`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  optClearCache: (id: string, resetSamples = true) =>
+    request<{
+      study: Record<string, unknown>;
+      header: Record<string, unknown>;
+      plan: Record<string, unknown>;
+      cleared_files: number;
+      samples_reset: number;
+      study_id: string;
+    }>(`/api/optimisation/studies/${encodeURIComponent(id)}/clear-cache`, {
+      method: 'POST',
+      body: JSON.stringify({ reset_samples: resetSamples }),
+    }),
+  optRunSampling: (
+    id: string,
+    body: {
+      use_mock?: boolean;
+      max_cycles?: number | null;
+      ca_step_deg?: number | null;
+      n_workers?: number | null;
+    } = {},
+  ) =>
+    request<JobRecord>(`/api/optimisation/studies/${encodeURIComponent(id)}/run-sampling`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  optFitSurrogate: (id: string) =>
+    request<{
+      study: Record<string, unknown>;
+      header: Record<string, unknown>;
+      quality: Record<string, unknown>;
+    }>(`/api/optimisation/studies/${encodeURIComponent(id)}/fit-surrogate`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  optOptimise: (
+    id: string,
+    body: { use_mock?: boolean; confirm?: boolean; n_workers?: number } = {},
+  ) =>
+    request<JobRecord>(`/api/optimisation/studies/${encodeURIComponent(id)}/optimise`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  optExport: (id: string, draft = false) =>
+    request<{ paths: Record<string, string>; disclaimer: string; draft: boolean }>(
+      `/api/optimisation/studies/${encodeURIComponent(id)}/export`,
+      { method: 'POST', body: JSON.stringify({ draft }) },
+    ),
+  optAdaptiveSample: (id: string, n_new = 8) =>
+    request<{ study: Record<string, unknown>; header: Record<string, unknown> }>(
+      `/api/optimisation/studies/${encodeURIComponent(id)}/adaptive-sample`,
+      { method: 'POST', body: JSON.stringify({ n_new }) },
+    ),
+  optSmoothMaps: (
+    id: string,
+    body: { confirm_after?: boolean; use_mock?: boolean; n_workers?: number } = {},
+  ) =>
+    request<{
+      job?: JobRecord;
+      study: Record<string, unknown>;
+      header?: Record<string, unknown>;
+    }>(`/api/optimisation/studies/${encodeURIComponent(id)}/smooth-maps`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  optRobustness: (
+    id: string,
+    body: { use_mock?: boolean; n_samples?: number; n_workers?: number } = {},
+  ) =>
+    request<{
+      study?: Record<string, unknown>;
+      header?: Record<string, unknown>;
+      robustness?: Record<string, unknown>;
+      job?: JobRecord;
+      executor?: string;
+    }>(`/api/optimisation/studies/${encodeURIComponent(id)}/robustness`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 };

@@ -90,6 +90,27 @@ def system_total_mass_from_convergence_df(df: pd.DataFrame) -> pd.Series:
     return df[present].apply(pd.to_numeric, errors="coerce").sum(axis=1)
 
 
+def last_system_total_mass_kg(summary: Mapping[str, Any] | None) -> float:
+    """Total gas-path inventory [kg] at end of the last recorded cycle."""
+    if not summary:
+        return float("nan")
+    hist = summary.get("convergence_history") or []
+    if not hist:
+        return float("nan")
+    last = hist[-1]
+    m = last.get("m_system_total_kg")
+    if m is not None:
+        v = float(m)
+        if np.isfinite(v):
+            return v
+    df = pd.DataFrame(hist)
+    total = system_total_mass_from_convergence_df(df)
+    if total.empty:
+        return float("nan")
+    v = float(total.iloc[-1])
+    return v if np.isfinite(v) else float("nan")
+
+
 def figure_size(
     *,
     width: float = DEFAULT_FIG_WIDTH_IN,

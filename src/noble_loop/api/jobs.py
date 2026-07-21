@@ -356,8 +356,8 @@ def run_sweep_job(
             speeds_rpm=payload["speeds_rpm"],
             mdot_o2_g_s=float(payload["mdot_o2_g_s"]),
             mode=payload.get("mode", "fired"),
-            max_cycles=int(payload.get("max_cycles", 25)),
-            ca_step_deg=float(payload.get("ca_step_deg", 2.0)),
+            max_cycles=int(payload.get("max_cycles", 50)),
+            ca_step_deg=float(payload.get("ca_step_deg", 0.25)),
             system_pressure_Pa=payload.get("system_pressure_Pa"),
             intake_temperature_K=payload.get("intake_temperature_K"),
             n_workers=n_workers,
@@ -370,8 +370,8 @@ def run_sweep_job(
                 speeds_rpm=payload["speeds_rpm"],
                 mdot_o2_g_s=payload["mdot_o2_g_s_list"],
                 mode=payload.get("mode", "fired"),
-                max_cycles=int(payload.get("max_cycles", 25)),
-                ca_step_deg=float(payload.get("ca_step_deg", 2.0)),
+                max_cycles=int(payload.get("max_cycles", 50)),
+                ca_step_deg=float(payload.get("ca_step_deg", 0.25)),
                 system_pressure_Pa=payload.get("system_pressure_Pa"),
                 intake_temperature_K=payload.get("intake_temperature_K"),
                 n_workers=n_workers,
@@ -385,8 +385,8 @@ def run_sweep_job(
             speed_rpm=float(payload["speed_rpm"]),
             mdot_o2_g_s=float(payload["mdot_o2_g_s"]),
             mode=payload.get("mode", "fired"),
-            max_cycles=int(payload.get("max_cycles", 25)),
-            ca_step_deg=float(payload.get("ca_step_deg", 2.0)),
+            max_cycles=int(payload.get("max_cycles", 50)),
+            ca_step_deg=float(payload.get("ca_step_deg", 0.25)),
             system_pressure_Pa=payload.get("system_pressure_Pa"),
             intake_temperature_K=payload.get("intake_temperature_K"),
             n_workers=n_workers,
@@ -401,8 +401,8 @@ def run_sweep_job(
             speed_rpm=float(payload["speed_rpm"]),
             mdot_o2_g_s=float(payload["mdot_o2_g_s"]),
             mode=payload.get("mode", "fired"),
-            max_cycles=int(payload.get("max_cycles", 25)),
-            ca_step_deg=float(payload.get("ca_step_deg", 2.0)),
+            max_cycles=int(payload.get("max_cycles", 50)),
+            ca_step_deg=float(payload.get("ca_step_deg", 0.25)),
             system_pressure_Pa=payload.get("system_pressure_Pa"),
             intake_temperature_K=payload.get("intake_temperature_K"),
             n_workers=n_workers,
@@ -425,8 +425,8 @@ def run_sweep_job(
             intake_temperature_K=payload.get("intake_temperature_K"),
             valve_event=str(payload.get("valve_event") or payload.get("axis") or "ivc"),
             mode=payload.get("mode", "fired"),
-            max_cycles=int(payload.get("max_cycles", 25)),
-            ca_step_deg=float(payload.get("ca_step_deg", 2.0)),
+            max_cycles=int(payload.get("max_cycles", 50)),
+            ca_step_deg=float(payload.get("ca_step_deg", 0.25)),
             n_workers=n_workers,
             progress=progress,
         )
@@ -440,8 +440,8 @@ def run_sweep_job(
             speed_rpm=float(payload["speed_rpm"]),
             mdot_o2_g_s=float(payload["mdot_o2_g_s"]),
             mode=payload.get("mode", "fired"),
-            max_cycles=int(payload.get("max_cycles", 25)),
-            ca_step_deg=float(payload.get("ca_step_deg", 2.0)),
+            max_cycles=int(payload.get("max_cycles", 50)),
+            ca_step_deg=float(payload.get("ca_step_deg", 0.25)),
             system_pressure_Pa=payload.get("system_pressure_Pa"),
             intake_temperature_K=payload.get("intake_temperature_K"),
             n_workers=n_workers,
@@ -453,8 +453,15 @@ def run_sweep_job(
     out_csv = Path(out_csv)
     save_sweep_csv(df, out_csv)
     records = df.where(df.notna(), None).to_dict(orient="records")
-    return {
+    result: dict[str, Any] = {
         "csv": str(out_csv.resolve()),
         "n_points": len(df),
         "rows": records,
     }
+    if kind == "spark_timing":
+        from ui.sweep_runner import summarize_mbt_spark
+
+        mbt = summarize_mbt_spark(df)
+        if mbt:
+            result["mbt"] = mbt
+    return result

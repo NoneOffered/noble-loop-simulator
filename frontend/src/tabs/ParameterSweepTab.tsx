@@ -125,6 +125,19 @@ export function ParameterSweepTab() {
   const form = useAppStore((s) => s.sweepForm);
   const patch = useAppStore((s) => s.patchSweepForm);
   const seed = useAppStore((s) => s.seedSweepFormFromProject);
+  const openTab = useAppStore((s) => s.openTab);
+
+  const handleRowClick = (row: Record<string, unknown>) => {
+    const pointDir = String(row.point_dir ?? '').trim();
+    if (!pointDir) {
+      setErr(
+        'This sweep CSV has no saved crank-angle archives (point_dir). Re-run the parameter sweep once — each point is now written under results/sweeps/points/.',
+      );
+      return;
+    }
+    useAppStore.setState({ sweepPointDetail: { row, outDir: pointDir } });
+    openTab('sweep_point');
+  };
 
   useEffect(() => {
     seed();
@@ -465,6 +478,7 @@ export function ParameterSweepTab() {
             xAxis={xAxis}
             seriesEnabled={seriesEnabled}
             seriesAxis={seriesAxis}
+            onRowClick={(row) => handleRowClick(row)}
           />
           <SweepKpiPicker
             rows={rows}

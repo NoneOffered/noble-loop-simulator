@@ -1883,6 +1883,11 @@ def _render_results_rail(cfg, out_dir: Path, mdot_o2_g_s: float) -> None:
         st.divider()
         st.metric("Indicated power", f"{perf.get('indicated_power_kW', 0):.2f} kW")
         st.metric("Brake power", f"{perf.get('brake_power_est_kW', 0):.2f} kW")
+        t_b = perf.get("brake_torque_Nm")
+        st.metric(
+            "MBT (brake torque)",
+            f"{t_b:.1f} N·m" if t_b is not None and np.isfinite(t_b) else "—",
+        )
         eta_i = float(perf.get("eta_indicated_thermal") or 0.0)
         st.metric("η_i thermal", f"{100 * eta_i:.1f} %")
         isfc = perf.get("ISFC_g_per_kWh")
@@ -1890,6 +1895,17 @@ def _render_results_rail(cfg, out_dir: Path, mdot_o2_g_s: float) -> None:
             "ISFC",
             f"{isfc:.0f} g/kWh" if isfc is not None and np.isfinite(isfc) else "—",
         )
+        bsfc = perf.get("BSFC_g_per_kWh")
+        st.metric(
+            "BSFC",
+            f"{bsfc:.0f} g/kWh" if bsfc is not None and np.isfinite(bsfc) else "—",
+        )
+        m_sys = perf.get("system_total_mass_kg")
+        if m_sys is not None and np.isfinite(m_sys):
+            m_lbl = f"{m_sys * 1e3:.3f} g" if abs(m_sys) < 1e-3 else f"{m_sys:.4f} kg"
+        else:
+            m_lbl = "—"
+        st.metric("Total system mass", m_lbl)
         st.metric("IMEP", f"{perf.get('IMEP_bar_mean', 0):.2f} bar")
         st.metric("BMEP", f"{perf.get('BMEP_bar_mean', 0):.2f} bar")
         st.metric("PMEP", f"{perf.get('PMEP_bar_mean', 0):.2f} bar")
@@ -2589,6 +2605,7 @@ def _tab_load_map(
             [
                 "indicated_power_kW",
                 "brake_power_est_kW",
+                "brake_torque_Nm",
                 "IMEP_bar_mean",
                 "CMEP_bar_mean",
                 "PMEP_bar_mean",
@@ -2602,6 +2619,8 @@ def _tab_load_map(
                 "soc_deg",
                 "combustion_duration_deg",
                 "ISFC_g_per_kWh",
+                "BSFC_g_per_kWh",
+                "system_total_mass_kg",
             ],
             key="map_qty",
         )

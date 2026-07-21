@@ -167,6 +167,20 @@ def test_nan_no_ignition_not_interpolated() -> None:
 
 
 @pytest.mark.unit
+def test_exact_node_recovers_beside_nan_neighbour() -> None:
+    """Grid-node lookup must not be poisoned by a zero-weight NaN neighbour."""
+    table = make_synthetic_table(T_K=[800.0, 1000.0], p_Pa=[1e5, 10e5])
+    table.tau_s[0, 0, 0, 0, 0] = np.nan  # cold / low-p cell invalid
+    # Exact neighbour node at (1000 K, 1 bar) must still return its stored τ
+    expected = float(table.tau_s[1, 0, 0, 0, 0])
+    res = lookup_autoignition_delay(
+        table, T_u_K=1000.0, p_Pa=1e5, phi=1.0, X_H2O=0.0, X_Ar=0.0
+    )
+    assert res.interpolation_successful
+    assert res.tau_s == pytest.approx(expected, rel=1e-12)
+
+
+@pytest.mark.unit
 def test_temperature_and_pressure_trends() -> None:
     table = make_synthetic_table(
         T_K=[900.0, 1000.0, 1100.0],

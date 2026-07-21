@@ -208,6 +208,7 @@ def model_tree() -> list[dict[str, Any]]:
                 {"id": "sweep_duration_map", "label": "S_L / burn duration map"},
             ],
         },
+        {"id": "optimisation", "label": "Optimisation"},
         {"id": "results", "label": "Results"},
         {
             "id": "balances",

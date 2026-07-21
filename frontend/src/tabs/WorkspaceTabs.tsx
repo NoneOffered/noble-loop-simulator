@@ -2,16 +2,12 @@ import { useEffect, useState, type CSSProperties } from 'react';
 import { Button, NumberInput, Select, SelectItem } from '@carbon/react';
 import { api } from '../api/client';
 import { PlotContainer } from '../components/PlotContainer';
-import { CyclePlotPicker } from '../components/PlotPicker';
-import { CYCLE_PLOT_DEFS } from '../charts/plotCatalog';
-import { eventLayoutExtras, type CycleEvent } from '../charts/cycleEvents';
+import { CyclePlotsPanel } from '../components/CyclePlotsPanel';
 import {
-  FIG_HEIGHT_CYCLE,
   FIG_HEIGHT_MAP,
   FIG_HEIGHT_SANKEY,
   axisTitle,
   baseAxis,
-  crankAngleAxis,
   styleContourTrace,
 } from '../charts/publicationStyle';
 import {
@@ -29,9 +25,11 @@ export function DashboardTab() {
   const perf = (summary?.performance ?? {}) as Record<string, number>;
   const meta = (summary?.summary ?? {}) as Record<string, unknown>;
 
-  const kpis = [
+  const kpis: { label: string; value: number | undefined; unit: string; digits?: number }[] = [
     { label: 'Indicated power', value: perf.indicated_power_kW, unit: 'kW' },
     { label: 'Brake power', value: perf.brake_power_est_kW, unit: 'kW' },
+    { label: 'MBT (brake torque)', value: perf.brake_torque_Nm, unit: 'N·m' },
+    { label: 'Total system mass', value: perf.system_total_mass_kg, unit: 'kg', digits: 4 },
     { label: 'IMEP', value: perf.IMEP_bar_mean, unit: 'bar' },
     { label: 'BMEP', value: perf.BMEP_bar_mean, unit: 'bar' },
     { label: 'ηᵢ', value: perf.eta_indicated_thermal != null ? perf.eta_indicated_thermal * 100 : undefined, unit: '%' },
@@ -54,7 +52,9 @@ export function DashboardTab() {
           <div className="npl-kpi" key={k.label}>
             <label>{k.label}</label>
             <strong>
-              {k.value == null || Number.isNaN(k.value) ? '—' : Number(k.value).toFixed(2)}{' '}
+              {k.value == null || Number.isNaN(k.value)
+                ? '—'
+                : Number(k.value).toFixed(k.digits ?? 2)}{' '}
               <span style={{ fontSize: '0.75rem', fontWeight: 400 }}>{k.unit}</span>
             </strong>
           </div>
@@ -319,152 +319,16 @@ export function ModelSetupTab() {
 
 export function PlotsTab() {
   const summary = useAppStore((s) => s.summary);
-  const cyclePlots = useAppStore((s) => s.sweepForm.cyclePlots);
-  const patch = useAppStore((s) => s.patchSweepForm);
-  const [plot, setPlot] = useState<{
-    period_deg: number;
-    series: Record<string, { theta_deg: number[]; values: number[] }>;
-    events: CycleEvent[];
-  } | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const data = await api.cyclePlot(1);
-        if (cancelled) return;
-        setPlot({
-          period_deg: data.period_deg,
-          series: data.series,
-          events: data.events,
-        });
-        setErr(null);
-      } catch (e) {
-        if (!cancelled) {
-          setErr(e instanceof Error ? e.message : String(e));
-          setPlot(null);
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [summary]);
-
-  if (err) {
-    return (
-      <p style={{ color: 'var(--npl-muted)' }}>
-        No cycle data yet ({err}). Edit parameters in the right panel, then click{' '}
-        <strong>Run Simulation</strong>.
-      </p>
-    );
-  }
-  if (!plot || !Object.keys(plot.series).length) {
-    return <p style={{ color: 'var(--npl-muted)' }}>Loading traces…</p>;
-  }
-
-  const extras = eventLayoutExtras(plot.events, plot.period_deg);
-  const available = Object.keys(plot.series);
-  const names: Record<string, string> = {
-    P_cyl_bar: 'P cyl',
-    P_im_bar: 'P IM',
-    P_em_bar: 'P EM',
-    P_cd_bar: 'P CD',
-    T_cyl_K: 'T bulk',
-    T_u_K: 'T unburned',
-    T_b_K: 'T burned',
-    V_cyl_m3: 'V cyl',
-    m_cyl_kg: 'm cyl',
-    mdot_int_kg_s: 'ṁ intake',
-    mdot_exh_kg_s: 'ṁ exhaust',
-    Y_O2: 'Y O₂',
-    Y_H2: 'Y H₂',
-    Y_H2O: 'Y H₂O',
-    Y_AR: 'Y Ar',
-    tau_s: 'τ ignition',
-    I_knock: 'I knock',
-    Q_wall_kW: 'Q̇ wall',
-    Q_wall_cum_kJ: 'Q wall cum',
-  };
-
   return (
-    <div style={{ display: 'grid', gap: '0.75rem' }}>
-      <p style={{ color: 'var(--npl-muted)', fontSize: '0.85rem', margin: 0 }}>
-        Results: <code>{String(summary?.out_dir ?? '—')}</code>. Last cycle, ordered by crank
-        angle. Markers: TDC / BDC / IVO / IVC / EVO / EVC / Spark / SOC / AI (when
-        autoignition detected). Choose which plots to show below — selection is remembered.
-      </p>
-      <CyclePlotPicker
-        selected={cyclePlots}
-        availableSeries={available}
-        onChange={(next) => patch({ cyclePlots: next })}
-      />
-      {CYCLE_PLOT_DEFS.filter((d) => cyclePlots.includes(d.id)).map((def) => {
-        const traces = def.series
-          .map((key, i) => {
-            const s = plot.series[key];
-            if (!s?.theta_deg?.length) return null;
-            return {
-              x: s.theta_deg,
-              y: s.values,
-              type: 'scatter' as const,
-              mode: 'lines' as const,
-              line: { color: def.colors?.[i] ?? '#111111', width: 1.8 },
-              name: names[key] ?? key,
-            };
-          })
-          .filter(Boolean);
-        if (!traces.length) {
-          if (def.id === 'T_zones') {
-            return (
-              <p key={def.id} style={{ color: 'var(--npl-muted)', fontSize: '0.85rem' }}>
-                Zone temperatures unavailable in this <code>cycle.csv</code> (missing{' '}
-                <code>T_u_cyl*_K</code> / <code>T_b_cyl*_K</code>). Re-run a fired single-case
-                with <code>combustion_zones: 2</code> to export them.
-              </p>
-            );
-          }
-          if (
-            def.id === 'tau_ignition' ||
-            def.id === 'I_knock' ||
-            def.id === 'Q_wall' ||
-            def.id === 'Q_wall_cum'
-          ) {
-            return (
-              <p key={def.id} style={{ color: 'var(--npl-muted)', fontSize: '0.85rem' }}>
-                {def.label} unavailable. Enable <code>autoignition</code> (for τ / I) or re-run a
-                fired case (for wall heat) so histories are written to{' '}
-                <code>cycle_summary.json</code>.
-              </p>
-            );
-          }
-          return null;
-        }
-        const yAxis =
-          def.id === 'tau_ignition'
-            ? { ...baseAxis(def.yTitle), type: 'log' as const, title: axisTitle(def.yTitle) as never }
-            : { ...baseAxis(def.yTitle), title: axisTitle(def.yTitle) as never };
-        return (
-          <PlotContainer
-            key={def.id}
-            chartId={def.chartId}
-            title={def.label}
-            height={FIG_HEIGHT_CYCLE}
-            data={traces as never[]}
-            layout={{
-              ...extras,
-              xaxis: {
-                ...extras.xaxis,
-                ...crankAngleAxis(plot.period_deg),
-              },
-              yaxis: yAxis,
-              showlegend: traces.length > 1,
-            }}
-          />
-        );
-      })}
-    </div>
+    <CyclePlotsPanel
+      reloadKey={summary}
+      caption={
+        <p style={{ color: 'var(--npl-muted)', fontSize: '0.85rem', margin: 0 }}>
+          Results: <code>{String(summary?.out_dir ?? '—')}</code>. Last cycle, ordered by crank
+          angle.
+        </p>
+      }
+    />
   );
 }
 
@@ -569,6 +433,7 @@ export function BalancesTab() {
   const ledger = (data.energy?.ledger ?? {}) as Record<string, number>;
   const massLast = ((data.mass?.summary as { last_cycle?: Record<string, number> } | undefined)
     ?.last_cycle ?? {}) as Record<string, number>;
+  const massSummary = (data.mass?.summary ?? {}) as Record<string, number>;
   const massFlow = (data.mass?.mass_flow ?? {}) as Record<string, number>;
   const hasEnergy = Boolean(data.energy?.sankey?.links?.length);
   const hasMass = Boolean(data.mass?.sankey?.links?.length);
@@ -621,6 +486,10 @@ export function BalancesTab() {
   ];
 
   const massRows: { label: string; value: string }[] = [
+    {
+      label: 'Total system mass',
+      value: formatMassKg(massSummary.m_system_end_last_kg),
+    },
     { label: 'System mass in', value: formatMassKg(massFlow.system_mass_in_kg ?? massLast.mass_in_kg) },
     { label: 'H₂ inject', value: formatMassKg(massLast.h2_in_kg) },
     { label: 'O₂ inject', value: formatMassKg(massLast.o2_in_kg) },
@@ -862,6 +731,42 @@ export function ComparisonTab() {
         Side-by-side case comparison is not implemented yet. Use Parameter sweeps and the map
         point <strong>CA plots</strong> buttons to inspect individual operating points.
       </p>
+    </div>
+  );
+}
+
+export function SweepPointDetailTab() {
+  const detail = useAppStore((s) => s.sweepPointDetail);
+
+  if (!detail) {
+    return (
+      <p style={{ color: 'var(--npl-muted)' }}>
+        No sweep point selected. Click a row in the sweep summary table.
+      </p>
+    );
+  }
+
+  const row = detail.row;
+  const speed = Number(row?.speed_rpm ?? 0);
+  const o2 = Number(row?.mdot_o2_g_s ?? 0);
+  const spark = row?.spark_timing_deg_aTDC != null ? Number(row.spark_timing_deg_aTDC) : null;
+
+  return (
+    <div style={{ display: 'grid', gap: '0.75rem' }}>
+      <h2 style={{ marginTop: 0, fontSize: '1.1rem' }}>
+        Sweep point detail — {speed} rpm, {o2.toFixed(1)} g/s O₂
+        {spark != null ? `, spark ${spark.toFixed(1)}° aTDC` : ''}
+      </h2>
+      <CyclePlotsPanel
+        outDir={detail.outDir}
+        reloadKey={detail.outDir}
+        caption={
+          <p style={{ color: 'var(--npl-muted)', fontSize: '0.85rem', margin: 0 }}>
+            Crank-angle resolved data for the selected sweep point. Results dir:{' '}
+            <code>{detail.outDir}</code>
+          </p>
+        }
+      />
     </div>
   );
 }

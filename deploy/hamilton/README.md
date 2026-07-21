@@ -8,7 +8,15 @@ With **Durham Access VPN** connected (skips MFA):
 
 1. Start API + UI as usual.
 2. In the toolbar, click **Local** so it toggles to **Hamilton**.
-3. **Run Simulation** / sweeps submit to Slurm, poll, and pull `results/` back automatically.
+3. **Run Simulation** / sweeps / **optimisation sampling & confirmation** submit to Slurm, poll, and pull `results/` back automatically.
+
+Optimisation with **HPC=hamilton** (synthetic/mock off):
+
+| Step | Where it runs |
+|------|----------------|
+| Prepare plan / fit surrogates / DE search | Local (cheap) |
+| Submit simulations (pending cases) | Hamilton Slurm (`optimisation_sampling`) |
+| Map confirm / smooth-confirm / robustness | Hamilton Slurm |
 
 Or set default forever:
 

@@ -14,6 +14,7 @@ from noble_loop.api.executor import (
     clamp_n_workers,
     get_executor,
     hamilton_defaults_for_kind,
+    hamilton_mem_for_cpus,
     set_executor,
 )
 from noble_loop.api.jobs import run_single_point_job, run_sweep_job
@@ -76,12 +77,19 @@ def list_jobs(request: Request) -> list[dict[str, Any]]:
 
 @router.get("/executor")
 def get_job_executor() -> dict[str, Any]:
+    from noble_loop.api.executor import local_cpu_capacity
+
+    local = local_cpu_capacity(reserve=1)
     return {
         "executor": get_executor(),
         "env_default": os.environ.get("NPL_EXECUTOR", "local"),
         "max_workers": MAX_SWEEP_WORKERS,
+        "local_cpus": os.cpu_count() or 1,
+        "local_workers": local,
         "hint": "Use Durham Access VPN when executor=hamilton to avoid MFA. "
-        f"Sweep workers: 1–{MAX_SWEEP_WORKERS} (capped by sweep points).",
+        f"Local: uses up to {local} CPUs (machine capacity). "
+        f"Hamilton: takes available shared-node idle CPUs. "
+        f"Workers >32 is an optional ceiling (1–{MAX_SWEEP_WORKERS}).",
     }
 
 
@@ -296,7 +304,7 @@ def run_sweep_endpoint(body: RunSweepRequest, request: Request) -> dict[str, Any
                 resources = {
                     **resources,
                     "cpus": user_workers,
-                    "mem": f"{max(16, user_workers * 2)}G",
+                    "mem": hamilton_mem_for_cpus(user_workers),
                 }
             rel_csv = str(out_csv.relative_to(root)).replace("\\", "/")
             n_w = int(resources["cpus"])
@@ -314,6 +322,7 @@ def run_sweep_endpoint(body: RunSweepRequest, request: Request) -> dict[str, Any
                 repo_root=root,
                 payload=remote_payload,
                 local_artifacts=[out_csv],
+                n_points=n_points,
                 **resources,
             )
         return run_sweep_job(

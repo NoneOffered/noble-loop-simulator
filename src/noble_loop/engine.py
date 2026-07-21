@@ -475,7 +475,7 @@ class Engine:
                 equivalence_ratio=cp.equivalence_ratio,
                 LHV_J_per_kg=cp.LHV_J_per_kg,
                 stoichiometric_AFR=cp.stoichiometric_AFR,
-                ca_step_deg=max(1.0, cfg.numerics.ca_step_deg),
+                ca_step_deg=float(cfg.numerics.ca_step_deg),
                 heat_transfer_coeff_W_m2K=ht.cylinder_h_W_m2K,
                 wall_temperature_K=ht.cylinder_Tw_K,
                 wall_heat=wall_heat,
@@ -542,7 +542,7 @@ class Engine:
         else:
             self.closed_cycle = MotoredClosedCycleModel(
                 self.backend,
-                ca_step_deg=max(1.0, cfg.numerics.ca_step_deg),
+                ca_step_deg=float(cfg.numerics.ca_step_deg),
                 adiabatic=True,
             )
 
@@ -571,12 +571,17 @@ class Engine:
         # Last closed-cycle autoignition time series per cylinder (for plots)
         self._autoignition_histories: dict[int, dict[str, Any]] = {}
 
+        # Livengood–Wu only applies during Wiebe closed-cycle combustion (not motored).
         from noble_loop.combustion.autoignition_runtime import AutoignitionRuntime
 
-        self.autoignition_runtime = AutoignitionRuntime.from_config(
-            cfg.autoignition,
-            repo_root=Path(__file__).resolve().parents[2],
-        )
+        self.autoignition_runtime = None
+        if isinstance(self.closed_cycle, SimpleWiebeClosedCycleModel):
+            self.autoignition_runtime = AutoignitionRuntime.from_config(
+                cfg.autoignition,
+                repo_root=Path(__file__).resolve().parents[2],
+            )
+            if self.autoignition_runtime is not None:
+                self.closed_cycle.autoignition_runtime = self.autoignition_runtime
 
     def _empty_injection_hist(self) -> dict[str, Any]:
         hist: dict[str, Any] = {"theta": []}
@@ -1970,8 +1975,12 @@ class Engine:
         summary["dU_J_last_cycle"] = float(self._cycle_energy_res_parts.get("dU_J", 0.0))
         summary["convergence_history"] = convergence_history
         summary["autoignition"] = {
-            "enabled": bool(cfg.autoignition.enabled),
-            "model": cfg.autoignition.model if cfg.autoignition.enabled else None,
+            # True only when config enables L–W and this run uses Wiebe closed-cycle.
+            "enabled": self.autoignition_runtime is not None,
+            "config_enabled": bool(cfg.autoignition.enabled),
+            "model": (
+                cfg.autoignition.model if self.autoignition_runtime is not None else None
+            ),
             "events": list(self._autoignition_events),
             "n_autoignition": sum(
                 1 for e in self._autoignition_events if e.get("autoignition_detected")

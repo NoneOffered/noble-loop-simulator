@@ -25,6 +25,7 @@ from noble_loop.plotting import (
     lineplot,
     save_figure,
     stamp_figure,
+    last_system_total_mass_kg,
     system_total_mass_from_convergence_df,
 )
 
@@ -1450,6 +1451,13 @@ def mass_flow_balance(result: SimulationResult) -> dict[str, Any]:
     return summary
 
 
+def shaft_torque_Nm(power_W: float, speed_rpm: float) -> float:
+    """Shaft torque [N·m] from mechanical power [W] and crank speed [rpm]."""
+    if abs(speed_rpm) < 1e-9:
+        return float("nan")
+    return float(power_W * 60.0 / (2.0 * np.pi * speed_rpm))
+
+
 def engine_performance(result: SimulationResult) -> dict[str, Any]:
     """Indicated work/power, IMEP, thermal efficiency, ISFC — and generation estimate."""
     cfg = result.cfg
@@ -1581,6 +1589,11 @@ def engine_performance(result: SimulationResult) -> dict[str, Any]:
     # Brake thermal efficiency: brake work / heat released (same Q basis as η_i).
     W_brake_J = float(P_brake_W / cycle_rate_Hz) if cycle_rate_Hz > 1e-12 else 0.0
     eta_brake = float(W_brake_J / Q_released) if Q_released > 1e-12 else 0.0
+    # Brake specific fuel consumption [g/kWh] on delivered shaft work
+    if W_brake_J > 1e-9 and m_fuel > 0.0:
+        bsfc_g_per_kWh = m_fuel * 3.6e9 / W_brake_J
+    else:
+        bsfc_g_per_kWh = float("nan")
     eta_gen = float(cfg.friction.eta_generator)
     P_electric_W = eta_gen * P_brake_W if P_brake_W > 0.0 else eta_gen * P_brake_W
 
@@ -1628,6 +1641,7 @@ def engine_performance(result: SimulationResult) -> dict[str, Any]:
         "eta_vs_injected_fuel": eta_vs_injected,
         "efficiency_anomalous": anomalous,
         "ISFC_g_per_kWh": isfc_g_per_kWh,
+        "BSFC_g_per_kWh": bsfc_g_per_kWh,
         "volumetric_efficiency_mean": ve_mean,
         "mean_piston_speed_m_s": fric.mean_piston_speed_m_s,
         "FMEP_Pa_mean": fmep_pa,
@@ -1644,6 +1658,9 @@ def engine_performance(result: SimulationResult) -> dict[str, Any]:
         "assumed_eta_generator": eta_gen,
         "brake_power_W": P_brake_W,
         "brake_power_est_kW": P_brake_W / 1000.0,
+        "indicated_torque_Nm": shaft_torque_Nm(P_indicated_W, rpm),
+        "brake_torque_Nm": shaft_torque_Nm(P_brake_W, rpm),
+        "system_total_mass_kg": last_system_total_mass_kg(result.summary),
         "electric_power_est_kW": P_electric_W / 1000.0,
         "notes": (
             "eta_i = oint(P dV) / Q_comb; Q_comb = eta_c*m_H2_burned*LHV (bookkeeping). "
@@ -1742,7 +1759,8 @@ def plot_engine_kpis(perf: dict[str, Any], path: Path) -> None:
         f"Engine KPIs — Ẇ_i={perf.get('indicated_power_kW', 0):.2f} kW, "
         f"η_i={100*float(perf.get('eta_indicated_thermal') or 0):.1f}%, "
         f"η_b={100*float(perf.get('eta_brake_thermal') or 0):.1f}%, "
-        f"ISFC={perf.get('ISFC_g_per_kWh', float('nan')):.0f} g/kWh",
+        f"ISFC={perf.get('ISFC_g_per_kWh', float('nan')):.0f} g/kWh, "
+        f"BSFC={perf.get('BSFC_g_per_kWh', float('nan')):.0f} g/kWh",
         fontsize=11,
     )
     save_figure(fig, path, "NL-CH-14")
@@ -2281,6 +2299,42 @@ def diagnostic_report(result: SimulationResult) -> dict[str, Any]:
     return report
 
 
+def export_sweep_point_ca(
+    result: SimulationResult,
+    out_dir: str | Path,
+) -> dict[str, Path]:
+    """Lightweight CA archive for one sweep point (no PNG plots).
+
+    Writes ``cycle.csv`` + ``cycle_summary.json`` so the UI can open crank-angle
+    plots without re-running the point.
+    """
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths: dict[str, Path] = {}
+    paths["csv"] = out_dir / "cycle.csv"
+    write_cycle_csv(result, paths["csv"])
+    summary = dict(result.summary)
+    # Keep closed-cycle trajectories (tau / I_knock / zone T) for plot markers.
+    if "cylinders" not in summary and result.cylinders:
+        cyl_traj = []
+        for cyl in result.cylinders:
+            entry: dict[str, Any] = {"cylinder_id": int(cyl.cylinder_id)}
+            if cyl.closed_trajectory:
+                entry["closed_trajectory"] = cyl.closed_trajectory
+            cyl_traj.append(entry)
+        if cyl_traj:
+            summary["cylinders"] = cyl_traj
+    paths["summary"] = out_dir / "cycle_summary.json"
+    paths["summary"].write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
+    try:
+        perf = engine_performance(result)
+        paths["performance"] = out_dir / "engine_performance.json"
+        paths["performance"].write_text(json.dumps(perf, indent=2, default=str), encoding="utf-8")
+    except Exception:
+        pass
+    return paths
+
+
 def export_all(
     result: SimulationResult,
     out_dir: str | Path,
@@ -2421,6 +2475,8 @@ def export_all(
             "PMEP_bar_mean": perf["PMEP_bar_mean"],
             "FMEP_bar_mean": perf["FMEP_bar_mean"],
             "BMEP_bar_mean": perf["BMEP_bar_mean"],
+            "brake_torque_Nm": perf["brake_torque_Nm"],
+            "system_total_mass_kg": perf["system_total_mass_kg"],
             "mechanical_efficiency": perf["mechanical_efficiency"],
             "eta_indicated_thermal": perf["eta_indicated_thermal"],
             "eta_brake_thermal": perf["eta_brake_thermal"],

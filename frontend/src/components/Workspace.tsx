@@ -7,8 +7,10 @@ import {
   BalancesTab,
   SchematicTab,
   SingleCaseTab,
+  SweepPointDetailTab,
 } from '../tabs/WorkspaceTabs';
 import { ParameterSweepTab } from '../tabs/ParameterSweepTab';
+import { OptimisationTab } from '../tabs/OptimisationTab';
 
 export function Workspace() {
   const openTabs = useAppStore((s) => s.openTabs);
@@ -78,6 +80,8 @@ export function Workspace() {
         {activeTab === 'balances' && <BalancesTab />}
         {sweepTab && <ParameterSweepTab />}
         {activeTab === 'duration_map' && <DurationMapTab />}
+        {activeTab === 'optimisation' && <OptimisationTab />}
+        {activeTab === 'sweep_point' && <SweepPointDetailTab />}
       </div>
     </main>
   );

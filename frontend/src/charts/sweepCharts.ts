@@ -152,6 +152,8 @@ const MAP_QTY: { key: string; label: string; scale?: number }[] = [
   { key: 'theta_autoignition_deg', label: 'Autoignition θ_AI [deg aTDC]' },
   { key: 'volumetric_efficiency_mean', label: 'VE [%]', scale: 100 },
   { key: 'ISFC_g_per_kWh', label: 'ISFC [g/kWh]' },
+  { key: 'BSFC_g_per_kWh', label: 'BSFC [g/kWh]' },
+  { key: 'system_total_mass_kg', label: 'System mass [kg]' },
   { key: 'P_cyl_mean_bar', label: 'Mean cyl P [bar]' },
   { key: 'T_cyl_mean_K', label: 'Mean cyl T [K]' },
   { key: 'P_im_mean_bar', label: 'Mean IM P [bar]' },

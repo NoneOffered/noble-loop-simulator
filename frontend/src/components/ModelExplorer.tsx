@@ -109,6 +109,7 @@ export function ModelExplorer() {
               openTab('sweeps');
             }
             if (id === 'sweep_duration_map') openTab('duration_map');
+            if (id === 'optimisation') openTab('optimisation');
           }}
         />
       </div>

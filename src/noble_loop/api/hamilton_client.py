@@ -107,6 +107,27 @@ def _put_file(sftp: paramiko.SFTPClient, local: Path, remote: str) -> None:
     sftp.put(str(local), remote)
 
 
+def _upload_tree(sftp: paramiko.SFTPClient, local_dir: Path, remote_dir: str) -> int:
+    """Upload a local directory tree to ``remote_dir``. Returns file count."""
+    local_dir = Path(local_dir)
+    if not local_dir.is_dir():
+        return 0
+    _sftp_mkdirs(sftp, remote_dir)
+    n = 0
+    skip = {".git", "__pycache__", ".pytest_cache", "node_modules"}
+    for path in local_dir.rglob("*"):
+        if any(p.name in skip for p in path.parents) or path.name in skip:
+            continue
+        rel = path.relative_to(local_dir).as_posix()
+        remote = posixpath.join(remote_dir, rel)
+        if path.is_dir():
+            _sftp_mkdirs(sftp, remote)
+        else:
+            _put_file(sftp, path, remote)
+            n += 1
+    return n
+
+
 def _sync_dirs(
     client: paramiko.SSHClient,
     repo_root: Path,
@@ -151,7 +172,7 @@ def _sync_dirs(
 
 
 def ensure_remote_code(client: paramiko.SSHClient, repo_root: Path, log: LogFn) -> None:
-    """Upload runner scripts; sync source tree if missing remotely."""
+    """Upload runner scripts; keep remote src/ui current; full-sync if missing."""
     sftp = client.open_sftp()
     try:
         marker = posixpath.join(REMOTE_ROOT, "src/noble_loop/__init__.py")
@@ -169,6 +190,18 @@ def ensure_remote_code(client: paramiko.SSHClient, repo_root: Path, log: LogFn) 
             local = repo_root / rel
             if local.is_file():
                 _put_file(sftp, local, posixpath.join(REMOTE_ROOT, rel.replace("\\", "/")))
+        # Always refresh core packages — marker-only sync leaves stale imports
+        # (e.g. missing export_sweep_point_ca in diagnostics.py).
+        for rel_dir in ("src/noble_loop", "ui"):
+            local_dir = repo_root / rel_dir
+            if local_dir.is_dir():
+                n = _upload_tree(
+                    sftp,
+                    local_dir,
+                    posixpath.join(REMOTE_ROOT, rel_dir.replace("\\", "/")),
+                )
+                if n:
+                    log(f"Refreshed {rel_dir}/ ({n} files)")
     finally:
         sftp.close()
 
@@ -180,6 +213,7 @@ def ensure_remote_code(client: paramiko.SSHClient, repo_root: Path, log: LogFn) 
             ("src", "ui", "config", "data", "mechanisms", "examples", "deploy"),
             log,
         )
+
 
 def _download_tree(
     sftp: paramiko.SFTPClient,
@@ -213,25 +247,112 @@ def stat_is_dir(attr: Any) -> bool:
     return statmod.S_ISDIR(attr.st_mode)
 
 
+def probe_partition_idle_cpus(client: paramiko.SSHClient, partition: str = "shared") -> int | None:
+    """Largest idle CPU count on any single responding node in ``partition``.
+
+    Uses per-node ``sinfo -N … %C`` (A/I/O/T). Summing partition-wide idle would
+    overstate what ``sbatch -c N`` can take (one allocation on one node).
+    """
+    code, out, _err = _exec(
+        client,
+        f"sinfo -p {partition} -N --responding -h -o '%C' 2>/dev/null || "
+        f"sinfo -p {partition} -N -h -o '%C' 2>/dev/null",
+        timeout=30,
+    )
+    if code != 0 or not (out or "").strip():
+        return None
+    best = 0
+    saw = False
+    for line in out.splitlines():
+        line = line.strip()
+        if not line or "/" not in line:
+            continue
+        parts = line.split("/")
+        if len(parts) < 2:
+            continue
+        try:
+            idle = int(parts[1])
+            best = max(best, idle)
+            saw = True
+        except ValueError:
+            continue
+    return best if saw else None
+
+
 def run_job_on_hamilton(
     job: JobRecord,
     *,
     repo_root: Path,
     payload: dict[str, Any],
     local_artifacts: list[Path],
+    upload_artifacts: list[Path] | None = None,
     cpus: int = 1,
     mem: str = "8G",
     time_limit: str = "2:0:0",
     partition: str = "shared",
     poll_s: float = 15.0,
+    n_points: int | None = None,
 ) -> dict[str, Any]:
-    """Submit one UI job to Slurm, wait, pull artifacts into local_artifacts paths."""
+    """Submit one UI job to Slurm, wait, pull artifacts into local_artifacts paths.
+
+    ``upload_artifacts`` (optional) are uploaded under ``REMOTE_ROOT`` with the same
+    relative paths before ``sbatch`` — used for optimisation study dirs that live
+    under ``results/`` (skipped by the normal code sync).
+
+    CPU count is flexed against live ``shared`` idle capacity when possible so
+    jobs take whatever free capacity is useful (up to case count / node cap).
+    """
+    from noble_loop.api.executor import MAX_SWEEP_WORKERS, hamilton_mem_for_cpus, resolve_flexible_cpus
+
     log = lambda msg: job.log(msg, source="hamilton")  # noqa: E731
 
     log("Connecting to Hamilton...")
     client = connect()
     try:
         ensure_remote_code(client, repo_root, log)
+
+        requested = max(1, int(cpus))
+        pts = n_points
+        if pts is None and payload.get("n_points") is not None:
+            try:
+                pts = int(payload["n_points"])
+            except (TypeError, ValueError):
+                pts = None
+        if pts is None:
+            for key in ("n_cases",):
+                if payload.get(key) is not None:
+                    try:
+                        pts = int(payload[key])
+                        break
+                    except (TypeError, ValueError):
+                        pass
+        user_max = None
+        for key in ("n_workers_max", "n_workers"):
+            if payload.get(key) is not None:
+                try:
+                    user_max = int(payload[key])
+                    break
+                except (TypeError, ValueError):
+                    continue
+        # Aim at full useful width; live idle decides how much we actually take.
+        aspirational = min(MAX_SWEEP_WORKERS, max(1, int(pts or requested)))
+        idle = probe_partition_idle_cpus(client, partition)
+        cpus, flex_msg = resolve_flexible_cpus(
+            aspirational,
+            n_points=pts,
+            idle_cpus=idle,
+            user_max=user_max,
+        )
+        mem = hamilton_mem_for_cpus(cpus, floor_gb=32 if cpus >= 8 else 16, per_cpu_gb=2)
+        # Keep shared allocations startable: large -c with huge --mem often PENDING.
+        if cpus >= 32:
+            mem_gb = min(120, max(32, cpus * 2))
+            mem = f"{mem_gb}G"
+        log(flex_msg)
+        if idle is not None:
+            log(f"Partition {partition} idle CPUs on best node (sinfo) ~ {idle}")
+        if pts is not None:
+            log(f"Work items ≈ {pts} (pool width {cpus}; remainder queues in-process)")
 
         job_token = f"{job.id[:8]}_{uuid.uuid4().hex[:6]}"
         remote_job_dir = posixpath.join(REMOTE_ROOT, "results", "hamilton_jobs", job_token)
@@ -240,6 +361,7 @@ def run_job_on_hamilton(
 
         remote_payload = dict(payload)
         remote_payload["job_id"] = job.id
+        remote_payload["n_workers"] = int(cpus)
         # Keep relative paths so Hamilton writes under REMOTE_ROOT
         _put_text(
             sftp,
@@ -253,16 +375,32 @@ def run_job_on_hamilton(
             text = sbatch_local.read_text(encoding="utf-8")
             _put_text(sftp, posixpath.join(REMOTE_ROOT, "deploy/hamilton/ui_job.sbatch"), text)
 
+        for local_path in upload_artifacts or []:
+            local_path = Path(local_path)
+            if not local_path.exists():
+                log(f"Skip missing upload artifact: {local_path}")
+                continue
+            try:
+                rel = local_path.relative_to(repo_root)
+            except ValueError:
+                rel = local_path.name
+            remote_path = posixpath.join(REMOTE_ROOT, Path(rel).as_posix())
+            if local_path.is_dir():
+                n = _upload_tree(sftp, local_path, remote_path)
+                log(f"Uploaded study/artifact tree ({n} files) -> {remote_path}")
+            else:
+                _put_file(sftp, local_path, remote_path)
+                log(f"Uploaded {rel.as_posix()}")
+
         sftp.close()
 
-        cpus = max(1, int(cpus))
         submit_cmd = (
             f"cd {REMOTE_ROOT} && "
             f"sbatch -p {partition} -c {cpus} --mem={mem} -t {time_limit} "
             f"--export=ALL,NPL_JOB_DIR={remote_job_dir} "
             f"deploy/hamilton/ui_job.sbatch"
         )
-        log(f"Submitting Slurm job ({cpus} cores, {partition})...")
+        log(f"Submitting Slurm job ({cpus} cores, {partition}, mem={mem})...")
         code, out, err = _exec(client, submit_cmd, timeout=60)
         if code != 0:
             raise RuntimeError(f"sbatch failed ({code}): {err or out}")
@@ -344,26 +482,52 @@ def run_job_on_hamilton(
             if state in {"PENDING", "CONFIGURING"}:
                 job.progress = min(0.15, job.progress + 0.01)
             elif state in {"RUNNING", "COMPLETING"}:
-                job.progress = min(0.85, max(job.progress, 0.2) + 0.02)
+                # Prefer real remote progress; otherwise creep slowly toward 85%.
+                job.progress = max(job.progress, 0.2)
                 # Stream new remote stdout / progress lines into the UI diagnostics
                 _c, pout, _ = _exec(
                     client,
                     f"cd {REMOTE_ROOT} && "
-                    f"(tail -n 25 npl-ui-{slurm_id}.out 2>/dev/null; "
+                    f"(tail -n 40 npl-ui-{slurm_id}.out 2>/dev/null; "
                     f"echo '---'; "
-                    f"tail -n 25 {remote_job_dir}/progress.log 2>/dev/null; "
+                    f"tail -n 40 {remote_job_dir}/progress.log 2>/dev/null; "
                     f"echo '---'; "
                     f"cat {remote_job_dir}/status.json 2>/dev/null)",
                     timeout=30,
                 )
+                remote_frac: float | None = None
                 for raw in (pout or "").splitlines():
                     raw = raw.strip()
                     if not raw or raw == "---":
                         continue
                     if raw.startswith("{") and "state" in raw:
-                        emit_new(f"remote status: {raw[:180]}", source="hamilton")
+                        try:
+                            st = json.loads(raw)
+                        except json.JSONDecodeError:
+                            emit_new(f"remote status: {raw[:180]}", source="hamilton")
+                            continue
+                        if "progress" in st:
+                            try:
+                                remote_frac = float(st["progress"])
+                            except (TypeError, ValueError):
+                                pass
+                        msg = st.get("message")
+                        if msg:
+                            emit_new(str(msg), source=str(st.get("source") or "optimisation"))
+                        else:
+                            emit_new(f"remote status: {raw[:180]}", source="hamilton")
+                        continue
+                    # progress.log TSV: severity\tsource\ttext
+                    parts = raw.split("\t", 2)
+                    if len(parts) == 3 and parts[0] in {"info", "warning", "error"}:
+                        _sev, src, text = parts
+                        emit_new(text, source=src or "slurm")
                     else:
                         emit_new(raw, source="slurm")
+                if remote_frac is not None:
+                    job.progress = max(job.progress, min(0.99, remote_frac))
+                else:
+                    job.progress = min(0.85, job.progress + 0.02)
 
             if state in terminal:
                 break

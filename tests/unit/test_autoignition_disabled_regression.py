@@ -16,8 +16,25 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_autoignition_enabled_by_default() -> None:
     cfg = load_config(ROOT / "config" / "conventional_engine.yaml")
     assert cfg.autoignition.enabled is True
-    eng = Engine(cfg, mode="motored")
-    assert eng.autoignition_runtime is not None
+    # Motored has no Wiebe burn — L–W must not be armed.
+    eng_m = Engine(cfg, mode="motored")
+    assert eng_m.autoignition_runtime is None
+    # Fired uses Wiebe — L–W is armed when config.enabled.
+    eng_f = Engine(cfg, mode="fired")
+    assert eng_f.autoignition_runtime is not None
+
+
+@pytest.mark.unit
+def test_motored_never_computes_livengood_wu() -> None:
+    cfg = load_config(ROOT / "config" / "conventional_engine.yaml")
+    assert cfg.autoignition.enabled is True
+    cfg.numerics.max_cycles = 1
+    cfg.numerics.ca_step_deg = 4.0
+    result = Engine(cfg, mode="motored").run(max_cycles=1, ca_step_deg=4.0, lite_logging=True)
+    assert result.summary["autoignition"]["enabled"] is False
+    assert result.summary["autoignition"]["config_enabled"] is True
+    assert result.summary["autoignition"]["events"] == []
+    assert result.summary["autoignition"]["histories"] == {}
 
 
 @pytest.mark.unit

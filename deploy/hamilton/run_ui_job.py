@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import traceback
 from pathlib import Path
@@ -36,8 +37,8 @@ def main() -> int:
         from noble_loop.api.jobs import JobRecord, run_single_point_job, run_sweep_job
         from noble_loop.config import SimulatorConfig
 
-        cfg = SimulatorConfig.model_validate(payload["config"])
-        job = JobRecord(id=payload.get("job_id", job_dir.name), kind=str(payload["kind"]))
+        kind = str(payload["kind"])
+        job = JobRecord(id=payload.get("job_id", job_dir.name), kind=kind)
 
         progress_log = job_dir / "progress.log"
         _orig_log = job.log
@@ -48,10 +49,12 @@ def main() -> int:
                 fh.write(f"{severity}\t{source}\t{text}\n")
 
         job.log = _log_and_file  # type: ignore[method-assign]
-        job.log(f"UI job starting kind={payload.get('kind')}", source="hamilton-worker")
+        job.log(f"UI job starting kind={kind}", source="hamilton-worker")
 
-        kind = str(payload["kind"])
-        if kind == "single":
+        if kind.startswith("optimisation_"):
+            result = _run_optimisation(job, payload, write_status=write_status)
+        elif kind == "single":
+            cfg = SimulatorConfig.model_validate(payload["config"])
             out_dir = Path(payload["out_dir"])
             if not out_dir.is_absolute():
                 out_dir = ROOT / out_dir
@@ -66,6 +69,7 @@ def main() -> int:
                 ca_step_deg=payload.get("ca_step_deg"),
             )
         else:
+            cfg = SimulatorConfig.model_validate(payload["config"])
             out_csv = payload.get("out_csv")
             if not out_csv:
                 raise ValueError("sweep job payload missing out_csv")
@@ -92,6 +96,128 @@ def main() -> int:
         )
         print(f"UI_JOB_FAILED: {exc}", file=sys.stderr, flush=True)
         return 1
+
+
+def _run_optimisation(job, payload: dict, *, write_status) -> dict:
+    """Optimisation sampling / map confirm / smooth-confirm on the cluster."""
+    from noble_loop.config import SimulatorConfig
+    from noble_loop.optimisation import service as opt_service
+    from noble_loop.optimisation.confirmation import confirmation_coverage
+
+    kind = str(payload["kind"])
+    study_id = str(payload["study_id"])
+    study = opt_service.load_study(study_id, ROOT)
+    cfg = SimulatorConfig.model_validate(payload.get("config") or study.baseline_config)
+    use_mock = bool(payload.get("use_mock", False))
+    n_workers = int(
+        payload.get("n_workers") or os.environ.get("SLURM_CPUS_PER_TASK") or 1
+    )
+
+    def progress(frac: float, msg: str, source: str = "optimisation") -> None:
+        job.progress = min(0.99, float(frac))
+        job.log(msg, source=source)
+        try:
+            write_status(
+                "running",
+                kind=kind,
+                progress=job.progress,
+                message=msg,
+                source=source,
+            )
+        except OSError:
+            pass
+
+    if kind in ("optimisation_sampling", "optimisation_batch"):
+        if not study.samples:
+            study = opt_service.prepare_sampling(study, cfg=cfg, repo_root=ROOT)
+            job.log(
+                f"Prepared sample plan: {len(study.samples)} cases",
+                source="optimisation",
+            )
+        study = opt_service.evaluate_pending_samples(
+            study,
+            cfg=cfg,
+            use_mock=use_mock,
+            max_cycles=payload.get("max_cycles"),
+            ca_step_deg=payload.get("ca_step_deg"),
+            n_workers=n_workers,
+            repo_root=ROOT,
+            progress=progress,
+            job_id=job.id,
+        )
+        return {
+            "study_id": study.study_id,
+            "completed": study.n_completed_samples,
+            "feasible": study.n_feasible_samples,
+            "total": len(study.samples),
+            "use_mock": use_mock,
+            "n_workers": n_workers,
+            "executor": "hamilton",
+        }
+
+    if kind in ("optimisation_map", "optimisation_confirm"):
+        confirm = bool(payload.get("confirm", True))
+        n_cells = len(opt_service.operating_points(study))
+        job.log(
+            f"Map optimisation confirm={confirm} cells≈{n_cells} workers={n_workers}",
+            source="optimisation",
+        )
+        study = opt_service.optimise_map(
+            study,
+            cfg=cfg,
+            use_mock=use_mock,
+            confirm=confirm,
+            n_workers=n_workers,
+            repo_root=ROOT,
+            progress=progress,
+        )
+        cov = confirmation_coverage(study)
+        return {
+            "study_id": study.study_id,
+            "n_cells": len(study.map_cells),
+            "confirmation": cov,
+            "use_mock": use_mock,
+            "n_workers": n_workers,
+            "executor": "hamilton",
+        }
+
+    if kind == "optimisation_smooth_confirm":
+        job.log(
+            f"Confirming smoothed maps… workers={n_workers}",
+            source="optimisation",
+        )
+        study = opt_service.confirm_smoothed_maps(
+            study,
+            cfg=cfg,
+            use_mock=use_mock,
+            n_workers=n_workers,
+            repo_root=ROOT,
+            progress=progress,
+        )
+        return {
+            "study_id": study.study_id,
+            "confirmation": confirmation_coverage(study),
+            "n_workers": n_workers,
+            "executor": "hamilton",
+        }
+
+    if kind == "optimisation_robustness":
+        n_samples = int(payload.get("n_samples") or 24)
+        job.log(f"Robustness n_samples={n_samples}", source="optimisation")
+        study = opt_service.run_study_robustness(
+            study,
+            cfg=cfg,
+            use_mock=use_mock,
+            n_samples=n_samples,
+            repo_root=ROOT,
+        )
+        return {
+            "study_id": study.study_id,
+            "robustness": study.robustness_results,
+            "executor": "hamilton",
+        }
+
+    raise ValueError(f"Unknown optimisation kind: {kind}")
 
 
 if __name__ == "__main__":

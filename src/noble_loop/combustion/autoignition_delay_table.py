@@ -116,7 +116,9 @@ def _multilinear_log10(
 ) -> tuple[float | None, bool]:
     """Multilinear interpolation of log10(tau) over a hyper-rectangle.
 
-    Returns (log10_tau, ok). ``ok`` is False if any corner is non-finite or ≤0.
+    Returns (log10_tau, ok). ``ok`` is False if any *contributing* corner
+    (weight > 0) is non-finite or ≤0. Zero-weight corners are ignored so that
+    exact grid-node queries still recover when a neighbour cell is NaN.
     """
     # Collect 2^ndim corner values
     ndim = len(indices)
@@ -131,11 +133,16 @@ def _multilinear_log10(
             use_hi = bool((c >> d) & 1)
             idx.append(i1 if use_hi else i0)
             w *= t if use_hi else (1.0 - t)
+        weights[c] = w
+        # Exact face/node queries set some corner weights to 0 — skip those
+        # so NaN neighbours do not poison a valid tabulated node.
+        if w <= 1e-15:
+            log_vals[c] = 0.0
+            continue
         val = float(tau[tuple(idx)])
         if not np.isfinite(val) or val <= 0.0:
             return None, False
         log_vals[c] = np.log10(val)
-        weights[c] = w
 
     return float(np.dot(weights, log_vals)), True
 

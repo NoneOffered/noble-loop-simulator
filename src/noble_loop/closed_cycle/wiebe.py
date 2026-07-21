@@ -205,6 +205,9 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
         self.record_composition = record_composition
         self.last_trajectory: dict[str, list[float]] = {}
         self.last_duration_correction: WiebeDurationCorrectionResult | None = None
+        self.autoignition_runtime: object | None = None
+        self.autoignition_triggered: bool = False
+        self.autoignition_theta_deg: float | None = None
 
     def _resolve_wiebe_law(
         self,
@@ -330,6 +333,17 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
         V_b = 0.0
         h_last = float(self.wall_heat.constant_h_W_m2K)
 
+        # Inline autoignition tracking
+        self.autoignition_triggered = False
+        self.autoignition_theta_deg = None
+        _ai_runtime = self.autoignition_runtime
+        _ai_I = 0.0
+        _ai_mix = None
+        _ai_forced_full_burn = False
+        if _ai_runtime is not None:
+            from noble_loop.combustion.autoignition_mixture import axes_from_mass_fractions
+            _ai_mix = axes_from_mass_fractions(Y_u) if Y_u else None
+
         traj: dict[str, list[float]] = {
             "theta_local": [],
             "theta_path": [],
@@ -411,8 +425,32 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
                 Q_dot_u = Q_dot_tot
                 Q_dot_b = 0.0
 
-            xb = float(wiebe.mass_fraction_burned(th_mid))
-            dxb_dtheta = float(wiebe.burn_rate_per_deg(th_mid))
+            # Autoignition: Livengood–Wu on unburned zone. When I≥1 at/after SOC,
+            # jump Wiebe to η_c (end-gas knock). Do not dump the charge before SOC —
+            # that is pre-ignition and numerically destroys the cycle.
+            if _ai_runtime is not None and not _ai_forced_full_burn and m_u > 1e-14:
+                _ai_dt = step / omega_deg_s
+                try:
+                    _ai_tau = float(_ai_runtime.delay_model.tau_s(T_u, P, _ai_mix))
+                except Exception:
+                    _ai_tau = float("inf")
+                if np.isfinite(_ai_tau) and _ai_tau > 0.0:
+                    _ai_I += _ai_dt / _ai_tau
+                if (
+                    _ai_I >= 1.0
+                    and th_mid >= float(wiebe.soc_deg) - 1e-9
+                    and not self.autoignition_triggered
+                ):
+                    self.autoignition_triggered = True
+                    self.autoignition_theta_deg = float(th_mid)
+                    _ai_forced_full_burn = True
+
+            if _ai_forced_full_burn:
+                xb = float(wiebe.combustion_efficiency)
+                dxb_dtheta = 0.0
+            else:
+                xb = float(wiebe.mass_fraction_burned(th_mid))
+                dxb_dtheta = float(wiebe.burn_rate_per_deg(th_mid))
             dxb = max(0.0, xb - xb_prev)
             xb_prev = xb
 
@@ -517,9 +555,14 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
                 "T_max_K": t_max,
                 "T_u_max_K": t_u_max,
                 "T_b_max_K": t_b_max,
+                "autoignition_triggered": self.autoignition_triggered,
+                "autoignition_theta_deg": self.autoignition_theta_deg,
                 "note": (
                     "Two-zone Wiebe: unburned/burned equal-P; stoich parcel burn; "
                     "Q_comb is eta_c*m_fuel*LHV bookkeeping only (not double-added to U)"
+                    + ("; AUTOIGNITION forced full burn at "
+                       f"{self.autoignition_theta_deg:.2f} deg aTDC"
+                       if self.autoignition_triggered else "")
                 ),
             }
         )

@@ -28,6 +28,8 @@ const TAB_LABELS: Record<string, string> = {
   sweeps: 'Parameter sweep',
   comparison: 'Results comparison',
   duration_map: 'S_L / burn duration map',
+  sweep_point: 'Sweep point CA',
+  optimisation: 'Optimisation',
 };
 
 export function tabLabel(id: string): string {
@@ -51,8 +53,10 @@ interface AppState {
   theme: 'white' | 'g100';
   simState: SimState;
   executor: 'local' | 'hamilton';
-  /** Parallel sweep workers (1–32). Used for local ProcessPool and Hamilton -c. */
+  /** Parallel workers (1–maxWorkers). Local ProcessPool / Hamilton Slurm -c. */
   nWorkers: number;
+  /** Soft cap from API (Hamilton node size). */
+  maxWorkers: number;
   activeJobId: string | null;
   job: JobRecord | null;
   messages: JobRecord['logs'];
@@ -63,6 +67,8 @@ interface AppState {
   /** Sweep / single-case form — persisted so values survive navigation. */
   sweepForm: SweepFormState;
   sweepFormSeeded: boolean;
+  /** Selected sweep point for CA detail view. */
+  sweepPointDetail: { row: Record<string, unknown>; outDir: string } | null;
 
   bootstrap: () => Promise<void>;
   setSelection: (id: string) => Promise<void>;
@@ -83,6 +89,10 @@ interface AppState {
     out_dir?: string;
   }) => Promise<void>;
   pollJob: () => Promise<void>;
+  /** Attach a background job so Diagnostics Messages/Progress update (opt/sweep/etc.). */
+  adoptJob: (job: JobRecord) => void;
+  /** Push the latest job record into Diagnostics without changing navigation. */
+  syncAdoptedJob: (job: JobRecord) => void;
   refreshSummary: () => Promise<void>;
   validate: () => Promise<boolean>;
   toggleModel: () => void;
@@ -151,7 +161,8 @@ export const useAppStore = create<AppState>()(
       theme: 'white',
       simState: 'Ready',
       executor: 'local',
-      nWorkers: 8,
+      nWorkers: 128,
+      maxWorkers: 128,
       activeJobId: null,
       job: null,
       messages: [],
@@ -161,6 +172,7 @@ export const useAppStore = create<AppState>()(
       loading: false,
       sweepForm: { ...DEFAULT_SWEEP_FORM },
       sweepFormSeeded: false,
+      sweepPointDetail: null,
 
       bootstrap: async () => {
         set({ loading: true, bootError: null });
@@ -169,8 +181,24 @@ export const useAppStore = create<AppState>()(
             api.getProject(),
             api.getTree(),
             api.status(),
-            api.getExecutor().catch(() => ({ executor: 'local' as const })),
+            api.getExecutor().catch(() => ({
+              executor: 'local' as const,
+              max_workers: 128,
+              local_workers: 8,
+            })),
           ]);
+          const maxWorkers = Math.max(
+            1,
+            Number((exec as { max_workers?: number }).max_workers) || 128,
+          );
+          const localWorkers = Math.max(
+            1,
+            Number((exec as { local_workers?: number }).local_workers) || maxWorkers,
+          );
+          // Prefer machine capacity as the practical local maximum when still at a stale low default.
+          const prev = get().nWorkers;
+          const nextWorkers =
+            prev <= 8 ? Math.min(maxWorkers, Math.max(localWorkers, prev)) : Math.min(prev, maxWorkers);
           set({
             project: proj.project,
             path: proj.path,
@@ -178,6 +206,8 @@ export const useAppStore = create<AppState>()(
             tree,
             simState: status.state,
             executor: exec.executor,
+            maxWorkers,
+            nWorkers: nextWorkers,
             loading: false,
           });
           get().seedSweepFormFromProject();
@@ -411,9 +441,40 @@ export const useAppStore = create<AppState>()(
         else if (job.state === 'failed') set({ simState: 'Failed' });
         else if (job.state === 'cancelled') set({ simState: 'Cancelled' });
         set({ activeJobId: null });
-        await get().refreshSummary();
-        if (job.state === 'complete' || job.state === 'warning') {
+        const isOpt = String(job.kind || '').startsWith('optimisation');
+        if (!isOpt) {
+          await get().refreshSummary();
+        }
+        if (!isOpt && (job.state === 'complete' || job.state === 'warning')) {
           get().openTab('plots');
+        }
+      },
+
+      adoptJob: (job) => {
+        set({
+          activeJobId: job.id,
+          job,
+          simState: 'Running',
+          messages: job.logs,
+          diagnosticsCollapsed: false,
+        });
+        if (get().diagnosticsHeightPx < 160) {
+          get().setDiagnosticsHeight(200);
+        }
+      },
+
+      syncAdoptedJob: (job) => {
+        set({ job, messages: job.logs });
+        if (job.state === 'running' || job.state === 'queued') {
+          set({ simState: 'Running' });
+          return;
+        }
+        if (job.state === 'complete') set({ simState: 'Complete' });
+        else if (job.state === 'warning') set({ simState: 'Warning' });
+        else if (job.state === 'failed') set({ simState: 'Failed' });
+        else if (job.state === 'cancelled') set({ simState: 'Cancelled' });
+        if (get().activeJobId === job.id) {
+          set({ activeJobId: null });
         }
       },
 
@@ -455,7 +516,8 @@ export const useAppStore = create<AppState>()(
       },
 
       setNWorkers: (n) => {
-        const clamped = Math.max(1, Math.min(32, Math.round(Number(n)) || 1));
+        const cap = get().maxWorkers || 128;
+        const clamped = Math.max(1, Math.min(cap, Math.round(Number(n)) || 1));
         set({ nWorkers: clamped });
       },
 
@@ -478,6 +540,7 @@ export const useAppStore = create<AppState>()(
         theme: s.theme,
         executor: s.executor,
         nWorkers: s.nWorkers,
+        maxWorkers: s.maxWorkers,
         openTabs: s.openTabs,
         activeTab: s.activeTab,
         selectionId: s.selectionId,
@@ -507,7 +570,14 @@ export const useAppStore = create<AppState>()(
         return {
           ...current,
           ...p,
-          nWorkers: Math.max(1, Math.min(32, Number(p.nWorkers) || current.nWorkers || 8)),
+          nWorkers: Math.max(
+            1,
+            Math.min(
+              Number(p.maxWorkers) || current.maxWorkers || 128,
+              Number(p.nWorkers) || current.nWorkers || 8,
+            ),
+          ),
+          maxWorkers: Math.max(1, Number(p.maxWorkers) || current.maxWorkers || 128),
           sweepForm: sf,
         };
       },

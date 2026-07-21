@@ -22,6 +22,8 @@ export interface CyclePlotDef {
   series: string[];
   yTitle: string;
   colors?: string[];
+  /** If true (default), render once per cylinder. Manifold / system plots are shared. */
+  perCylinder?: boolean;
 }
 
 export interface SweepKpiDef {
@@ -35,6 +37,7 @@ export interface SweepKpiDef {
 export const SWEEP_KPI_DEFS: SweepKpiDef[] = [
   { key: 'indicated_power_kW', label: 'Indicated power', yTitle: 'Indicated power, Pᵢ [kW]' },
   { key: 'brake_power_est_kW', label: 'Brake power', yTitle: 'Brake power, P_b [kW]' },
+  { key: 'brake_torque_Nm', label: 'MBT (brake torque)', yTitle: 'Brake torque, T_b [N·m]' },
   { key: 'electric_power_est_kW', label: 'Electric power', yTitle: 'Electric power, P_e [kW]' },
   { key: 'IMEP_bar_mean', label: 'IMEP', yTitle: 'IMEP [bar]' },
   { key: 'BMEP_bar_mean', label: 'BMEP', yTitle: 'BMEP [bar]' },
@@ -72,6 +75,12 @@ export const SWEEP_KPI_DEFS: SweepKpiDef[] = [
   { key: 'P_peak_bar', label: 'P_max', yTitle: 'Peak cylinder pressure, P_max [bar]' },
   { key: 'dP_dtheta_max_bar_per_deg', label: 'max dP/dθ', yTitle: 'max |dP/dθ| [bar/deg]' },
   { key: 'ISFC_g_per_kWh', label: 'ISFC', yTitle: 'ISFC [g/kWh]' },
+  { key: 'BSFC_g_per_kWh', label: 'BSFC', yTitle: 'BSFC [g/kWh]' },
+  {
+    key: 'system_total_mass_kg',
+    label: 'Total system mass',
+    yTitle: 'Total system mass [kg]',
+  },
   { key: 'P_cyl_mean_bar', label: 'Mean cyl P', yTitle: 'Mean cylinder pressure [bar]' },
   { key: 'T_cyl_mean_K', label: 'Mean cyl T', yTitle: 'Mean cylinder temperature [K]' },
   { key: 'P_im_mean_bar', label: 'Mean IM P', yTitle: 'Mean intake-manifold pressure [bar]' },
@@ -85,6 +94,7 @@ export const SWEEP_KPI_DEFS: SweepKpiDef[] = [
 export const DEFAULT_SWEEP_KPIS = [
   'indicated_power_kW',
   'brake_power_est_kW',
+  'brake_torque_Nm',
   'IMEP_bar_mean',
   'eta_indicated_thermal',
   'P_peak_bar',
@@ -107,6 +117,7 @@ export const CYCLE_PLOT_DEFS: CyclePlotDef[] = [
     series: ['P_im_bar', 'P_em_bar', 'P_cd_bar'],
     yTitle: 'Pressure, P [bar]',
     colors: ['#2471a3', '#c0392b', '#1e8449'],
+    perCylinder: false,
   },
   {
     id: 'T_cyl',

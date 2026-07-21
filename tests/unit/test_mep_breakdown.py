@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from noble_loop.config import load_config
@@ -35,6 +36,18 @@ def test_mep_decomposition_from_fired_run() -> None:
     p_brake = float(perf["brake_power_est_kW"])
     assert p_brake == pytest.approx(p_ind - p_fric, rel=1e-6, abs=1e-6)
 
+    rpm = float(perf["speed_rpm"])
+    t_b = float(perf["brake_torque_Nm"])
+    assert t_b == pytest.approx(
+        float(perf["brake_power_W"]) * 60.0 / (2.0 * 3.141592653589793 * rpm),
+        rel=1e-6,
+    )
+
+    isfc = float(perf["ISFC_g_per_kWh"])
+    bsfc = float(perf["BSFC_g_per_kWh"])
+    if np.isfinite(isfc) and np.isfinite(bsfc) and p_brake > 1e-9:
+        assert bsfc == pytest.approx(isfc * p_ind / p_brake, rel=1e-6)
+
     eta_i = float(perf["eta_indicated_thermal"])
     eta_b = float(perf["eta_brake_thermal"])
     assert "eta_brake_thermal" in perf
@@ -44,6 +57,13 @@ def test_mep_decomposition_from_fired_run() -> None:
         assert eta_b == pytest.approx(
             eta_i * float(perf["mechanical_efficiency"]), rel=1e-6, abs=1e-6
         )
+
+    m_sys = float(perf["system_total_mass_kg"])
+    assert np.isfinite(m_sys)
+    assert m_sys > 0.0
+    hist = result.summary.get("convergence_history") or []
+    assert hist
+    assert m_sys == pytest.approx(float(hist[-1]["m_system_total_kg"]), rel=1e-9)
 
 
 @pytest.mark.unit

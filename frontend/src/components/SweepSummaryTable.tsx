@@ -3,6 +3,7 @@ import {
   axisTitle,
   finiteNumber,
   formatAxisValue,
+  sparkMbtFromRows,
   sweepCyclesLabel,
   sweepRowConverged,
   sweepSummaryStats,
@@ -16,15 +17,17 @@ function fmtNum(raw: unknown, digits = 2): string {
 }
 
 export function SweepSummaryTable({
-  rows,
+    rows,
   xAxis,
   seriesEnabled,
   seriesAxis,
+  onRowClick,
 }: {
   rows: Record<string, unknown>[];
   xAxis: SweepAxisId;
   seriesEnabled: boolean;
   seriesAxis: SweepAxisId;
+  onRowClick?: (row: Record<string, unknown>, index: number) => void;
 }) {
   const stats = sweepSummaryStats(rows);
   const xCol = axisColumn(xAxis);
@@ -49,6 +52,9 @@ export function SweepSummaryTable({
         : `${Math.round(stats.minCycles)}–${Math.round(stats.maxCycles)}`
       : null;
 
+  const mbt =
+    xAxis === 'spark_timing_deg_aTDC' ? sparkMbtFromRows(rows) : null;
+
   return (
     <div className="npl-sweep-summary">
       <div className="npl-sweep-summary__head">
@@ -62,6 +68,9 @@ export function SweepSummaryTable({
           {stats.medianCycles != null && stats.converged > 1
             ? ` (median ${Math.round(stats.medianCycles)})`
             : ''}
+          {mbt
+            ? ` · MBT @ ${mbt.spark_deg.toFixed(1)}° aTDC, T_b=${mbt.torque_Nm.toFixed(1)} N·m`
+            : ''}
         </p>
       </div>
       <div className="npl-sweep-summary__scroll">
@@ -73,8 +82,11 @@ export function SweepSummaryTable({
               {showSeries && seriesLabel ? <th>{seriesLabel}</th> : null}
               <th>Converged</th>
               <th>Cycles</th>
+              <th>MBT [N·m]</th>
               <th>P_ind [kW]</th>
               <th>IMEP [bar]</th>
+              <th>BSFC [g/kWh]</th>
+              <th>System mass [kg]</th>
               <th>Error</th>
             </tr>
           </thead>
@@ -85,7 +97,13 @@ export function SweepSummaryTable({
               const xRaw = row[xCol] ?? row.x_value;
               const sRaw = showSeries && seriesCol ? row[seriesCol] ?? row.series_value : null;
               return (
-                <tr key={i} className={conv ? '' : 'npl-sweep-summary__warn'}>
+                <tr
+                  key={i}
+                  className={`${conv ? '' : 'npl-sweep-summary__warn'}${onRowClick ? ' npl-sweep-summary__clickable' : ''}`}
+                  onClick={onRowClick ? () => onRowClick(row, i) : undefined}
+                  style={onRowClick ? { cursor: 'pointer' } : undefined}
+                  title={onRowClick ? 'Click to view crank-angle resolved data for this point' : undefined}
+                >
                   <td>{i + 1}</td>
                   <td>{formatAxisValue(xAxis, xRaw)}</td>
                   {showSeries && seriesLabel ? (
@@ -99,8 +117,11 @@ export function SweepSummaryTable({
                   <td title={conv ? 'Cycles until convergence' : 'Cycles run (did not converge)'}>
                     {sweepCyclesLabel(row)}
                   </td>
+                  <td>{fmtNum(row.brake_torque_Nm, 1)}</td>
                   <td>{fmtNum(row.indicated_power_kW, 2)}</td>
                   <td>{fmtNum(row.IMEP_bar_mean, 3)}</td>
+                  <td>{fmtNum(row.BSFC_g_per_kWh, 0)}</td>
+                  <td>{fmtNum(row.system_total_mass_kg, 4)}</td>
                   <td className={err ? 'npl-sev-error' : ''}>{err || '—'}</td>
                 </tr>
               );
