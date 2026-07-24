@@ -109,11 +109,20 @@ class ThermoConfig(BaseModel):
 
 
 class InjectionConfig(BaseModel):
-    """Inject O2 / H2 / fuel / water (etc.) into a port, manifold, or cylinder."""
+    """Gaseous O₂ / H₂ / fuel injectors into manifold, runner, or cylinder.
+
+    ``target`` locations:
+    - ``intake_manifold`` — shared intake plenum (default / current layout)
+    - ``intake_runner`` — port injection: per-cylinder share enters the cylinder
+      while the intake valve is open, otherwise the intake manifold (runners are
+      not separate control volumes)
+    - ``in_cylinder`` — direct injection into every cylinder (ṁ split equally)
+    - ``cylinder_<id>`` — direct injection into one cylinder
+    - ``exhaust_manifold`` — exhaust plenum (diagnostics / special cases)
+    """
 
     id: str
     enabled: bool = True
-    # intake_ambient | exhaust_ambient | intake_manifold | exhaust_manifold | cylinder_1 …
     target: str
     composition: dict[str, float]
     basis: Literal["mole", "mass"] = "mole"
@@ -141,17 +150,45 @@ class InjectionConfig(BaseModel):
     def _target(cls, v: str) -> str:
         t = v.strip().lower().replace(" ", "_")
         t = t.replace("cylinder:", "cylinder_")
-        if t in ("intake_port", "intake_ambient"):
+        if t in ("intake_port", "intake_ambient", "manifold", "im"):
             t = "intake_manifold"
-        if t in ("exhaust_port", "exhaust_ambient"):
+        if t in ("exhaust_port", "exhaust_ambient", "em"):
             t = "exhaust_manifold"
+        if t in ("runner", "port", "intake_port_injection"):
+            t = "intake_runner"
+        if t in ("cylinder", "di", "direct", "direct_injection"):
+            t = "in_cylinder"
         allowed = {
             "intake_manifold",
+            "intake_runner",
+            "in_cylinder",
             "exhaust_manifold",
         }
         if t in allowed or t.startswith("cylinder_"):
             return t
         raise ValueError(f"unknown injection target: {v}")
+
+
+class WaterInjectionConfig(BaseModel):
+    """Optional liquid water injector into each cylinder (film + evaporation).
+
+    Liquid is tracked as an in-cylinder film mass. Evaporation adds H₂O vapour to
+    the gas and removes latent heat, cooling the charge and changing composition.
+    Rates / pulse masses are **per cylinder**.
+    """
+
+    enabled: bool = False
+    temperature_K: Annotated[float, Field(gt=0)] = 300.0
+    # Continuous liquid rate per cylinder [kg/s]
+    mdot_kg_s: Annotated[float, Field(ge=0)] = 0.0
+    # Optional CA pulse per cylinder (local CA unless angle_basis=global)
+    pulse_mass_kg: Annotated[float, Field(ge=0)] = 0.0
+    pulse_start_deg: float = -60.0
+    pulse_duration_deg: Annotated[float, Field(ge=0)] = 20.0
+    angle_basis: Literal["global", "local"] = "local"
+    # First-order film evaporation: ṁ = (m_liq/τ) · (P_sat − P_v)/P_sat
+    evaporation_time_constant_s: Annotated[float, Field(gt=0)] = 0.01
+    max_evaporation_rate_1_per_s: Annotated[float, Field(gt=0)] = 200.0
 
 
 class HeatTransferConfig(BaseModel):
@@ -457,10 +494,12 @@ class SimulatorConfig(BaseModel):
     valve_timing_opt: ValveTimingOptConfig = Field(default_factory=ValveTimingOptConfig)
     friction: FrictionConfig = Field(default_factory=FrictionConfig)
     injections: list[InjectionConfig] = Field(default_factory=list)
+    water_injection: WaterInjectionConfig = Field(default_factory=WaterInjectionConfig)
     condenser: CondenserConfig = Field(default_factory=CondenserConfig)
     # Closed argon loop: condenser → intake; no ambient reservoirs.
     closed_loop: bool = True
-    # Keep H2/O2 injectors into the intake at stoich mass ratio (8 kg O2 / kg H2).
+    # Keep H₂/O₂ injectors at stoich mass ratio with O₂ as the load input
+    # (ṁ_H₂ = ṁ_O₂ / stoich; users never set H₂ ṁ independently).
     stoich_injection: bool = True
     # Optional: feedback-sizes injectors to match condensate (off by default — injection is the input).
     mass_balanced_injection: bool = False
@@ -481,6 +520,28 @@ class SimulatorConfig(BaseModel):
             # keep explicit recycle if user set it; otherwise copy legacy
             pass
         return self
+
+    @model_validator(mode="after")
+    def _derive_h2_mdot_from_o2(self) -> SimulatorConfig:
+        """When stoich_injection is on, H₂ ṁ/pulse always follow O₂ (load)."""
+        if not self.stoich_injection or not self.injections:
+            return self
+        from noble_loop.injection import sync_stoich_h2_from_o2_injections
+
+        synced = sync_stoich_h2_from_o2_injections(list(self.injections))
+        if synced is self.injections:
+            return self
+        # Only rewrite when values actually change (avoid churn).
+        changed = False
+        for a, b in zip(self.injections, synced):
+            if float(a.mdot_kg_s) != float(b.mdot_kg_s) or float(a.pulse_mass_kg) != float(
+                b.pulse_mass_kg
+            ):
+                changed = True
+                break
+        if not changed:
+            return self
+        return self.model_copy(update={"injections": synced})
 
 
 def load_config(path: str | Path) -> SimulatorConfig:

@@ -41,7 +41,7 @@ export function PlotPicker({
         marginBottom: '0.75rem',
       }}
     >
-      <strong style={{ display: 'block', fontSize: '0.8rem', marginBottom: '0.4rem' }}>
+      <strong style={{ display: 'block', fontSize: '0.8rem', marginBottom: '0.4rem', letterSpacing: '0.02em', textTransform: 'uppercase', color: 'var(--npl-muted)' }}>
         {title}
       </strong>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem 1rem' }}>

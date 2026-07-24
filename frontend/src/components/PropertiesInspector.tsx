@@ -28,6 +28,7 @@ function FieldEditor({ field }: { field: FieldDef }) {
   }
 
   const onCommit = (v: unknown) => {
+    if (readonly) return;
     void patchConfigPath(field.path, v);
   };
 

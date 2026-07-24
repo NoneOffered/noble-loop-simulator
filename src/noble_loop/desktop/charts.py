@@ -23,6 +23,9 @@ class SeriesSpec:
     y: np.ndarray
     color: str | None = None
     ylabel: str | None = None
+    # Cycle-mean of *y* in plot units, with a short display string (e.g. "1.25 g/s").
+    mean: float | None = None
+    mean_fmt: str | None = None
 
 
 @dataclass
@@ -35,6 +38,8 @@ class ChartSpec:
     series: list[SeriesSpec] = field(default_factory=list)
     image_path: Path | None = None
     period_deg: float = 720.0
+    # Valve / spark / TDC markers from cycle_event_markers (web CyclePlotsPanel).
+    events: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _safe_read_csv(path: Path) -> pd.DataFrame | None:
@@ -71,6 +76,37 @@ def _xy(df: pd.DataFrame, col: str, *, period: float, scale: float = 1.0) -> tup
     if x.size == 0:
         return None
     return x, y
+
+
+def _injector_label(col: str) -> str:
+    """Friendly legend label from ``mdot_inj_<id>_kg_s`` column names."""
+    raw = col
+    if raw.startswith("mdot_inj_"):
+        raw = raw[len("mdot_inj_") :]
+    if raw.endswith("_kg_s"):
+        raw = raw[: -len("_kg_s")]
+    # Common ids: h2_intake_manifold, o2_intake_manifold
+    species, _, target = raw.partition("_")
+    sp = species.upper()
+    pretty = {"H2": "H₂", "O2": "O₂", "H2O": "H₂O"}.get(sp, sp)
+    if not target:
+        return pretty
+    tgt = target.replace("_", " ")
+    if "intake" in tgt and "manifold" in tgt:
+        return f"{pretty} (IM)"
+    if "exhaust" in tgt and "manifold" in tgt:
+        return f"{pretty} (EM)"
+    return f"{pretty} ({tgt})"
+
+
+def _fmt_mdot_mean_kg_s(mean_kg_s: float) -> str:
+    """Format a cycle-mean mass-flow for legend / status (prefer g/s)."""
+    g_s = float(mean_kg_s) * 1e3
+    if abs(g_s) >= 0.01:
+        return f"{g_s:.3g} g/s"
+    if abs(mean_kg_s) > 0.0:
+        return f"{mean_kg_s:.3e} kg/s"
+    return "0 g/s"
 
 
 def discover_result_charts(out_dir: Path) -> list[ChartSpec]:
@@ -114,14 +150,28 @@ def _cycle_line_charts(df: pd.DataFrame, *, period: float) -> list[ChartSpec]:
         *,
         ylabel: str,
         xlabel: str = "Crank angle [deg]",
+        mean_fmt: Callable[[float], str] | None = None,
     ) -> None:
         series: list[SeriesSpec] = []
         for i, (col, label, scale) in enumerate(cols):
             xy = _xy(df, col, period=period, scale=scale)
             if xy is None:
                 continue
+            mean_val: float | None = None
+            mean_txt: str | None = None
+            if mean_fmt is not None and xy[1].size:
+                mean_val = float(np.mean(xy[1]))
+                mean_txt = mean_fmt(mean_val)
             series.append(
-                SeriesSpec(label=label, x=xy[0], y=xy[1], color=series_color(i), ylabel=ylabel)
+                SeriesSpec(
+                    label=label,
+                    x=xy[0],
+                    y=xy[1],
+                    color=series_color(i),
+                    ylabel=ylabel,
+                    mean=mean_val,
+                    mean_fmt=mean_txt,
+                )
             )
         if series:
             out.append(
@@ -155,6 +205,27 @@ def _cycle_line_charts(df: pd.DataFrame, *, period: float) -> list[ChartSpec]:
         mdot_cols.append((f"mdot_int{i}", f"Intake {i}", 1.0))
         mdot_cols.append((f"mdot_exh{i}", f"Exhaust {i}", 1.0))
     add_group("NL-DESK-MDOT", "Valve mass-flow rates", mdot_cols, ylabel=r"$\dot{m}$ [kg/s]")
+
+    inj_cols: list[tuple[str, str, float]] = []
+    for col in df.columns:
+        if not (col.startswith("mdot_inj_") and col.endswith("_kg_s")):
+            continue
+        inj_cols.append((col, _injector_label(col), 1.0))
+    # Prefer H₂ then O₂ when both are present; keep any other injectors after.
+    pref = ("H₂", "O₂", "H2", "O2")
+    inj_cols.sort(
+        key=lambda item: (
+            next((i for i, p in enumerate(pref) if p in item[1]), len(pref)),
+            item[1],
+        )
+    )
+    add_group(
+        "NL-DESK-INJ",
+        "Injector mass-flow rates",
+        inj_cols,
+        ylabel=r"$\dot{m}$ [kg/s]",
+        mean_fmt=_fmt_mdot_mean_kg_s,
+    )
 
     mass_cols = [(f"m_cyl{i}_kg", f"Cyl {i}", 1e3) for i in range(1, 5)]
     for col, lab in (("m_im_kg", "IM"), ("m_em_kg", "EM"), ("m_cd_kg", "CD")):
@@ -233,17 +304,54 @@ def prepare_series_plot_onto(
         n_drawn = max(n_drawn, int(meta["n_drawn"]))
         decimated = decimated or bool(meta["decimated"])
         color = s.color or series_color(i)
-        ax.plot(xd, yd, color=color, label=s.label, solid_capstyle="round")
+        leg = f"{s.label} · μ={s.mean_fmt}" if s.mean_fmt else s.label
+        ax.plot(xd, yd, color=color, label=leg, solid_capstyle="round")
     style_axes(ax, xlabel=spec.xlabel, ylabel=spec.ylabel)
     ax.set_title(spec.title)
-    if len(spec.series) > 1:
+    _draw_event_markers(ax, spec.events)
+    if len(spec.series) > 1 or any(s.mean_fmt for s in spec.series):
         ax.legend(loc="best", ncol=2 if len(spec.series) > 6 else 1)
     if xlim is not None and spec.kind == "lines":
         ax.set_xlim(*xlim)
     stamp_figure(fig, spec.chart_id)
+    mean_bits = [f"{s.label} μ={s.mean_fmt}" for s in spec.series if s.mean_fmt]
+    mean_txt = (" · " + "; ".join(mean_bits)) if mean_bits else ""
     if decimated:
-        return f"{n_full:,} pts → {n_drawn:,} drawn (viewport min–max)"
-    return f"{n_full:,} pts"
+        return f"{n_full:,} pts → {n_drawn:,} drawn (viewport min–max){mean_txt}"
+    return f"{n_full:,} pts{mean_txt}"
+
+
+def _draw_event_markers(ax: Any, events: list[dict[str, Any]] | None) -> None:
+    """Vertical annotations matching web cycleEvents / CyclePlotsPanel."""
+    if not events:
+        return
+    seen: set[str] = set()
+    for ev in events:
+        try:
+            ang = float(ev.get("angle_deg"))
+        except (TypeError, ValueError):
+            continue
+        if not np.isfinite(ang):
+            continue
+        label = str(ev.get("label") or "")
+        color = str(ev.get("color") or "#525252")
+        kind = str(ev.get("kind") or "")
+        ls = "--" if kind in ("dead_centre",) else ":"
+        ax.axvline(ang, color=color, linestyle=ls, linewidth=0.9, alpha=0.75, zorder=0)
+        key = f"{label}@{ang:.1f}"
+        if label and key not in seen:
+            seen.add(key)
+            ax.text(
+                ang,
+                1.01,
+                label,
+                transform=ax.get_xaxis_transform(),
+                ha="center",
+                va="bottom",
+                fontsize=7,
+                color=color,
+                clip_on=False,
+            )
 
 
 def render_chart(

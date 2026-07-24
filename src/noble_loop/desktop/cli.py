@@ -1,4 +1,4 @@
-"""CLI entry for the native desktop application."""
+"""CLI entry for the desktop application."""
 
 from __future__ import annotations
 
@@ -9,21 +9,47 @@ from pathlib import Path
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
-        description="Noble Loop Simulator — native desktop UI (no browser)",
+        description=(
+            "Noble Loop Simulator — desktop CAE (full web parity in a native window). "
+            "Pass --native for the matplotlib-only shell."
+        ),
+    )
+    parser.add_argument(
+        "--native",
+        action="store_true",
+        help="Launch the matplotlib-native shell instead of the full CAE",
     )
     parser.add_argument(
         "--config",
         type=Path,
         default=None,
-        help="Engine YAML to preload",
+        help="Engine YAML to preload (--native only)",
     )
     parser.add_argument(
         "--results",
         type=Path,
         default=None,
-        help="Results folder to open on launch",
+        help="Results folder to open on launch (--native only)",
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="API bind host (CAE shell)")
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="API bind port (default 8765, or next free). CAE shell only.",
     )
     args = parser.parse_args(argv)
+
+    if not args.native:
+        # Full parity: React CAE inside Qt WebEngine (no external browser).
+        from noble_loop.desktop.cae_shell import launch_cae_shell
+
+        try:
+            raise SystemExit(launch_cae_shell(host=args.host, port=args.port))
+        except FileNotFoundError as exc:
+            print(exc, file=sys.stderr)
+            print("Falling back to --native shell.", file=sys.stderr)
+            args.native = True
 
     # Matplotlib must use the QtAgg backend before any pyplot import in the UI.
     import matplotlib

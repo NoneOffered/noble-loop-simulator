@@ -195,7 +195,10 @@ def get_sweep_csv(
     request: Request,
     kind: str = Query(
         ...,
-        description="full_load | speed_load_map | spark_timing | valve_timing | compression_ratio | parameter",
+        description=(
+            "full_load | speed_load_map | spark_timing | valve_timing | "
+            "compression_ratio | parameter | injection_location"
+        ),
     ),
 ) -> dict[str, Any]:
     root: Path = request.app.state.repo_root
@@ -206,6 +209,7 @@ def get_sweep_csv(
         "valve_timing": root / "results" / "sweeps" / "valve_timing_sweep.csv",
         "compression_ratio": root / "results" / "sweeps" / "compression_ratio_sweep.csv",
         "parameter": root / "results" / "sweeps" / "parameter_sweep.csv",
+        "injection_location": root / "results" / "sweeps" / "injection_location_full_load.csv",
     }
     path = mapping.get(kind)
     if path is None:

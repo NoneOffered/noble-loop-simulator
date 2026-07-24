@@ -892,7 +892,13 @@ _SECTIONS: dict[str, list[SectionDef]] = {
             title="Loop topology",
             fields=[
                 FieldDef(key="closed", label="Closed loop", path="closed_loop", type="bool"),
-                FieldDef(key="stoich", label="Stoich H₂/O₂ injection", path="stoich_injection", type="bool"),
+                FieldDef(
+                    key="stoich",
+                    label="Stoich H₂ from O₂",
+                    path="stoich_injection",
+                    type="bool",
+                    description="When on, H₂ ṁ is always ṁ_O₂ / stoich (users set O₂ only).",
+                ),
                 FieldDef(key="fixed_mdot", label="Fixed injection ṁ", path="fixed_injection_mdot", type="bool"),
                 FieldDef(
                     key="mass_bal",
@@ -921,12 +927,23 @@ _SECTIONS: dict[str, list[SectionDef]] = {
             fields=[
                 FieldDef(key="h2_en", label="Enabled", path="injections.0.enabled", type="bool"),
                 FieldDef(
+                    key="h2_tgt",
+                    label="Location",
+                    path="injections.0.target",
+                    type="select",
+                    options=["intake_manifold", "intake_runner", "in_cylinder"],
+                    description="Where gaseous H₂ is introduced.",
+                ),
+                FieldDef(
                     key="h2_mdot",
                     label="ṁ H₂",
                     path="injections.0.mdot_kg_s",
                     unit="kg/s",
                     step=1e-5,
-                    description="Usually overridden by stoich (O₂/8) when stoich_injection is on.",
+                    description=(
+                        "When stoich H₂-from-O₂ is on (default), this is derived as ṁ_O₂ / stoich "
+                        "and not editable."
+                    ),
                 ),
                 FieldDef(
                     key="h2_T",
@@ -936,6 +953,22 @@ _SECTIONS: dict[str, list[SectionDef]] = {
                     step=5,
                     advanced=True,
                 ),
+                FieldDef(
+                    key="h2_pstart",
+                    label="Pulse start",
+                    path="injections.0.pulse_start_deg",
+                    unit="degCA",
+                    step=5,
+                    description="Local CA when location is intake_runner / in_cylinder (TDC=0).",
+                ),
+                FieldDef(
+                    key="h2_pdur",
+                    label="Pulse duration",
+                    path="injections.0.pulse_duration_deg",
+                    unit="degCA",
+                    step=1,
+                    description="Required for cylinder-connected injection; continuous ṁ is converted to pulse mass.",
+                ),
             ],
         ),
         SectionDef(
@@ -944,11 +977,21 @@ _SECTIONS: dict[str, list[SectionDef]] = {
             fields=[
                 FieldDef(key="o2_en", label="Enabled", path="injections.1.enabled", type="bool"),
                 FieldDef(
+                    key="o2_tgt",
+                    label="Location",
+                    path="injections.1.target",
+                    type="select",
+                    options=["intake_manifold", "intake_runner", "in_cylinder"],
+                ),
+                FieldDef(
                     key="o2_mdot",
                     label="ṁ O₂",
                     path="injections.1.mdot_kg_s",
                     unit="kg/s",
                     step=1e-4,
+                    description=(
+                        "Load input. When stoich_injection is on, H₂ ṁ is set to ṁ_O₂ / stoich automatically."
+                    ),
                 ),
                 FieldDef(
                     key="o2_T",
@@ -956,6 +999,69 @@ _SECTIONS: dict[str, list[SectionDef]] = {
                     path="injections.1.temperature_K",
                     unit="K",
                     step=5,
+                    advanced=True,
+                ),
+                FieldDef(
+                    key="o2_pstart",
+                    label="Pulse start",
+                    path="injections.1.pulse_start_deg",
+                    unit="degCA",
+                    step=5,
+                ),
+                FieldDef(
+                    key="o2_pdur",
+                    label="Pulse duration",
+                    path="injections.1.pulse_duration_deg",
+                    unit="degCA",
+                    step=1,
+                ),
+            ],
+        ),
+        SectionDef(
+            id="inj_water",
+            title="Liquid water (per cylinder)",
+            fields=[
+                FieldDef(
+                    key="w_en",
+                    label="Enabled",
+                    path="water_injection.enabled",
+                    type="bool",
+                ),
+                FieldDef(
+                    key="w_T",
+                    label="Liquid T",
+                    path="water_injection.temperature_K",
+                    unit="K",
+                    step=1,
+                ),
+                FieldDef(
+                    key="w_pulse",
+                    label="Pulse mass",
+                    path="water_injection.pulse_mass_kg",
+                    unit="kg/cyl",
+                    step=1e-6,
+                    description="Liquid mass injected per cylinder per pulse.",
+                ),
+                FieldDef(
+                    key="w_start",
+                    label="Pulse start",
+                    path="water_injection.pulse_start_deg",
+                    unit="degCA",
+                    step=5,
+                ),
+                FieldDef(
+                    key="w_dur",
+                    label="Pulse duration",
+                    path="water_injection.pulse_duration_deg",
+                    unit="degCA",
+                    step=1,
+                ),
+                FieldDef(
+                    key="w_tau",
+                    label="Evaporation τ",
+                    path="water_injection.evaporation_time_constant_s",
+                    unit="s",
+                    step=0.001,
                     advanced=True,
                 ),
             ],
@@ -1013,10 +1119,30 @@ def properties_for_selection(selection_id: str) -> dict[str, Any]:
             ],
             "hint": "Select Operating conditions → Speed / load, Combustion, Geometry, or Numerics to edit parameters.",
         }
+    # H₂ ṁ is locked while stoich_injection is on (default product behaviour).
+    dumped = [s.model_dump() for s in sections]
+    try:
+        proj = _get_project()
+        stoich = bool(getattr(proj.config, "stoich_injection", True))
+    except Exception:  # noqa: BLE001
+        stoich = True
+    if resolved == "injections":
+        for sec in dumped:
+            for fld in sec.get("fields") or []:
+                if fld.get("key") == "h2_mdot":
+                    if stoich:
+                        fld["editable"] = False
+                        fld["label"] = "ṁ H₂ (from O₂)"
+                        fld["description"] = (
+                            "Derived as ṁ_O₂ / stoich (≈8). Not user-editable — set O₂ instead."
+                        )
+                    else:
+                        fld["editable"] = True
+                        fld["label"] = "ṁ H₂"
     return {
         "selection_id": selection_id,
         "resolved_id": resolved,
-        "sections": [s.model_dump() for s in sections],
+        "sections": dumped,
     }
 
 

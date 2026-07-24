@@ -460,9 +460,44 @@ def _init_tuning_param_defaults(cfg) -> None:
     iv = cfg.valves.intake
     ev = cfg.valves.exhaust
     inj_T = float(cfg.injections[0].temperature_K) if cfg.injections else 300.0
+    h2_inj = next(
+        (i for i in cfg.injections if i.composition.get("H2", 0.0) >= 0.5 or "h2" in i.id.lower()),
+        None,
+    )
+    o2_inj = next(
+        (i for i in cfg.injections if i.composition.get("O2", 0.0) >= 0.5 or "o2" in i.id.lower()),
+        None,
+    )
+    w = getattr(cfg, "water_injection", None)
     defaults: dict[str, Any] = {
         "tun_CR": float(cfg.geometry.compression_ratio),
         "tun_inj_T_K": inj_T,
+        "tun_h2_target": str(h2_inj.target if h2_inj else "intake_manifold"),
+        "tun_o2_target": str(o2_inj.target if o2_inj else "intake_manifold"),
+        "tun_h2_T_K": float(h2_inj.temperature_K if h2_inj else inj_T),
+        "tun_o2_T_K": float(o2_inj.temperature_K if o2_inj else inj_T),
+        "tun_h2_pulse_start": float(
+            h2_inj.pulse_start_deg if h2_inj and h2_inj.pulse_duration_deg > 0 else -40.0
+        ),
+        "tun_h2_pulse_dur": float(
+            h2_inj.pulse_duration_deg if h2_inj and h2_inj.pulse_duration_deg > 0 else 25.0
+        ),
+        "tun_o2_pulse_start": float(
+            o2_inj.pulse_start_deg if o2_inj and o2_inj.pulse_duration_deg > 0 else -40.0
+        ),
+        "tun_o2_pulse_dur": float(
+            o2_inj.pulse_duration_deg if o2_inj and o2_inj.pulse_duration_deg > 0 else 25.0
+        ),
+        "tun_water_en": bool(getattr(w, "enabled", False)) if w is not None else False,
+        "tun_water_T_K": float(getattr(w, "temperature_K", 300.0)) if w is not None else 300.0,
+        "tun_water_pulse_mg": (
+            float(getattr(w, "pulse_mass_kg", 0.0)) * 1.0e6 if w is not None else 0.0
+        ),
+        "tun_water_start": float(getattr(w, "pulse_start_deg", -60.0)) if w is not None else -60.0,
+        "tun_water_dur": float(getattr(w, "pulse_duration_deg", 20.0)) if w is not None else 20.0,
+        "tun_water_tau": (
+            float(getattr(w, "evaporation_time_constant_s", 0.01)) if w is not None else 0.01
+        ),
         "tun_exh_T_K": float(cfg.thermo.exhaust_temperature_K),
         "tun_cd_Tw_C": float(cd.Tw_K) - 273.15,
         "tun_cd_h": float(cd.h_W_m2K),
@@ -644,6 +679,34 @@ def _ui_overrides_snapshot() -> dict[str, Any]:
             "convergence_rel_tol": float(st.session_state.get("conv_rel_tol", 5.0e-3)),
         },
         "injection_temperature_K": float(st.session_state.get("tun_inj_T_K", 300.0)),
+        "injection_targets": {
+            "h2": str(st.session_state.get("tun_h2_target", "intake_manifold")),
+            "o2": str(st.session_state.get("tun_o2_target", "intake_manifold")),
+        },
+        "injection_temperatures": {
+            "h2": float(st.session_state.get("tun_h2_T_K", st.session_state.get("tun_inj_T_K", 300.0))),
+            "o2": float(st.session_state.get("tun_o2_T_K", st.session_state.get("tun_inj_T_K", 300.0))),
+        },
+        "injection_pulses": {
+            "h2": {
+                "pulse_start_deg": float(st.session_state.get("tun_h2_pulse_start", -40.0)),
+                "pulse_duration_deg": float(st.session_state.get("tun_h2_pulse_dur", 25.0)),
+                "angle_basis": "local",
+            },
+            "o2": {
+                "pulse_start_deg": float(st.session_state.get("tun_o2_pulse_start", -40.0)),
+                "pulse_duration_deg": float(st.session_state.get("tun_o2_pulse_dur", 25.0)),
+                "angle_basis": "local",
+            },
+        },
+        "water_injection": {
+            "enabled": bool(st.session_state.get("tun_water_en", False)),
+            "temperature_K": float(st.session_state.get("tun_water_T_K", 300.0)),
+            "pulse_mass_kg": float(st.session_state.get("tun_water_pulse_mg", 0.0)) * 1.0e-6,
+            "pulse_start_deg": float(st.session_state.get("tun_water_start", -60.0)),
+            "pulse_duration_deg": float(st.session_state.get("tun_water_dur", 20.0)),
+            "evaporation_time_constant_s": float(st.session_state.get("tun_water_tau", 0.01)),
+        },
         "exhaust_temperature_K": float(st.session_state.get("tun_exh_T_K", 500.0)),
     }
 
@@ -662,13 +725,80 @@ def _render_tuning_param_inputs(cfg) -> None:
             step=0.1,
             key="tun_CR",
         )
+        _loc_opts = ["intake_manifold", "intake_runner", "in_cylinder"]
+        c_h2, c_o2 = st.columns(2)
+        with c_h2:
+            st.selectbox(
+                "H₂ location",
+                options=_loc_opts,
+                key="tun_h2_target",
+                help="intake_manifold (continuous); intake_runner / in_cylinder = timed local-CA pulse.",
+            )
+            st.number_input(
+                "H₂ gas T [K]",
+                min_value=200.0,
+                max_value=600.0,
+                step=5.0,
+                key="tun_h2_T_K",
+            )
+            if str(st.session_state.get("tun_h2_target", "")) in (
+                "intake_runner",
+                "in_cylinder",
+            ):
+                st.number_input(
+                    "H₂ pulse start [°CA local]",
+                    min_value=-360.0,
+                    max_value=720.0,
+                    step=5.0,
+                    key="tun_h2_pulse_start",
+                    help="Local CA (firing TDC = 0). DI default −40°; port default 360°.",
+                )
+                st.number_input(
+                    "H₂ pulse duration [°CA]",
+                    min_value=1.0,
+                    max_value=360.0,
+                    step=1.0,
+                    key="tun_h2_pulse_dur",
+                )
+        with c_o2:
+            st.selectbox(
+                "O₂ location",
+                options=_loc_opts,
+                key="tun_o2_target",
+                help="Same location choices as H₂; temperatures and timing are independent.",
+            )
+            st.number_input(
+                "O₂ gas T [K]",
+                min_value=200.0,
+                max_value=600.0,
+                step=5.0,
+                key="tun_o2_T_K",
+            )
+            if str(st.session_state.get("tun_o2_target", "")) in (
+                "intake_runner",
+                "in_cylinder",
+            ):
+                st.number_input(
+                    "O₂ pulse start [°CA local]",
+                    min_value=-360.0,
+                    max_value=720.0,
+                    step=5.0,
+                    key="tun_o2_pulse_start",
+                )
+                st.number_input(
+                    "O₂ pulse duration [°CA]",
+                    min_value=1.0,
+                    max_value=360.0,
+                    step=1.0,
+                    key="tun_o2_pulse_dur",
+                )
         st.number_input(
-            "Injector gas T [K]",
+            "Injector gas T [K] (legacy both)",
             min_value=200.0,
             max_value=600.0,
             step=5.0,
             key="tun_inj_T_K",
-            help="Temperature for all enabled injectors (H₂ and O₂).",
+            help="Applied first to all injectors; per-species H₂/O₂ T overrides win.",
         )
         st.number_input(
             "Initial exhaust T [K]",
@@ -678,6 +808,48 @@ def _render_tuning_param_inputs(cfg) -> None:
             key="tun_exh_T_K",
             help="Initial EM / exhaust-side gas temperature at fill.",
         )
+        st.markdown("**Liquid water (per cylinder)**")
+        st.checkbox("Enable water injection", key="tun_water_en")
+        w1, w2 = st.columns(2)
+        with w1:
+            st.number_input(
+                "Water pulse [mg/cyl]",
+                min_value=0.0,
+                max_value=100.0,
+                step=0.1,
+                key="tun_water_pulse_mg",
+            )
+            st.number_input(
+                "Water T [K]",
+                min_value=273.0,
+                max_value=373.0,
+                step=1.0,
+                key="tun_water_T_K",
+            )
+        with w2:
+            st.number_input(
+                "Pulse start [°CA local]",
+                min_value=-360.0,
+                max_value=360.0,
+                step=5.0,
+                key="tun_water_start",
+            )
+            st.number_input(
+                "Pulse duration [°CA]",
+                min_value=0.0,
+                max_value=180.0,
+                step=1.0,
+                key="tun_water_dur",
+            )
+            st.number_input(
+                "Evaporation τ [s]",
+                min_value=1.0e-4,
+                max_value=1.0,
+                step=1.0e-3,
+                format="%.4f",
+                key="tun_water_tau",
+                help="Film evaporation time constant; ṁ_evap = (m/τ)·(P_sat−P_v)/P_sat.",
+            )
 
     with st.expander("Condenser", expanded=True):
         st.caption(
@@ -1721,6 +1893,7 @@ def _update_live_cycle_charts(
         "convergence_tol": tol,
         "mdot_o2_g_s": mdot_o2_g_s,
         "load_pct": mdot_o2_g_s,
+        "speed_rpm": float(getattr(cfg.engine, "speed_rpm", 0.0) or 0.0),
     }
     w = WORKSPACE_CHART_WIDTH_PX
     if "opt_progress" in slots:
@@ -1797,7 +1970,7 @@ def _render_live_cycle_chart_slots() -> dict[str, Any]:
     st.markdown("##### Cycle-mean trends (live)")
     st.caption(
         "Updates after each cycle. Top: **ηᵢ + IVC/EVO**; then manifold **P** / **T** / **m**; "
-        "**total system mass**; **injection vs condensate**; then full convergence."
+        "**total system mass**; **injection vs condensate** (incl. H₂/O₂ ṁ); then full convergence."
     )
     slots = {
         "opt_progress": st.empty(),
@@ -1888,6 +2061,13 @@ def _render_results_rail(cfg, out_dir: Path, mdot_o2_g_s: float) -> None:
         if not perf:
             st.info("Run **Single point** to populate KPIs.")
             return
+
+        h2_g = perf.get("mdot_h2_inj_g_s")
+        o2_meas = perf.get("mdot_o2_inj_g_s")
+        if h2_g is not None and np.isfinite(float(h2_g)):
+            st.metric("H₂ ṁ (cycle)", f"{float(h2_g):.3g} g/s")
+        if o2_meas is not None and np.isfinite(float(o2_meas)):
+            st.metric("O₂ ṁ (cycle)", f"{float(o2_meas):.3g} g/s")
 
         st.divider()
         st.metric("Indicated power", f"{perf.get('indicated_power_kW', 0):.2f} kW")
@@ -2189,6 +2369,8 @@ def _tab_dashboard(cfg, out_dir: Path, mdot_o2_g_s: float) -> None:
         ("NL-CH-05", "Manifold & IVC"),
         ("NL-CH-06", "Convergence · ηᵢ · timing"),
         ("NL-CH-19", "Total system mass"),
+        ("NL-CH-20", "Injection vs condensate"),
+        ("NL-CH-13", "Injector mass-flow rates"),
         ("NL-CH-12", "Condenser effectiveness"),
         ("NL-CH-14", "Engine KPIs"),
         ("NL-CH-15S", "Mass balance Sankey"),

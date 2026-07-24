@@ -43,11 +43,15 @@ def cycle_event_markers(
     *,
     cylinder_id: int = 1,
     autoignition_theta_aTDC: float | None = None,
+    wiebe_soc_deg_aTDC: float | None = None,
+    wiebe_eoc_deg_aTDC: float | None = None,
 ) -> list[dict[str, Any]]:
-    """TDC / BDC / IVO / IVC / EVO / EVC / Spark / SOC / AI on the global CA axis.
+    """TDC / BDC / IVO / IVC / EVO / EVC / Spark / SOC / EOC / AI on the global CA axis.
 
     ``autoignition_theta_aTDC`` is deg aTDC (same convention as spark / SOC).
     When set, an **AI** marker is added at the Livengood–Wu I=1 crossing.
+    Optional ``wiebe_*`` override the config SOC and mark end-of-combustion from
+    the last closed-cycle event (flame-speed duration may differ from YAML).
     """
     period = float(cfg.engine.cycle_degrees)
     phases = cfg.engine.firing_phases_deg or {}
@@ -97,7 +101,11 @@ def cycle_event_markers(
                 "color": "#f1c21b",
             }
         )
-    soc = float(cp.resolved_soc_deg_aTDC())
+    soc = (
+        float(wiebe_soc_deg_aTDC)
+        if wiebe_soc_deg_aTDC is not None
+        else float(cp.resolved_soc_deg_aTDC())
+    )
     events.append(
         {
             "angle_deg": _g(soc),
@@ -106,6 +114,15 @@ def cycle_event_markers(
             "color": "#ff832b",
         }
     )
+    if wiebe_eoc_deg_aTDC is not None and np.isfinite(float(wiebe_eoc_deg_aTDC)):
+        events.append(
+            {
+                "angle_deg": _g(float(wiebe_eoc_deg_aTDC)),
+                "label": "EOC",
+                "kind": "combustion",
+                "color": "#ff832b",
+            }
+        )
     if autoignition_theta_aTDC is not None and np.isfinite(autoignition_theta_aTDC):
         events.append(
             {
@@ -140,6 +157,25 @@ def _autoignition_theta_from_summary(
         if th is not None and np.isfinite(float(th)):
             return float(th)
     return None
+
+
+def _wiebe_window_from_summary(
+    summary: dict[str, Any] | None,
+    cylinder_id: int,
+) -> tuple[float | None, float | None]:
+    """Return (SOC, EOC) deg aTDC from the last L–W / closed-cycle history."""
+    if not summary:
+        return None, None
+    hist = ((summary.get("autoignition") or {}).get("histories") or {}).get(
+        str(int(cylinder_id))
+    )
+    if not isinstance(hist, dict):
+        return None, None
+    soc = hist.get("wiebe_soc_deg")
+    eoc = hist.get("wiebe_eoc_deg")
+    soc_f = float(soc) if soc is not None and np.isfinite(float(soc)) else None
+    eoc_f = float(eoc) if eoc is not None and np.isfinite(float(eoc)) else None
+    return soc_f, eoc_f
 
 
 def build_cycle_plot_payload(
@@ -217,6 +253,26 @@ def build_cycle_plot_payload(
         "P_cd_bar": _series("P_cd_Pa", scale=1.0e-5),
     }
 
+    # Aggregate injector columns into H₂ / O₂ totals when present in cycle.csv.
+    def _sum_inj(substr: str) -> dict[str, list[float]] | None:
+        cols = [
+            c
+            for c in df.columns
+            if c.startswith("mdot_inj_")
+            and c.endswith("_kg_s")
+            and substr in c.lower()
+        ]
+        if not cols:
+            return None
+        y = np.zeros(len(df), dtype=float)
+        for c in cols:
+            y += df[c].to_numpy(dtype=float)
+        x, yy = ordered_crank_xy(df["theta_global_deg"], y, period_deg=period)
+        return {"theta_deg": [float(v) for v in x], "values": [float(v) for v in yy]}
+
+    series["mdot_h2_inj_kg_s"] = _sum_inj("h2")
+    series["mdot_o2_inj_kg_s"] = _sum_inj("o2")
+
     if summary:
         ai_hist = ((summary.get("autoignition") or {}).get("histories") or {}).get(str(cid))
         if isinstance(ai_hist, dict):
@@ -233,10 +289,13 @@ def build_cycle_plot_payload(
                 ht_hist, "Q_wall_J", scale=1.0e-3, negate=True
             )
 
+    wiebe_soc, wiebe_eoc = _wiebe_window_from_summary(summary, cid)
     events = cycle_event_markers(
         cfg,
         cylinder_id=cid,
         autoignition_theta_aTDC=_autoignition_theta_from_summary(summary, cid),
+        wiebe_soc_deg_aTDC=wiebe_soc,
+        wiebe_eoc_deg_aTDC=wiebe_eoc,
     )
     return {
         "period_deg": period,

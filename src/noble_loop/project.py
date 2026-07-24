@@ -210,6 +210,7 @@ def model_tree() -> list[dict[str, Any]]:
             "label": "Parameter sweeps",
             "children": [
                 {"id": "sweep_parameter", "label": "Parameter sweep"},
+                {"id": "sweep_inj_locations", "label": "Injection-location full load"},
                 {"id": "sweep_duration_map", "label": "S_L / burn duration map"},
             ],
         },

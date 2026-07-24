@@ -35,6 +35,11 @@ ui = [
 ]
 desktop = [
     "PySide6>=6.7",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "python-multipart>=0.0.12",
+    "plotly>=5.18",
+    "paramiko>=3.4",
 ]
 optimisation = [
     "scikit-learn>=1.4",

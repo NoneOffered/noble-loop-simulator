@@ -1,7 +1,7 @@
 /** Plotly map helpers for optimisation speed–load results. */
 
 import type { Data, Layout } from 'plotly.js';
-import { PUB_COLORS, styleContourTrace } from './publicationStyle';
+import { PUB_COLORS, mapPublicationLayout, styleContourTrace } from './publicationStyle';
 
 export const OPT_MAP_QUANTITIES = [
   { key: 'spark_timing_deg_aTDC', label: 'Spark timing [deg aTDC]', from: 'decision' },
@@ -696,7 +696,6 @@ export function optimisationHeatmap(
   const yAxis = opts?.yAxis ?? 'load_value';
   const yTitle = mapYAxisTitle(yAxis, opts?.studyLoadMetric);
   const qtyTitle = opts?.title ?? quantity;
-  const kindLabel = plotStyle === 'contour' ? 'contour' : 'heatmap';
 
   const scatterPts: ScatterMapPoint[] = [];
   for (const c of cells) {
@@ -786,28 +785,14 @@ export function optimisationHeatmap(
     return {
       data,
       layout: {
-        title: {
-          text: `${qtyTitle} (${kindLabel}; Y remapped — linear hull resample)`,
-          font: { size: 13 },
-        },
-        xaxis: { title: { text: 'Engine speed [rpm]' } },
-        yaxis: { title: { text: yTitle } },
-        margin: { t: 44, r: 48, b: 120, l: 56 },
-        paper_bgcolor: 'rgba(0,0,0,0)',
-        plot_bgcolor: PUB_COLORS.plot ?? '#fff',
-        legend: { orientation: 'h', y: -0.42 },
-        annotations: [
-          {
-            text: 'Y-axis is a measured KPI — filled only inside the run-point hull (no extrapolation)',
-            xref: 'paper',
-            yref: 'paper',
-            x: 0,
-            y: 1.08,
-            showarrow: false,
-            font: { size: 10, color: '#6f6f6f' },
-            xanchor: 'left',
-          },
-        ],
+        ...mapPublicationLayout({
+          xTitle: 'Engine speed [rpm]',
+          yTitle,
+          note: 'Y-axis is a measured KPI — filled only inside the run-point hull (no extrapolation)',
+        }),
+        title: undefined,
+        paper_bgcolor: PUB_COLORS.paper,
+        plot_bgcolor: PUB_COLORS.plot,
       },
     };
   }
@@ -894,28 +879,14 @@ export function optimisationHeatmap(
   return {
     data: [greyTrace, valueTrace],
     layout: {
-      title: {
-        text: `${qtyTitle} (${kindLabel}; grey = infeasible / unavailable)`,
-        font: { size: 13 },
-      },
-      xaxis: { title: { text: 'Engine speed [rpm]' } },
-      yaxis: { title: { text: yTitle } },
-      margin: { t: 44, r: 48, b: 120, l: 56 },
-      paper_bgcolor: 'rgba(0,0,0,0)',
-      plot_bgcolor: PUB_COLORS.plot ?? '#fff',
-      legend: { orientation: 'h', y: -0.42 },
-      annotations: [
-        {
-          text: 'Grey cells: constraint violation, non-convergence, failure, pending, or unconfirmed',
-          xref: 'paper',
-          yref: 'paper',
-          x: 0,
-          y: 1.08,
-          showarrow: false,
-          font: { size: 10, color: '#6f6f6f' },
-          xanchor: 'left',
-        },
-      ],
+      ...mapPublicationLayout({
+        xTitle: 'Engine speed [rpm]',
+        yTitle,
+        note: 'Grey cells: constraint violation, non-convergence, failure, pending, or unconfirmed',
+      }),
+      title: undefined,
+      paper_bgcolor: PUB_COLORS.paper,
+      plot_bgcolor: PUB_COLORS.plot,
     },
   };
 }
@@ -1013,13 +984,15 @@ export function limitingConstraintMap(
     data: [greyTrace, catTrace],
     categories: cats,
     layout: {
-      title: {
-        text: 'Limiting constraint (grey = infeasible)',
-        font: { size: 13 },
-      },
-      xaxis: { title: { text: 'Engine speed [rpm]' } },
-      yaxis: { title: { text: yTitle } },
-      margin: { t: 40, r: 120, b: 48, l: 56 },
+      ...mapPublicationLayout({
+        xTitle: 'Engine speed [rpm]',
+        yTitle,
+        note: 'Grey = infeasible / unavailable; coloured cells show the binding constraint',
+      }),
+      title: undefined,
+      margin: { t: 56, r: 48, b: 100, l: 72 },
+      paper_bgcolor: PUB_COLORS.paper,
+      plot_bgcolor: PUB_COLORS.plot,
     },
   };
 }

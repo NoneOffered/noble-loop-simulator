@@ -8,6 +8,7 @@ export type CyclePlotId =
   | 'V_cyl'
   | 'm_cyl'
   | 'mdot_valves'
+  | 'mdot_injection'
   | 'Y_species'
   | 'tau_ignition'
   | 'I_knock'
@@ -89,6 +90,9 @@ export const SWEEP_KPI_DEFS: SweepKpiDef[] = [
   { key: 'T_em_mean_K', label: 'Mean EM T', yTitle: 'Mean exhaust-manifold temperature [K]' },
   { key: 'P_cd_mean_bar', label: 'Mean CD P', yTitle: 'Mean condenser pressure [bar]' },
   { key: 'T_cd_mean_K', label: 'Mean CD T', yTitle: 'Mean condenser temperature [K]' },
+  { key: 'mdot_o2_inj_g_s', label: 'O₂ injection ṁ', yTitle: 'O₂ injection rate, ṁ_O₂ [g/s]' },
+  { key: 'mdot_h2_inj_g_s', label: 'H₂ injection ṁ', yTitle: 'H₂ injection rate, ṁ_H₂ [g/s]' },
+  { key: 'mdot_o2_g_s', label: 'O₂ injection (cmd)', yTitle: 'Commanded O₂ injection rate [g/s]' },
 ];
 
 export const DEFAULT_SWEEP_KPIS = [
@@ -158,6 +162,15 @@ export const CYCLE_PLOT_DEFS: CyclePlotDef[] = [
     series: ['mdot_int_kg_s', 'mdot_exh_kg_s'],
     yTitle: 'Mass flow rate, ṁ [kg/s]',
     colors: ['#2471a3', '#c0392b'],
+  },
+  {
+    id: 'mdot_injection',
+    label: 'Injector mass flow',
+    chartId: 'NL-CH-13',
+    series: ['mdot_h2_inj_kg_s', 'mdot_o2_inj_kg_s'],
+    yTitle: 'Injection rate, ṁ [kg/s]',
+    colors: ['#7d3c98', '#2471a3'],
+    perCylinder: false,
   },
   {
     id: 'Y_species',

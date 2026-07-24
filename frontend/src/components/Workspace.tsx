@@ -10,6 +10,7 @@ import {
   SweepPointDetailTab,
 } from '../tabs/WorkspaceTabs';
 import { ParameterSweepTab } from '../tabs/ParameterSweepTab';
+import { InjectionLocationSweepTab } from '../tabs/InjectionLocationSweepTab';
 import { OptimisationTab } from '../tabs/OptimisationTab';
 
 export function Workspace() {
@@ -79,6 +80,7 @@ export function Workspace() {
         {activeTab === 'plots' && <PlotsTab />}
         {activeTab === 'balances' && <BalancesTab />}
         {sweepTab && <ParameterSweepTab />}
+        {activeTab === 'inj_locations' && <InjectionLocationSweepTab />}
         {activeTab === 'duration_map' && <DurationMapTab />}
         {activeTab === 'optimisation' && <OptimisationTab />}
         {activeTab === 'sweep_point' && <SweepPointDetailTab />}

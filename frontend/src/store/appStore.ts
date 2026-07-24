@@ -26,6 +26,7 @@ const TAB_LABELS: Record<string, string> = {
   compression_ratio: 'Parameter sweep',
   valve_timing: 'Parameter sweep',
   sweeps: 'Parameter sweep',
+  inj_locations: 'Injection-location full load',
   comparison: 'Results comparison',
   duration_map: 'S_L / burn duration map',
   sweep_point: 'Sweep point CA',

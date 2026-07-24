@@ -475,6 +475,27 @@ def run_sweep_job(
             n_workers=n_workers,
             progress=progress,
         )
+    elif kind == "injection_location":
+        from ui.sweep_runner import run_injection_location_full_load_sweep
+
+        df = run_injection_location_full_load_sweep(
+            cfg,
+            speeds_rpm=payload["speeds_rpm"],
+            h2_targets=payload.get("h2_targets"),
+            o2_targets=payload.get("o2_targets"),
+            water_enabled_modes=payload.get("water_enabled_modes"),
+            matched_h2_o2=bool(payload.get("matched_h2_o2", True)),
+            m_o2_g_cycle=float(g_cyc) if g_cyc is not None else None,
+            mdot_o2_g_s=float(g_s) if g_cyc is None and g_s is not None else None,
+            water_pulse_mass_kg=payload.get("water_pulse_mass_kg"),
+            mode=payload.get("mode", "fired"),
+            max_cycles=int(payload.get("max_cycles", 50)),
+            ca_step_deg=float(payload.get("ca_step_deg", 0.25)),
+            system_pressure_Pa=payload.get("system_pressure_Pa"),
+            intake_temperature_K=payload.get("intake_temperature_K"),
+            n_workers=n_workers,
+            progress=progress,
+        )
     elif kind == "valve_timing":
         from ui.sweep_runner import run_valve_timing_sweep
 

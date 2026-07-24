@@ -9,6 +9,7 @@ import {
   FIG_HEIGHT_SINGLE,
   axisTitle,
   baseAxis,
+  multiSeriesFigureLayout,
 } from '../charts/publicationStyle';
 import {
   SWEEP_AXIS_DEFS,
@@ -246,22 +247,33 @@ export function ParameterSweepTab() {
   });
 
   return (
-    <div>
-      <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', marginBottom: '0.5rem' }}>
-        <h2 style={{ margin: 0, fontSize: '1.1rem', flex: 1 }}>Parameter sweep</h2>
-        <Button size="sm" kind="tertiary" disabled={busy} onClick={() => void load()}>
-          Reload results
-        </Button>
-        <Button size="sm" kind="primary" className="npl-run-btn" disabled={busy} onClick={() => void run()}>
-          {busy ? 'Running…' : 'Run sweep'}
-        </Button>
+    <div className="npl-analysis">
+      <div className="npl-analysis__header">
+        <div>
+          <h2 className="npl-analysis__title">Parameter sweep</h2>
+          <p className="npl-analysis__lede">
+            Choose the x-axis and its range. Optionally add a second dimension — each value
+            becomes another line on the charts. Fixed settings apply to axes that are not
+            swept. Solver cycles / CA step: Model explorer → Solver settings.
+          </p>
+        </div>
+        <div className="npl-analysis__actions">
+          <Button size="sm" kind="tertiary" disabled={busy} onClick={() => void load()}>
+            Reload results
+          </Button>
+          <Button
+            size="sm"
+            kind="primary"
+            className="npl-run-btn"
+            disabled={busy}
+            onClick={() => void run()}
+          >
+            {busy ? 'Running…' : 'Run sweep'}
+          </Button>
+        </div>
       </div>
-      <p style={{ color: 'var(--npl-muted)', fontSize: '0.85rem', marginTop: 0 }}>
-        Choose the x-axis and its range. Optionally add a second dimension — each value becomes
-        another line on the charts. Fixed settings apply to axes that are not swept. Solver
-        cycles / CA step: Model explorer → Solver settings.
-      </p>
 
+      <div className="npl-analysis__setup">
       <div style={fieldStyle}>
         <Select
           id="sw-xaxis"
@@ -465,14 +477,17 @@ export function ParameterSweepTab() {
           return null;
         })}
       </div>
+      </div>
 
       {err && <p style={{ color: 'var(--npl-sev-error, #da1e28)' }}>{err}</p>}
       {!err && rows.length === 0 && (
-        <p style={{ color: 'var(--npl-muted)' }}>No sweep CSV yet — configure above and run.</p>
+        <p className="npl-analysis__meta" style={{ margin: 0 }}>
+          No sweep CSV yet — configure above and run.
+        </p>
       )}
 
       {rows.length > 0 && (
-        <div style={{ display: 'grid', gap: '0.75rem' }}>
+        <div className="npl-analysis__results">
           <SweepSummaryTable
             rows={rows}
             xAxis={xAxis}
@@ -485,7 +500,7 @@ export function ParameterSweepTab() {
             selected={kpiSeries.filter((k) => availableKpis.some((d) => d.key === k))}
             onChange={(next) => patch({ kpiSeries: next })}
           />
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
+          <div className="npl-figure-grid">
             {kpiSeries.map((key) => {
               const def = SWEEP_KPI_DEFS.find((d) => d.key === key);
               if (!def) return null;
@@ -498,13 +513,16 @@ export function ParameterSweepTab() {
                 def.label,
               );
               if (!traces.length) return null;
+              const seriesLayout = multiSeriesFigureLayout(traces.length);
               return (
                 <PlotContainer
                   key={key}
-                  chartId="NL-CH-28"
+                  chartId={`NL-SWEEP-${key}`}
                   title={def.label}
+                  subtitle={`${xTitle}${seriesEnabled ? ` · overlay ${seriesAxis}` : ''}`}
                   data={traces}
                   layout={{
+                    ...seriesLayout,
                     xaxis: {
                       ...baseAxis(xTitle),
                       title: axisTitle(xTitle) as never,
@@ -513,8 +531,6 @@ export function ParameterSweepTab() {
                       ...baseAxis(def.yTitle),
                       title: axisTitle(def.yTitle) as never,
                     },
-                    showlegend: traces.length > 1,
-                    margin: { t: 48, r: 24, b: 72, l: 72 },
                   }}
                   height={FIG_HEIGHT_SINGLE}
                 />

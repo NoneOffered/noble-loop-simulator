@@ -98,6 +98,7 @@ export function ModelExplorer() {
             if (id === 'results') openTab('dashboard');
             if (id === 'cases' || id === 'single_case') openTab('single');
             if (id === 'sweeps' || id === 'sweep_parameter') openTab('sweeps');
+            if (id === 'sweep_inj_locations') openTab('inj_locations');
             if (id === 'balances' || id === 'mass_energy_balance') openTab('balances');
             if (
               id === 'sweep_full_load' ||

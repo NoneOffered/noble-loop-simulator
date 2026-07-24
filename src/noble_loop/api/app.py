@@ -44,6 +44,8 @@ def create_app() -> FastAPI:
             "http://127.0.0.1:5173",
             "http://localhost:4173",
             "http://127.0.0.1:4173",
+            "http://localhost:8765",
+            "http://127.0.0.1:8765",
         ],
         allow_credentials=True,
         allow_methods=["*"],
@@ -62,7 +64,46 @@ def create_app() -> FastAPI:
     def health():
         return {"status": "ok", "version": application.version}
 
+    mount_frontend(application)
     return application
+
+
+def mount_frontend(application: FastAPI) -> None:
+    """Serve ``frontend/dist`` from the API process (desktop CAE + optional prod).
+
+    Idempotent: safe to call more than once. API routes under ``/api`` take
+    precedence; everything else falls through to the SPA.
+    """
+    from fastapi.responses import FileResponse
+    from fastapi.staticfiles import StaticFiles
+
+    dist = _REPO_ROOT / "frontend" / "dist"
+    index = dist / "index.html"
+    if not index.is_file():
+        return
+    if getattr(application.state, "_frontend_mounted", False):
+        return
+
+    assets = dist / "assets"
+    if assets.is_dir():
+        application.mount("/assets", StaticFiles(directory=str(assets)), name="frontend_assets")
+
+    @application.get("/")
+    def _spa_index():
+        return FileResponse(index)
+
+    # Favicon / static files at dist root (not under /assets).
+    @application.get("/favicon.svg")
+    def _favicon():
+        p = dist / "favicon.svg"
+        return FileResponse(p) if p.is_file() else FileResponse(index)
+
+    @application.get("/icons.svg")
+    def _icons():
+        p = dist / "icons.svg"
+        return FileResponse(p) if p.is_file() else FileResponse(index)
+
+    application.state._frontend_mounted = True
 
 
 app = create_app()

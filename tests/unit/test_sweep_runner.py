@@ -18,6 +18,7 @@ from ui.sweep_runner import (
     _MW,
     apply_operating_point,
     argon_reference_mdot,
+    build_injection_location_cases,
     composition_from_o2_mass_pct,
     effective_sweep_workers,
     linspace_or_list,
@@ -455,3 +456,40 @@ def test_apply_ui_overrides_maps_tuning_knobs(cfg) -> None:
     assert all(inj.temperature_K == pytest.approx(310.0) for inj in out.injections)
     assert cfg.geometry.compression_ratio == pytest.approx(cr0)
     assert out is not cfg
+
+
+@pytest.mark.unit
+def test_build_injection_location_cases_matched_and_grid(cfg) -> None:
+    from ui.sweep_runner import _cfg_for_injection_location_case
+
+    matched = build_injection_location_cases(
+        h2_targets=["intake_manifold", "intake_runner", "in_cylinder"],
+        o2_targets=["intake_manifold", "intake_runner", "in_cylinder"],
+        water_enabled_modes=[False],
+        matched_h2_o2=True,
+    )
+    assert len(matched) == 3
+    assert {c["h2_target"] for c in matched} == {
+        "intake_manifold",
+        "intake_runner",
+        "in_cylinder",
+    }
+    assert all(c["h2_target"] == c["o2_target"] for c in matched)
+    assert all(c["water_enabled"] is False for c in matched)
+
+    grid = build_injection_location_cases(
+        h2_targets=["intake_manifold", "in_cylinder"],
+        o2_targets=["intake_runner"],
+        water_enabled_modes=[False, True],
+        matched_h2_o2=False,
+    )
+    assert len(grid) == 4  # 2×1×2
+
+    case = next(c for c in grid if c["water_enabled"] and c["h2_target"] == "in_cylinder")
+    out = _cfg_for_injection_location_case(cfg, case, water_pulse_mass_kg=5e-6)
+    h2 = next(i for i in out.injections if float(i.composition.get("H2", 0)) >= 0.5)
+    o2 = next(i for i in out.injections if float(i.composition.get("O2", 0)) >= 0.5)
+    assert h2.target == "in_cylinder"
+    assert o2.target == "intake_runner"
+    assert out.water_injection.enabled is True
+    assert out.water_injection.pulse_mass_kg == pytest.approx(5e-6)

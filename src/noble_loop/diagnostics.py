@@ -1597,10 +1597,35 @@ def engine_performance(result: SimulationResult) -> dict[str, Any]:
     eta_gen = float(cfg.friction.eta_generator)
     P_electric_W = eta_gen * P_brake_W if P_brake_W > 0.0 else eta_gen * P_brake_W
 
+    # Delivered injector rates from last-cycle mass ledger (H₂ / O₂ in).
+    mdot_h2_inj = float(m_fuel_injected) * cycle_rate_Hz if m_fuel_injected > 0.0 else 0.0
+    m_o2_inj_cycle = 0.0
+    for row in balance["rows"]:
+        stream = str(row["stream"]).lower()
+        if row["direction"] == "in" and "o2" in stream:
+            m_o2_inj_cycle += float(row["mass_kg_cycle"])
+    mdot_o2_inj = float(m_o2_inj_cycle) * cycle_rate_Hz if m_o2_inj_cycle > 0.0 else 0.0
+    # Prefer commanded continuous rates when available on the last history sample.
+    hist = result.summary.get("convergence_history") or []
+    if hist:
+        last = hist[-1]
+        if last.get("mdot_h2_inj_kg_s") is not None:
+            mdot_h2_inj = float(last["mdot_h2_inj_kg_s"])
+        elif last.get("mdot_h2_cmd_kg_s") is not None:
+            mdot_h2_inj = float(last["mdot_h2_cmd_kg_s"])
+        if last.get("mdot_o2_inj_kg_s") is not None:
+            mdot_o2_inj = float(last["mdot_o2_inj_kg_s"])
+        elif last.get("mdot_o2_cmd_kg_s") is not None:
+            mdot_o2_inj = float(last["mdot_o2_cmd_kg_s"])
+
     return {
         "speed_rpm": rpm,
         "cycle_period_s": t_cyc,
         "cycle_rate_Hz": cycle_rate_Hz,
+        "mdot_h2_inj_kg_s": float(mdot_h2_inj),
+        "mdot_o2_inj_kg_s": float(mdot_o2_inj),
+        "mdot_h2_inj_g_s": float(mdot_h2_inj) * 1.0e3,
+        "mdot_o2_inj_g_s": float(mdot_o2_inj) * 1.0e3,
         "displacement_m3_per_cyl": V_d,
         "displacement_m3_total": V_d_total,
         "indicated_work_J_per_cyl": works_p,
@@ -1696,8 +1721,8 @@ def write_mass_balance_csv(balance: dict[str, Any], path: Path) -> None:
 
 
 def plot_engine_kpis(perf: dict[str, Any], path: Path) -> None:
-    """Bar/KPI figure: IMEP, efficiency, power (indicated + generation estimate)."""
-    fig, axes = plt.subplots(1, 3, figsize=figure_size(width=12.0, nrows=1, ncols=3), constrained_layout=True)
+    """Bar/KPI figure: IMEP, efficiency, power, and injection rates."""
+    fig, axes = plt.subplots(1, 4, figsize=figure_size(width=14.0, nrows=1, ncols=4), constrained_layout=True)
 
     # 1) IMEP per cylinder
     ax = axes[0]
@@ -1755,12 +1780,21 @@ def plot_engine_kpis(perf: dict[str, Any], path: Path) -> None:
     ax.set_title(f"Power @ {perf.get('speed_rpm', 0):.0f} rpm")
     ax.tick_params(axis="x", rotation=15)
 
+    # 4) Injection rates
+    ax = axes[3]
+    h2_g = float(perf.get("mdot_h2_inj_g_s") or 0.0)
+    o2_g = float(perf.get("mdot_o2_inj_g_s") or 0.0)
+    barplot(x=["H2", "O2"], y=[h2_g, o2_g], ax=ax, color="#5b8def")
+    ax.set_ylabel("Injection mdot [g/s]")
+    ax.set_title("Injector rates (cycle mean)")
+    for i, v in enumerate((h2_g, o2_g)):
+        ax.text(i, v, f"{v:.3g}", ha="center", va="bottom", fontsize=8)
+
     fig.suptitle(
-        f"Engine KPIs — Ẇ_i={perf.get('indicated_power_kW', 0):.2f} kW, "
-        f"η_i={100*float(perf.get('eta_indicated_thermal') or 0):.1f}%, "
-        f"η_b={100*float(perf.get('eta_brake_thermal') or 0):.1f}%, "
-        f"ISFC={perf.get('ISFC_g_per_kWh', float('nan')):.0f} g/kWh, "
-        f"BSFC={perf.get('BSFC_g_per_kWh', float('nan')):.0f} g/kWh",
+        f"Engine KPIs — Wi={perf.get('indicated_power_kW', 0):.2f} kW, "
+        f"eta_i={100*float(perf.get('eta_indicated_thermal') or 0):.1f}%, "
+        f"eta_b={100*float(perf.get('eta_brake_thermal') or 0):.1f}%, "
+        f"mdot_O2={o2_g:.3g} g/s, mdot_H2={h2_g:.3g} g/s",
         fontsize=11,
     )
     save_figure(fig, path, "NL-CH-14")
@@ -1829,7 +1863,7 @@ def plot_injection_vs_condensate(summary: dict[str, Any], path: Path) -> None:
 
     scale = 1.0e3  # g/cycle
     fig, axes = plt.subplots(
-        2, 1, figsize=figure_size(width=9.0, nrows=2), sharex=True, constrained_layout=True
+        3, 1, figsize=figure_size(width=9.0, nrows=3), sharex=True, constrained_layout=True
     )
     ax = axes[0]
     ax.plot(df["cycle"], m_in * scale, "o-", color="#4C72B0", linewidth=1.5, markersize=3, label="Injection in")
@@ -1843,9 +1877,59 @@ def plot_injection_vs_condensate(summary: dict[str, Any], path: Path) -> None:
     ax.plot(df["cycle"], m_net * scale, "o-", color="#DD8452", linewidth=1.5, markersize=3)
     ax.axhline(0.0, color="#6b7280", linestyle=":", linewidth=1.0)
     ax.fill_between(df["cycle"], m_net * scale, 0.0, alpha=0.15, color="#DD8452")
-    ax.set_xlabel("Cycle")
     ax.set_ylabel("Net [g/cycle]")
     ax.set_title("Net = injection - condensate (inventory growth if > 0)")
+    ax.grid(True, alpha=0.35)
+
+    ax = axes[2]
+    rpm = summary.get("speed_rpm")
+    t_cyc = 120.0 / float(rpm) if rpm else None
+    plotted = False
+    for col, label, color in (
+        ("mdot_h2_inj_kg_s", "mdot H2", "#7d3c98"),
+        ("mdot_h2_cmd_kg_s", "mdot H2 (cmd)", "#7d3c98"),
+        ("mdot_o2_inj_kg_s", "mdot O2", "#2471a3"),
+        ("mdot_o2_cmd_kg_s", "mdot O2 (cmd)", "#2471a3"),
+    ):
+        if col not in df.columns:
+            continue
+        # Prefer measured *_inj_* over cmd when both present
+        if col.endswith("_cmd_kg_s"):
+            pref = col.replace("_cmd_kg_s", "_inj_kg_s")
+            if pref in df.columns:
+                continue
+        s = pd.to_numeric(df[col], errors="coerce") * 1.0e3
+        if s.notna().any():
+            ax.plot(df["cycle"], s, "o-", color=color, linewidth=1.5, markersize=3, label=label)
+            plotted = True
+    if not plotted and t_cyc is not None:
+        if "cycle_h2_in_kg" in df.columns:
+            ax.plot(
+                df["cycle"],
+                pd.to_numeric(df["cycle_h2_in_kg"], errors="coerce") / t_cyc * 1.0e3,
+                "o-",
+                color="#7d3c98",
+                linewidth=1.5,
+                markersize=3,
+                label="mdot H2",
+            )
+            plotted = True
+        if "cycle_o2_in_kg" in df.columns:
+            ax.plot(
+                df["cycle"],
+                pd.to_numeric(df["cycle_o2_in_kg"], errors="coerce") / t_cyc * 1.0e3,
+                "s-",
+                color="#2471a3",
+                linewidth=1.5,
+                markersize=3,
+                label="mdot O2",
+            )
+            plotted = True
+    ax.set_xlabel("Cycle")
+    ax.set_ylabel("ṁ [g/s]")
+    ax.set_title("Injection rates H2 / O2")
+    if plotted:
+        ax.legend(fontsize=8, loc="best")
     ax.grid(True, alpha=0.35)
     save_figure(fig, path, "NL-CH-20")
 
@@ -2005,12 +2089,16 @@ def plot_livengood_wu(result: SimulationResult, path: Path) -> None:
     fig, ax = plt.subplots(figsize=figure_size(width=9.5, nrows=1, ncols=1), constrained_layout=True)
     colours = color_palette(n_colors=max(len(histories), 4))
     any_ai = False
+    window_drawn = False
+    i_peak = 0.0
     for i, hist in enumerate(histories):
         th = np.asarray(hist.get("theta_deg") or [], dtype=float)
         I = np.asarray(hist.get("I") or [], dtype=float)
         if th.size == 0 or I.size == 0:
             continue
         cid = hist.get("cylinder_id", i + 1)
+        if np.any(np.isfinite(I)):
+            i_peak = max(i_peak, float(np.nanmax(I)))
         ax.plot(
             th,
             I,
@@ -2018,6 +2106,18 @@ def plot_livengood_wu(result: SimulationResult, path: Path) -> None:
             linewidth=1.5,
             label=f"cyl {cid}",
         )
+        soc = hist.get("wiebe_soc_deg")
+        eoc = hist.get("wiebe_eoc_deg")
+        if soc is not None and eoc is not None and not window_drawn:
+            ax.axvspan(
+                float(soc),
+                float(eoc),
+                color="#94a3b8",
+                alpha=0.18,
+                zorder=0,
+                label="Wiebe burn",
+            )
+            window_drawn = True
         th_ai = hist.get("theta_autoignition_deg")
         if hist.get("autoignition_detected") and th_ai is not None:
             any_ai = True
@@ -2044,8 +2144,7 @@ def plot_livengood_wu(result: SimulationResult, path: Path) -> None:
         ax.plot([], [], "k:", linewidth=1.2, label="autoignition")
     ax.legend(fontsize=8, loc="best")
     ax.grid(True, alpha=0.35)
-    ymin, ymax = ax.get_ylim()
-    ax.set_ylim(bottom=min(0.0, ymin), top=max(1.15, ymax))
+    ax.set_ylim(bottom=0.0, top=max(1.15, i_peak * 1.08 if i_peak > 0.0 else 1.15))
     save_figure(fig, path, "NL-CH-26")
 
 

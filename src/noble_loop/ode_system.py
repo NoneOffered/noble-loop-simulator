@@ -14,9 +14,18 @@ from typing import Any
 import numpy as np
 from scipy.integrate import solve_ivp
 
-from noble_loop.condenser import CondenserModel, fold_condensation
+from noble_loop.condenser import CondenserModel, approx_h2o_vapor_enthalpy_J_per_kg, fold_condensation
 from noble_loop.flow import isentropic_orifice_mdot
-from noble_loop.injection import InjectorRuntime, instantaneous_mdot, mdots_topup_o2_target
+from noble_loop.injection import (
+    InjectorRuntime,
+    WaterInjectorRuntime,
+    fold_liquid_evaporation,
+    instantaneous_mdot,
+    instantaneous_water_mdot,
+    liquid_water_evaporation_rate,
+    mdots_topup_o2_target,
+    water_h_fg_J_per_kg,
+)
 from noble_loop.kernels_numba import numba_enabled, soft_orifice_mdot_jit
 from noble_loop.manifold import ControlVolume
 from noble_loop.runner import LumpedRunner
@@ -250,6 +259,7 @@ class GasExchangeODE:
         evo_deg: float,
         species_names: tuple[str, ...] = DEFAULT_TRACKED,
         injectors: list[InjectorRuntime] | None = None,
+        water_injector: WaterInjectorRuntime | None = None,
         intake_runners: dict[int, LumpedRunner] | None = None,
         exhaust_runners: dict[int, LumpedRunner] | None = None,
         condenser_model: CondenserModel | None = None,
@@ -286,6 +296,11 @@ class GasExchangeODE:
         self._inj_Y = {
             inj.id: species_dict_to_arr(inj.Y, self.sp) for inj in self.injectors
         }
+        self.water_injector = water_injector
+        self._i_h2o = next((i for i, s in enumerate(self.sp) if s == "H2O"), -1)
+        self._Y_h2o_unit = np.zeros(self.n_sp, dtype=float)
+        if self._i_h2o >= 0:
+            self._Y_h2o_unit[self._i_h2o] = 1.0
         self._i_o2 = next((i for i, s in enumerate(self.sp) if s == "O2"), -1)
         self._i_h2 = next((i for i, s in enumerate(self.sp) if s == "H2"), -1)
         self.intake_runners = intake_runners or {}
@@ -302,6 +317,9 @@ class GasExchangeODE:
             c.cylinder_id: (0.0, 0.0) for c in cylinders
         }
         self.last_injection_mdot: dict[str, float] = {}
+        self.last_water_inj_mdot: dict[int, float] = {c.cylinder_id: 0.0 for c in cylinders}
+        self.last_water_evap_mdot: dict[int, float] = {c.cylinder_id: 0.0 for c in cylinders}
+        self.last_liquid_dmdt: dict[int, float] = {c.cylinder_id: 0.0 for c in cylinders}
         # (mdot condenser→IM, unused for open ambient) 
         self.last_boundary = (0.0, 0.0)
         self.last_condensate_mdot = 0.0
@@ -518,6 +536,10 @@ class GasExchangeODE:
         cd_U = float(y[self._idx_cd * self.stride + 1])
 
         cyl_fluxes: list[tuple[object, float, float, FastState, np.ndarray]] = []
+        runner_to_im: list[tuple[float, InjectorRuntime]] = []
+        self.last_water_inj_mdot = {c.cylinder_id: 0.0 for c in self.cylinders}
+        self.last_water_evap_mdot = {c.cylinder_id: 0.0 for c in self.cylinders}
+        self.last_liquid_dmdt = {c.cylinder_id: 0.0 for c in self.cylinders}
         for i, (cyl, fst, local, dV_dt) in enumerate(cyl_states):
             closed = _in_closed(local, self.ivc, self.evo) or getattr(cyl, "ivc_latched", False)
             if closed:
@@ -551,11 +573,25 @@ class GasExchangeODE:
                 exhaust_runner=self.exhaust_runners.get(cyl.cylinder_id),
             )
             for inj in self.injectors:
-                if inj.target != f"cylinder_{cyl.cylinder_id}":
+                tgt = inj.target
+                is_cyl = tgt == f"cylinder_{cyl.cylinder_id}"
+                is_runner = tgt == "intake_runner"
+                if not is_cyl and not is_runner:
                     continue
                 ang = local if inj.angle_basis == "local" else theta_g
-                mdot_j = instantaneous_mdot(inj, ang, self.omega)
-                self.last_injection_mdot[inj.id] = mdot_j
+                mdot_full = instantaneous_mdot(inj, ang, self.omega)
+                if is_runner:
+                    mdot_j = mdot_full / max(self.n_cyl, 1)
+                    self.last_injection_mdot[inj.id] = (
+                        float(self.last_injection_mdot.get(inj.id, 0.0)) + mdot_j
+                    )
+                    if A_i <= 1e-10:
+                        if mdot_j > 0.0:
+                            runner_to_im.append((mdot_j, inj))
+                        continue
+                else:
+                    mdot_j = mdot_full
+                    self.last_injection_mdot[inj.id] = mdot_j
                 dm, dU, ds = fold_injection(
                     dm,
                     dU,
@@ -566,6 +602,39 @@ class GasExchangeODE:
                     inj.h_J_per_kg,
                     self._inj_Y[inj.id],
                 )
+
+            # Optional liquid water film: inject + evaporate into the open CV.
+            if self.water_injector is not None and self.water_injector.enabled:
+                w = self.water_injector
+                ang_w = local if w.angle_basis == "local" else theta_g
+                mdot_w = instantaneous_water_mdot(w, ang_w, self.omega)
+                m_liq = float(getattr(cyl, "m_liquid_h2o_kg", 0.0) or 0.0)
+                Y_dict = species_arr_to_dict(cyl._ode_Y, self.sp)  # type: ignore[attr-defined]
+                mdot_ev = liquid_water_evaporation_rate(
+                    m_liq,
+                    T_K=float(fst.T),
+                    P_Pa=float(fst.P),
+                    Y=Y_dict,
+                    time_constant_s=w.evaporation_time_constant_s,
+                    max_rate_1_per_s=w.max_evaporation_rate_1_per_s,
+                )
+                if self._i_h2o >= 0 and mdot_ev > 0.0:
+                    h_vap = approx_h2o_vapor_enthalpy_J_per_kg(float(fst.T))
+                    h_fg = water_h_fg_J_per_kg(float(fst.T))
+                    dm, dU, ds = fold_liquid_evaporation(
+                        dm,
+                        dU,
+                        ds,
+                        mdot_evap=mdot_ev,
+                        h_vap_J_per_kg=h_vap,
+                        h_fg_J_per_kg=h_fg,
+                        Y_h2o_unit=self._Y_h2o_unit,
+                        n_indep=n_indep,
+                    )
+                self.last_water_inj_mdot[cyl.cylinder_id] = mdot_w
+                self.last_water_evap_mdot[cyl.cylinder_id] = mdot_ev
+                self.last_liquid_dmdt[cyl.cylinder_id] = mdot_w - mdot_ev
+
             o = i * self.stride
             dydt[o] = dm
             dydt[o + 1] = dU
@@ -712,6 +781,11 @@ class GasExchangeODE:
                 dm_em, dU_em, dY_em = fold_injection(
                     dm_em, dU_em, dY_em, em_m, em_Y, mdot_j, inj.h_J_per_kg, self._inj_Y[inj.id]
                 )
+        # Port-injection share that landed on closed intake valves → IM
+        for mdot_j, inj in runner_to_im:
+            dm_im, dU_im, dY_im = fold_injection(
+                dm_im, dU_im, dY_im, im_m, im_Y, mdot_j, inj.h_J_per_kg, self._inj_Y[inj.id]
+            )
 
         o_im = self._idx_im * self.stride
         o_em = self._idx_em * self.stride
@@ -782,6 +856,15 @@ class GasExchangeODE:
         # Unpack conserved state; rebuild FastState from new (m,U,Y) + prior cp/R
         # without a second full Cantera pass (properties stay frozen-cp this sample).
         self.unpack_to_cvs(y_end, sync_cantera=False)
+        # Operator-split liquid film update (open cylinders only; closed owned by Wiebe).
+        if self.water_injector is not None and self.water_injector.enabled and dt > 0.0:
+            for cyl in self.cylinders:
+                if getattr(cyl, "ivc_latched", False):
+                    continue
+                cid = cyl.cylinder_id
+                dmdt = float(self.last_liquid_dmdt.get(cid, 0.0))
+                m_liq = float(getattr(cyl, "m_liquid_h2o_kg", 0.0) or 0.0)
+                cyl.m_liquid_h2o_kg = max(0.0, m_liq + dmdt * float(dt))
         theta_end = self.theta_at(t1) % 720.0
         for cyl in self.cylinders:
             local = float(self.crank.local_angle(cyl.cylinder_id, theta_end))

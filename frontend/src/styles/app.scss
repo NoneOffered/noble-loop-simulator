@@ -357,21 +357,39 @@ html[data-carbon-theme='g100'] .npl-status-bar {
   min-height: 440px;
   border: 1px solid var(--npl-border);
   background: #ffffff;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+  box-shadow: 0 1px 3px rgba(22, 22, 22, 0.06);
   break-inside: avoid;
+  margin: 0;
+  overflow: hidden;
+}
+
+.npl-plot-wrap--map {
+  min-height: 560px;
 }
 
 .npl-plot-caption {
-  padding: 0.45rem 0.65rem;
+  padding: 0.55rem 0.75rem 0.5rem;
   border-bottom: 1px solid #d0d0d0;
-  font-family: 'Times New Roman', Times, 'Liberation Serif', serif;
-  font-size: 0.9rem;
+  font-family: 'Times New Roman', Times, 'Liberation Serif', Cambria, serif;
   color: #111111;
-  background: #fafafa;
+  background: linear-gradient(180deg, #fcfcfc 0%, #f4f4f4 100%);
+}
+
+.npl-plot-caption__title {
+  font-size: 0.95rem;
+  line-height: 1.35;
+}
+
+.npl-plot-caption__sub {
+  margin-top: 0.2rem;
+  font-size: 0.75rem;
+  color: #525252;
+  font-family: 'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif;
+  line-height: 1.35;
 }
 
 .npl-plot-id {
-  font-weight: 600;
+  font-weight: 700;
   letter-spacing: 0.01em;
 }
 
@@ -385,16 +403,113 @@ html[data-carbon-theme='g100'] .npl-plot-caption {
   color: #161616;
 }
 
+.npl-figure-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
+  gap: 1rem;
+  align-items: start;
+}
+
+.npl-figure-grid--maps {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 480px), 1fr));
+  gap: 1.15rem;
+}
+
+.npl-analysis {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  max-width: 1400px;
+}
+
+.npl-analysis__header {
+  display: flex;
+  gap: 0.75rem;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.npl-analysis__title {
+  margin: 0;
+  font-size: 1.2rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--npl-text);
+}
+
+.npl-analysis__lede {
+  margin: 0.35rem 0 0;
+  max-width: 62rem;
+  color: var(--npl-muted);
+  font-size: 0.85rem;
+  line-height: 1.45;
+}
+
+.npl-analysis__actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.npl-analysis__setup {
+  border: 1px solid var(--npl-border);
+  background: var(--npl-panel);
+  padding: 0.85rem 1rem 1rem;
+}
+
+.npl-analysis__section-title {
+  margin: 0 0 0.55rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--npl-muted);
+}
+
+.npl-analysis__section + .npl-analysis__section {
+  margin-top: 1rem;
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--npl-border);
+}
+
+.npl-analysis__fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 0.75rem;
+  align-items: end;
+}
+
+.npl-analysis__toggles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 0.55rem 0.85rem;
+}
+
+.npl-analysis__meta {
+  margin: 0.55rem 0 0;
+  color: var(--npl-muted);
+  font-size: 0.8rem;
+  line-height: 1.4;
+}
+
+.npl-analysis__results {
+  display: grid;
+  gap: 0.85rem;
+}
+
 .npl-data-table {
   width: 100%;
   border-collapse: collapse;
   font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
 }
 
 .npl-data-table th,
 .npl-data-table td {
   border-bottom: 1px solid var(--npl-border);
-  padding: 0.35rem 0.5rem;
+  padding: 0.4rem 0.55rem;
   text-align: left;
   vertical-align: top;
   white-space: nowrap;
@@ -407,18 +522,21 @@ html[data-carbon-theme='g100'] .npl-plot-caption {
   top: 0;
   background: var(--npl-panel);
   z-index: 1;
+  border-bottom-width: 2px;
 }
 
 .npl-sweep-summary {
   border: 1px solid var(--npl-border);
   background: var(--npl-panel);
-  padding: 0.65rem 0.75rem;
+  padding: 0.75rem 0.85rem;
+  box-shadow: 0 1px 2px rgba(22, 22, 22, 0.04);
 }
 
 .npl-sweep-summary__scroll {
-  max-height: 280px;
+  max-height: 300px;
   overflow: auto;
-  margin-top: 0.5rem;
+  margin-top: 0.55rem;
+  border: 1px solid color-mix(in srgb, var(--npl-border) 70%, transparent);
 }
 
 .npl-sweep-summary__warn td {
@@ -426,7 +544,7 @@ html[data-carbon-theme='g100'] .npl-plot-caption {
 }
 
 .npl-sweep-summary__clickable:hover td {
-  background: rgba(15, 98, 254, 0.06);
+  background: rgba(104, 40, 109, 0.06);
 }
 
 .npl-sweep-summary__ok {

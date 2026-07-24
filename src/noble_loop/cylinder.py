@@ -31,6 +31,8 @@ class Cylinder:
     heat_release_J: float = 0.0
     # Closed-cycle wall heat into the gas [J] (Woschni); negative ⇒ heat loss from charge
     wall_heat_into_gas_J: float = 0.0
+    # Optional liquid water film from in-cylinder water injection [kg]
+    m_liquid_h2o_kg: float = 0.0
     history: dict[str, list[float]] = field(
         default_factory=lambda: {
             "theta_global": [],
@@ -43,6 +45,9 @@ class Cylinder:
             "V": [],
             "mdot_int": [],
             "mdot_exh": [],
+            "m_liquid_h2o": [],
+            "mdot_water_inj": [],
+            "mdot_water_evap": [],
         }
     )
     # Mass fractions vs time (species name → samples aligned with history)
@@ -68,6 +73,8 @@ class Cylinder:
         ivc_deg: float | None = None,
         evo_deg: float | None = None,
         record_species: bool = True,
+        mdot_water_inj: float = 0.0,
+        mdot_water_evap: float = 0.0,
     ) -> None:
         st = self.cv.state
         P, T, mass, V = st.P, st.T, self.cv.mass_kg, self.cv.volume_m3
@@ -92,6 +99,9 @@ class Cylinder:
         self.history["V"].append(V)
         self.history["mdot_int"].append(mdot_i)
         self.history["mdot_exh"].append(mdot_e)
+        self.history.setdefault("m_liquid_h2o", []).append(float(self.m_liquid_h2o_kg))
+        self.history.setdefault("mdot_water_inj", []).append(float(mdot_water_inj))
+        self.history.setdefault("mdot_water_evap", []).append(float(mdot_water_evap))
         if not record_species:
             return
         for sp, yv in Y_src.items():

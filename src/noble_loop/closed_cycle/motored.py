@@ -15,7 +15,12 @@ from noble_loop.closed_cycle.base import (
     EVOState,
     IVCState,
 )
+from noble_loop.condenser import approx_h2o_vapor_enthalpy_J_per_kg
 from noble_loop.geometry import CylinderGeometry
+from noble_loop.injection import (
+    apply_direct_gas_injection_step,
+    apply_liquid_evaporation_step,
+)
 from noble_loop.thermo import ThermoBackend
 
 
@@ -39,6 +44,8 @@ class MotoredClosedCycleModel(ClosedCycleModel):
         self.adiabatic = adiabatic
         self.record_trajectory = record_trajectory
         self.last_trajectory: dict[str, list[float]] = {}
+        self.water_injector = None
+        self.direct_injectors: dict[int, list] = {}
 
     def integrate(self, ivc: IVCState) -> EVOState:
         geom = CylinderGeometry(
@@ -50,9 +57,11 @@ class MotoredClosedCycleModel(ClosedCycleModel):
         mass = ivc.mass_kg
         if mass <= 0.0:
             raise ValueError("IVC mass must be positive")
-        Y = {sp: m / mass for sp, m in ivc.species_masses_kg.items()}
+        species_masses = {sp: float(m) for sp, m in ivc.species_masses_kg.items()}
+        Y = {sp: m / mass for sp, m in species_masses.items()}
         U = ivc.total_internal_energy_J
         V = ivc.volume_m3
+        m_liq = float(getattr(ivc, "liquid_h2o_kg", 0.0) or 0.0)
 
         omega_deg_s = ivc.engine_speed_rpm * 360.0 / 60.0  # deg/s crank
         # Local path from IVC → 720/0 → EVO
@@ -73,6 +82,8 @@ class MotoredClosedCycleModel(ClosedCycleModel):
             "V": [],
             "mass": [],
         }
+        di = list((getattr(self, "direct_injectors", {}) or {}).get(ivc.cylinder_id, []))
+        water = getattr(self, "water_injector", None)
 
         while theta < end - 1e-12:
             step = min(dtheta, end - theta)
@@ -85,11 +96,40 @@ class MotoredClosedCycleModel(ClosedCycleModel):
             dt = step / omega_deg_s
             dV_dt = (V_new - V_old) / dt
 
+            if di:
+                mass, U, species_masses = apply_direct_gas_injection_step(
+                    mass_kg=mass,
+                    U_J=U,
+                    species_masses=species_masses,
+                    injectors=di,
+                    angle_deg=th_mid % 720.0,
+                    omega_deg_s=omega_deg_s,
+                    dt_s=dt,
+                )
+                Y = {sp: m / mass for sp, m in species_masses.items() if mass > 1e-15}
+
             rho = mass / V_old
             u = U / mass
             st = self.backend.set_density_u_X(rho, u, Y, basis="mass")
             P = st.P
             T = st.T
+
+            if water is not None and getattr(water, "enabled", False):
+                h_vap = approx_h2o_vapor_enthalpy_J_per_kg(T)
+                mass, U, species_masses, m_liq, _inj, _ev = apply_liquid_evaporation_step(
+                    mass_kg=mass,
+                    U_J=U,
+                    species_masses=species_masses,
+                    m_liquid_kg=m_liq,
+                    T_K=T,
+                    P_Pa=P,
+                    dt_s=dt,
+                    water=water,
+                    h_vap_J_per_kg=h_vap,
+                    angle_deg=th_mid % 720.0,
+                    omega_deg_s=omega_deg_s,
+                )
+                Y = {sp: m / mass for sp, m in species_masses.items() if mass > 1e-15}
 
             if self.record_trajectory:
                 traj["theta_local"].append(theta % 720.0)
@@ -134,4 +174,5 @@ class MotoredClosedCycleModel(ClosedCycleModel):
             wall_heat_transfer_J=Q_wall,
             fuel_consumed_kg=0.0,
             diagnostic_limits={"model": "motored", "adiabatic": self.adiabatic},
+            liquid_h2o_kg=float(m_liq),
         )

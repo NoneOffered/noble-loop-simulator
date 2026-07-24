@@ -41,8 +41,13 @@ from noble_loop.combustion.hydrogen_defaults import GASOLINE_REFERENCE_SPEED_RPM
 from noble_loop.combustion.stoich_burn import apply_burn_masses, masses_to_Y, stoich_table
 from noble_loop.combustion.tke_ratio import TKERatioParams
 from noble_loop.combustion.wiebe import WiebeLaw
+from noble_loop.condenser import approx_h2o_vapor_enthalpy_J_per_kg
 from noble_loop.geometry import CylinderGeometry
 from noble_loop.heat_transfer import CylinderWallHeatTransfer
+from noble_loop.injection import (
+    apply_direct_gas_injection_step,
+    apply_liquid_evaporation_step,
+)
 from noble_loop.thermo import ThermoBackend, ThermoState
 
 
@@ -208,6 +213,8 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
         self.autoignition_runtime: object | None = None
         self.autoignition_triggered: bool = False
         self.autoignition_theta_deg: float | None = None
+        self.water_injector = None
+        self.direct_injectors: dict[int, list] = {}
 
     def _resolve_wiebe_law(
         self,
@@ -332,6 +339,9 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
         V_u = V
         V_b = 0.0
         h_last = float(self.wall_heat.constant_h_W_m2K)
+        m_liq = float(getattr(ivc, "liquid_h2o_kg", 0.0) or 0.0)
+        di = list((getattr(self, "direct_injectors", {}) or {}).get(ivc.cylinder_id, []))
+        water = getattr(self, "water_injector", None)
 
         # Inline autoignition tracking
         self.autoignition_triggered = False
@@ -375,6 +385,39 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
             V_old = float(geom.volume(theta % 720.0)) if abs(theta - start) > 1e-12 else V
             V_new = float(geom.volume((theta + step) % 720.0))
             dt = step / omega_deg_s
+            th_mid = _angle_relative_to_firing_tdc(theta + 0.5 * step)
+
+            # Direct gas injectors + liquid water film (into unburned zone).
+            if di and m_u > 1e-14:
+                m_u, U_u, masses_u = apply_direct_gas_injection_step(
+                    mass_kg=m_u,
+                    U_J=U_u,
+                    species_masses=masses_u,
+                    injectors=di,
+                    angle_deg=(theta + 0.5 * step) % 720.0,
+                    omega_deg_s=omega_deg_s,
+                    dt_s=dt,
+                )
+                Y_u = masses_to_Y(masses_u) if m_u > 1e-14 else {}
+                mass = m_u + m_b
+            if water is not None and getattr(water, "enabled", False) and m_u > 1e-14:
+                # Use previous-step T/P estimates; refined after thermo solve.
+                h_vap = approx_h2o_vapor_enthalpy_J_per_kg(T_u)
+                m_u, U_u, masses_u, m_liq, _wi, _we = apply_liquid_evaporation_step(
+                    mass_kg=m_u,
+                    U_J=U_u,
+                    species_masses=masses_u,
+                    m_liquid_kg=m_liq,
+                    T_K=T_u,
+                    P_Pa=P,
+                    dt_s=dt,
+                    water=water,
+                    h_vap_J_per_kg=h_vap,
+                    angle_deg=(theta + 0.5 * step) % 720.0,
+                    omega_deg_s=omega_deg_s,
+                )
+                Y_u = masses_to_Y(masses_u) if m_u > 1e-14 else {}
+                mass = m_u + m_b
 
             if m_b <= 1e-14:
                 st_u = self.backend.set_density_u_X(m_u / V_old, U_u / m_u, Y_u, basis="mass")
@@ -425,32 +468,48 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
                 Q_dot_u = Q_dot_tot
                 Q_dot_b = 0.0
 
-            # Autoignition: Livengood–Wu on unburned zone. When I≥1 at/after SOC,
-            # jump Wiebe to η_c (end-gas knock). Do not dump the charge before SOC —
-            # that is pre-ignition and numerically destroys the cycle.
-            if _ai_runtime is not None and not _ai_forced_full_burn and m_u > 1e-14:
-                _ai_dt = step / omega_deg_s
-                try:
-                    _ai_tau = float(_ai_runtime.delay_model.tau_s(T_u, P, _ai_mix))
-                except Exception:
-                    _ai_tau = float("inf")
-                if np.isfinite(_ai_tau) and _ai_tau > 0.0:
-                    _ai_I += _ai_dt / _ai_tau
-                if (
-                    _ai_I >= 1.0
-                    and th_mid >= float(wiebe.soc_deg) - 1e-9
-                    and not self.autoignition_triggered
-                ):
-                    self.autoignition_triggered = True
-                    self.autoignition_theta_deg = float(th_mid)
-                    _ai_forced_full_burn = True
-
+            # Wiebe progress first — Livengood–Wu is only meaningful while
+            # 0 < x_b < 1 (active burn). Outside that window I ≡ 0.
             if _ai_forced_full_burn:
                 xb = float(wiebe.combustion_efficiency)
                 dxb_dtheta = 0.0
             else:
                 xb = float(wiebe.mass_fraction_burned(th_mid))
                 dxb_dtheta = float(wiebe.burn_rate_per_deg(th_mid))
+
+            # Autoignition: Livengood–Wu on unburned zone during Wiebe burn only.
+            # When I≥1 at/after SOC, jump Wiebe to η_c (end-gas knock).
+            if _ai_runtime is not None and not _ai_forced_full_burn and m_u > 1e-14:
+                from noble_loop.combustion.livengood_wu import wiebe_burn_active
+
+                in_burn = wiebe_burn_active(
+                    xb,
+                    dxb_dtheta=dxb_dtheta,
+                    theta_deg=float(th_mid),
+                    wiebe_soc_deg=float(wiebe.soc_deg),
+                    wiebe_eoc_deg=float(wiebe.soc_deg) + float(wiebe.duration_deg),
+                )
+                if in_burn:
+                    _ai_dt = step / omega_deg_s
+                    try:
+                        _ai_tau = float(_ai_runtime.delay_model.tau_s(T_u, P, _ai_mix))
+                    except Exception:
+                        _ai_tau = float("inf")
+                    if np.isfinite(_ai_tau) and _ai_tau > 0.0:
+                        _ai_I += _ai_dt / _ai_tau
+                    if (
+                        _ai_I >= 1.0
+                        and th_mid >= float(wiebe.soc_deg) - 1e-9
+                        and not self.autoignition_triggered
+                    ):
+                        self.autoignition_triggered = True
+                        self.autoignition_theta_deg = float(th_mid)
+                        _ai_forced_full_burn = True
+                        xb = float(wiebe.combustion_efficiency)
+                        dxb_dtheta = 0.0
+                else:
+                    _ai_I = 0.0
+
             dxb = max(0.0, xb - xb_prev)
             xb_prev = xb
 
@@ -543,6 +602,9 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
         Y = masses_to_Y(masses)
         fuel_burned = min(fuel_burned, float(fuel_mass) + 1e-15)
         st = self.backend.set_density_u_X(mass / V, U / mass, Y, basis="mass")
+        # Scalars for Livengood–Wu burn-window gating on the post-pass.
+        traj["soc_deg"] = float(wiebe.soc_deg)
+        traj["duration_deg"] = float(wiebe.duration_deg)
         self.last_trajectory = traj
 
         diag = self._event_diagnostics(wiebe)
@@ -577,6 +639,7 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
             wall_heat_transfer_J=Q_wall,
             fuel_consumed_kg=fuel_burned,
             diagnostic_limits=diag,
+            liquid_h2o_kg=float(m_liq),
         )
 
     def _integrate_one_zone(self, ivc: IVCState) -> EVOState:
@@ -591,6 +654,9 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
         Y = masses_to_Y(masses)
         U = ivc.total_internal_energy_J
         V = ivc.volume_m3
+        m_liq = float(getattr(ivc, "liquid_h2o_kg", 0.0) or 0.0)
+        di = list((getattr(self, "direct_injectors", {}) or {}).get(ivc.cylinder_id, []))
+        water = getattr(self, "water_injector", None)
 
         wiebe = self._resolve_wiebe_law(ivc, masses=masses, Y=Y)
         fuel_mass = self.fuel_mass_kg
@@ -651,11 +717,40 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
             dt = step / omega_deg_s
             dV_dt = (V_new - V_old) / dt
 
+            if di:
+                mass, U, masses = apply_direct_gas_injection_step(
+                    mass_kg=mass,
+                    U_J=U,
+                    species_masses=masses,
+                    injectors=di,
+                    angle_deg=(theta + 0.5 * step) % 720.0,
+                    omega_deg_s=omega_deg_s,
+                    dt_s=dt,
+                )
+                Y = masses_to_Y(masses)
+
             rho = mass / V_old
             st = self.backend.set_density_u_X(rho, U / mass, Y, basis="mass")
             P, T = st.P, st.T
             p_max = max(p_max, P)
             t_max = max(t_max, T)
+
+            if water is not None and getattr(water, "enabled", False):
+                h_vap = approx_h2o_vapor_enthalpy_J_per_kg(T)
+                mass, U, masses, m_liq, _wi, _we = apply_liquid_evaporation_step(
+                    mass_kg=mass,
+                    U_J=U,
+                    species_masses=masses,
+                    m_liquid_kg=m_liq,
+                    T_K=T,
+                    P_Pa=P,
+                    dt_s=dt,
+                    water=water,
+                    h_vap_J_per_kg=h_vap,
+                    angle_deg=(theta + 0.5 * step) % 720.0,
+                    omega_deg_s=omega_deg_s,
+                )
+                Y = masses_to_Y(masses)
 
             th_mid = _angle_relative_to_firing_tdc(theta + 0.5 * step)
             phase = self._ht_phase(th_mid, wiebe)
@@ -722,6 +817,8 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
         rho = mass / V
         Y = masses_to_Y(masses)
         st = self.backend.set_density_u_X(rho, U / mass, Y, basis="mass")
+        traj["soc_deg"] = float(wiebe.soc_deg)
+        traj["duration_deg"] = float(wiebe.duration_deg)
         self.last_trajectory = traj
 
         diag = self._event_diagnostics(wiebe)
@@ -749,6 +846,7 @@ class SimpleWiebeClosedCycleModel(ClosedCycleModel):
             wall_heat_transfer_J=Q_wall,
             fuel_consumed_kg=fuel_burned,
             diagnostic_limits=diag,
+            liquid_h2o_kg=float(m_liq),
         )
 
 

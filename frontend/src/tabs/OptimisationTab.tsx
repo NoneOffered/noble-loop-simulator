@@ -1942,6 +1942,7 @@ export function OptimisationTab() {
                       at that cell is feasible; grey otherwise. Enabled decisions (spark, IVC,
                       EVO, …) appear here so you can plot all of them.
                     </p>
+                    <div className="npl-figure-grid npl-figure-grid--maps">
                     {sampleMapQtys.map((key) => {
                       const def =
                         sampleQtyDefs.find((q) => q.key === key) ?? sampleQtyDefs[0];
@@ -1958,15 +1959,18 @@ export function OptimisationTab() {
                         <PlotContainer
                           key={`sample-map-${key}`}
                           title={def.label}
+                          subtitle={`${mapAsContour ? 'Contour' : 'Heatmap'} · speed–load · sample stage`}
                           chartId={`NL-OPT-SAMPLE-MAP-${key}`}
                           data={hm.data}
                           layout={hm.layout}
                           styleTraces={false}
                           useResizeHandler={false}
+                          isMap
                           height={FIG_HEIGHT_MAP}
                         />
                       );
                     })}
+                    </div>
                   </div>
                 ) : null}
                 <div className="npl-opt__sample-summary">
@@ -2346,6 +2350,7 @@ export function OptimisationTab() {
                 </div>
                 {mapCells.length > 0 ? (
                   <>
+                    <div className="npl-figure-grid npl-figure-grid--maps">
                     {mapQtys.map((key) => {
                       const def = mapQtyDefs.find((q) => q.key === key) ?? mapQtyDefs[0];
                       if (!def) return null;
@@ -2361,15 +2366,18 @@ export function OptimisationTab() {
                         <PlotContainer
                           key={`opt-map-${key}`}
                           title={def.label}
+                          subtitle={`${mapAsContour ? 'Contour' : 'Heatmap'} · ${decisionField.replace(/_/g, ' ')}`}
                           chartId={`NL-OPT-MAP-${key}`}
                           data={hm.data}
                           layout={hm.layout}
                           styleTraces={false}
                           useResizeHandler={false}
+                          isMap
                           height={FIG_HEIGHT_MAP}
                         />
                       );
                     })}
+                    </div>
                     <p className="npl-opt__field-note">
                       Full speed–load grid: coloured = feasible; grey = constraint
                       violation, non-convergence, failure, pending, or unconfirmed
@@ -2383,11 +2391,14 @@ export function OptimisationTab() {
                       return (
                         <PlotContainer
                           title="Limiting constraint"
+                          subtitle="Binding constraint identity across the speed–load map"
                           chartId="NL-OPT-LIM"
                           data={lim.data}
                           layout={lim.layout}
                           styleTraces={false}
                           useResizeHandler={false}
+                          isMap
+                          height={FIG_HEIGHT_MAP}
                         />
                       );
                     })()}

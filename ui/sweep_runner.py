@@ -273,12 +273,33 @@ def _apply_injector_mdots(
     mdot_h2: float,
     mdot_o2: float,
 ) -> SimulatorConfig:
+    from noble_loop.injection import (
+        ensure_timed_cylinder_injection,
+        is_cylinder_connected_target,
+    )
+
+    rpm = float(cfg.engine.speed_rpm)
     new_injs = []
     for inj in cfg.injections:
-        if inj.composition.get("H2", 0.0) >= 0.5 or "h2" in inj.id.lower():
-            new_injs.append(inj.model_copy(update={"mdot_kg_s": float(mdot_h2)}))
-        elif inj.composition.get("O2", 0.0) >= 0.5 or "o2" in inj.id.lower():
-            new_injs.append(inj.model_copy(update={"mdot_kg_s": float(mdot_o2)}))
+        is_h2 = inj.composition.get("H2", 0.0) >= 0.5 or "h2" in inj.id.lower()
+        is_o2 = inj.composition.get("O2", 0.0) >= 0.5 or "o2" in inj.id.lower()
+        if is_h2 or is_o2:
+            mdot = float(mdot_h2 if is_h2 else mdot_o2)
+            if is_cylinder_connected_target(inj.target):
+                upd = ensure_timed_cylinder_injection(
+                    target=inj.target,
+                    mdot_kg_s=mdot,
+                    pulse_mass_kg=0.0,
+                    pulse_start_deg=inj.pulse_start_deg,
+                    pulse_duration_deg=inj.pulse_duration_deg,
+                    angle_basis=inj.angle_basis,
+                    speed_rpm=rpm,
+                )
+                new_injs.append(inj.model_copy(update=upd))
+            else:
+                new_injs.append(
+                    inj.model_copy(update={"mdot_kg_s": mdot, "pulse_mass_kg": 0.0})
+                )
         else:
             new_injs.append(inj)
     return cfg.model_copy(update={"injections": new_injs})
@@ -436,6 +457,17 @@ def apply_operating_point(
         if cr <= 1.0:
             raise ValueError(f"compression_ratio must be > 1, got {cr}")
         out.geometry = out.geometry.model_copy(update={"compression_ratio": cr})
+
+    from noble_loop.injection import apply_timed_injection_to_config_list
+
+    out = out.model_copy(
+        update={
+            "injections": apply_timed_injection_to_config_list(
+                list(out.injections),
+                speed_rpm=float(out.engine.speed_rpm),
+            )
+        }
+    )
     return out
 
 
@@ -505,6 +537,96 @@ def apply_ui_overrides(
             }
         )
 
+    # Per-injector location / temperature overrides:
+    #   injection_targets: {injector_id_or_h2|o2: "intake_manifold"|...}
+    #   injection_temperatures: {id: T_K}
+    tgt_map = overrides.get("injection_targets")
+    if isinstance(tgt_map, Mapping) and tgt_map:
+        new_injs = []
+        for inj in out.injections:
+            key = inj.id
+            alt = (
+                "h2"
+                if inj.composition.get("H2", 0.0) >= 0.5 or "h2" in inj.id.lower()
+                else "o2"
+                if inj.composition.get("O2", 0.0) >= 0.5 or "o2" in inj.id.lower()
+                else None
+            )
+            raw = tgt_map.get(key)
+            if raw is None and alt is not None:
+                raw = tgt_map.get(alt)
+            if raw is not None:
+                new_injs.append(inj.model_copy(update={"target": str(raw)}))
+            else:
+                new_injs.append(inj)
+        out = out.model_copy(update={"injections": new_injs})
+
+    T_map = overrides.get("injection_temperatures")
+    if isinstance(T_map, Mapping) and T_map:
+        new_injs = []
+        for inj in out.injections:
+            key = inj.id
+            alt = (
+                "h2"
+                if inj.composition.get("H2", 0.0) >= 0.5 or "h2" in inj.id.lower()
+                else "o2"
+                if inj.composition.get("O2", 0.0) >= 0.5 or "o2" in inj.id.lower()
+                else None
+            )
+            raw = T_map.get(key)
+            if raw is None and alt is not None:
+                raw = T_map.get(alt)
+            if raw is not None:
+                new_injs.append(inj.model_copy(update={"temperature_K": float(raw)}))
+            else:
+                new_injs.append(inj)
+        out = out.model_copy(update={"injections": new_injs})
+
+    w_ov = overrides.get("water_injection")
+    if isinstance(w_ov, Mapping) and w_ov:
+        out.water_injection = _section_update(out.water_injection, w_ov)
+
+    # Per-species pulse timing (used when location is cylinder-connected).
+    pulse_map = overrides.get("injection_pulses")
+    if isinstance(pulse_map, Mapping) and pulse_map:
+        new_injs = []
+        for inj in out.injections:
+            key = inj.id
+            alt = (
+                "h2"
+                if inj.composition.get("H2", 0.0) >= 0.5 or "h2" in inj.id.lower()
+                else "o2"
+                if inj.composition.get("O2", 0.0) >= 0.5 or "o2" in inj.id.lower()
+                else None
+            )
+            raw = pulse_map.get(key)
+            if raw is None and alt is not None:
+                raw = pulse_map.get(alt)
+            if isinstance(raw, Mapping):
+                upd: dict[str, Any] = {}
+                if raw.get("pulse_start_deg") is not None:
+                    upd["pulse_start_deg"] = float(raw["pulse_start_deg"])
+                if raw.get("pulse_duration_deg") is not None:
+                    upd["pulse_duration_deg"] = float(raw["pulse_duration_deg"])
+                if raw.get("angle_basis") is not None:
+                    upd["angle_basis"] = str(raw["angle_basis"])
+                new_injs.append(inj.model_copy(update=upd) if upd else inj)
+            else:
+                new_injs.append(inj)
+        out = out.model_copy(update={"injections": new_injs})
+
+    # Enforce timed pulses for cylinder / port targets (convert ṁ → pulse mass).
+    from noble_loop.injection import apply_timed_injection_to_config_list
+
+    out = out.model_copy(
+        update={
+            "injections": apply_timed_injection_to_config_list(
+                list(out.injections),
+                speed_rpm=float(out.engine.speed_rpm),
+            )
+        }
+    )
+
     if overrides.get("exhaust_temperature_K") is not None:
         out.thermo = out.thermo.model_copy(
             update={"exhaust_temperature_K": float(overrides["exhaust_temperature_K"])}
@@ -559,6 +681,8 @@ def _kpi_row(
         "load_pct": float(g_cyc),  # alias: primary load [g/cycle]
         "mdot_h2_kg_s": float(mdot_h2_kg_s),
         "mdot_o2_kg_s": float(mdot_o2_kg_s),
+        "mdot_h2_inj_g_s": float(perf.get("mdot_h2_inj_g_s") or (mdot_h2_kg_s * 1.0e3)),
+        "mdot_o2_inj_g_s": float(perf.get("mdot_o2_inj_g_s") or mdot_o2_g_s),
         "converged": bool(result.converged),
         "kpi_converged": bool(result.summary.get("kpi_converged", False)),
         "cycles_run": int(result.cycles_run),
@@ -1108,6 +1232,188 @@ def run_full_load_curve(
         progress=progress,
     )
 
+
+INJECTION_LOCATION_TARGETS = (
+    "intake_manifold",
+    "intake_runner",
+    "in_cylinder",
+)
+
+_LOCATION_SHORT = {
+    "intake_manifold": "manifold",
+    "intake_runner": "runner",
+    "in_cylinder": "DI",
+}
+
+
+def _short_inj_location(target: str) -> str:
+    t = str(target).strip().lower()
+    return _LOCATION_SHORT.get(t, t)
+
+
+def build_injection_location_cases(
+    *,
+    h2_targets: Sequence[str],
+    o2_targets: Sequence[str],
+    water_enabled_modes: Sequence[bool],
+    matched_h2_o2: bool = True,
+) -> list[dict[str, Any]]:
+    """Expand H₂/O₂(/water) location selections into labelled cases."""
+    h2s = [str(t).strip().lower() for t in h2_targets if str(t).strip()]
+    o2s = [str(t).strip().lower() for t in o2_targets if str(t).strip()]
+    waters = [bool(w) for w in water_enabled_modes]
+    if not h2s:
+        raise ValueError("h2_targets is empty")
+    if not o2s:
+        raise ValueError("o2_targets is empty")
+    if not waters:
+        waters = [False]
+    for t in h2s + o2s:
+        if t not in INJECTION_LOCATION_TARGETS:
+            raise ValueError(
+                f"Unknown injection location {t!r}; expected one of {INJECTION_LOCATION_TARGETS}"
+            )
+
+    pairs: list[tuple[str, str]]
+    if matched_h2_o2:
+        shared = [t for t in h2s if t in o2s]
+        if not shared:
+            raise ValueError(
+                "matched_h2_o2 requires at least one location common to H₂ and O₂ selections"
+            )
+        pairs = [(t, t) for t in shared]
+    else:
+        pairs = [(h, o) for h in h2s for o in o2s]
+
+    cases: list[dict[str, Any]] = []
+    for i, ((h2, o2), water_on) in enumerate(
+        ((p, w) for p in pairs for w in waters),
+        start=0,
+    ):
+        label = (
+            f"H₂:{_short_inj_location(h2)} · O₂:{_short_inj_location(o2)} · "
+            f"H₂O:{'on' if water_on else 'off'}"
+        )
+        cases.append(
+            {
+                "case_index": int(i),
+                "case_label": label,
+                "h2_target": h2,
+                "o2_target": o2,
+                "water_enabled": bool(water_on),
+            }
+        )
+    return cases
+
+
+def _cfg_for_injection_location_case(
+    cfg: SimulatorConfig,
+    case: Mapping[str, Any],
+    *,
+    water_pulse_mass_kg: float | None = None,
+) -> SimulatorConfig:
+    """Apply H₂/O₂ targets and optional liquid-water enable for one case."""
+    water_on = bool(case.get("water_enabled"))
+    w_ov: dict[str, Any] = {"enabled": water_on}
+    if water_on:
+        pulse = water_pulse_mass_kg
+        if pulse is None:
+            existing = float(getattr(cfg.water_injection, "pulse_mass_kg", 0.0) or 0.0)
+            pulse = existing if existing > 0.0 else 5.0e-6  # 5 mg/cyl default
+        w_ov["pulse_mass_kg"] = float(pulse)
+        if float(getattr(cfg.water_injection, "pulse_duration_deg", 0.0) or 0.0) <= 0.0:
+            w_ov["pulse_duration_deg"] = 20.0
+            w_ov["pulse_start_deg"] = -60.0
+            w_ov["angle_basis"] = "local"
+    return apply_ui_overrides(
+        cfg,
+        {
+            "injection_targets": {
+                "h2": str(case["h2_target"]),
+                "o2": str(case["o2_target"]),
+            },
+            "water_injection": w_ov,
+        },
+    )
+
+
+def run_injection_location_full_load_sweep(
+    cfg: SimulatorConfig,
+    *,
+    speeds_rpm: Sequence[float],
+    h2_targets: Sequence[str] | None = None,
+    o2_targets: Sequence[str] | None = None,
+    water_enabled_modes: Sequence[bool] | None = None,
+    matched_h2_o2: bool = True,
+    m_o2_g_cycle: float | None = None,
+    mdot_o2_g_s: float | None = None,
+    water_pulse_mass_kg: float | None = None,
+    mode: str = "fired",
+    max_cycles: int = 50,
+    ca_step_deg: float = 0.25,
+    system_pressure_Pa: float | None = None,
+    intake_temperature_K: float | None = None,
+    n_workers: int | None = None,
+    progress: ProgressFn = None,
+) -> pd.DataFrame:
+    """Full-load speed curves for selected H₂/O₂(/water) injection locations.
+
+    Each location case is one full-load curve; rows are tagged with ``case_label``
+    (and numeric ``series_value`` = case_index) for multi-line charts.
+    """
+    speeds = [float(v) for v in speeds_rpm]
+    if not speeds:
+        raise ValueError("speeds_rpm is empty")
+    cases = build_injection_location_cases(
+        h2_targets=h2_targets or list(INJECTION_LOCATION_TARGETS),
+        o2_targets=o2_targets or list(INJECTION_LOCATION_TARGETS),
+        water_enabled_modes=water_enabled_modes if water_enabled_modes is not None else [False],
+        matched_h2_o2=bool(matched_h2_o2),
+    )
+    if m_o2_g_cycle is None and mdot_o2_g_s is None:
+        m_o2_g_cycle = STANDARD_O2_G_CYCLE
+
+    frames: list[pd.DataFrame] = []
+    n_cases = len(cases)
+    for ci, case in enumerate(cases, start=1):
+        if progress:
+            progress(
+                f"Injection-location full load {ci}/{n_cases}: {case['case_label']} "
+                f"({len(speeds)} speeds)"
+            )
+        case_cfg = _cfg_for_injection_location_case(
+            cfg, case, water_pulse_mass_kg=water_pulse_mass_kg
+        )
+        df_case = run_full_load_curve(
+            case_cfg,
+            speeds_rpm=speeds,
+            m_o2_g_cycle=float(m_o2_g_cycle) if m_o2_g_cycle is not None else None,
+            mdot_o2_g_s=(
+                float(mdot_o2_g_s) if m_o2_g_cycle is None and mdot_o2_g_s is not None else None
+            ),
+            mode=mode,
+            max_cycles=max_cycles,
+            ca_step_deg=ca_step_deg,
+            system_pressure_Pa=system_pressure_Pa,
+            intake_temperature_K=intake_temperature_K,
+            n_workers=n_workers,
+            progress=progress,
+        )
+        df_case = df_case.copy()
+        df_case["case_index"] = int(case["case_index"])
+        df_case["case_label"] = str(case["case_label"])
+        df_case["h2_target"] = str(case["h2_target"])
+        df_case["o2_target"] = str(case["o2_target"])
+        df_case["water_enabled"] = bool(case["water_enabled"])
+        df_case["series_axis"] = "injection_location"
+        df_case["series_value"] = float(case["case_index"])
+        df_case["x_axis"] = "speed_rpm"
+        df_case["x_value"] = df_case["speed_rpm"]
+        frames.append(df_case)
+
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames, ignore_index=True)
 
 
 def run_spark_timing_sweep(

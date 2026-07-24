@@ -793,14 +793,16 @@ def fig_injection_vs_condensate(summary: dict[str, Any]) -> go.Figure | None:
     # g/cycle is easier to read at typical ~0.5–1 g injectant rates
     scale = 1.0e3
     fig = make_subplots(
-        rows=2,
+        rows=3,
         cols=1,
         shared_xaxes=True,
-        vertical_spacing=0.12,
+        vertical_spacing=0.08,
         subplot_titles=(
-            "Injected H2+O2 vs condensate removed",
-            "Net = injection - condensate (inventory growth if > 0)",
+            "Injected H₂+O₂ vs condensate removed",
+            "Net = injection − condensate (inventory growth if > 0)",
+            "Injection rates H₂ / O₂",
         ),
+        row_heights=[0.34, 0.33, 0.33],
     )
     fig.add_trace(
         go.Scatter(
@@ -840,10 +842,60 @@ def fig_injection_vs_condensate(summary: dict[str, Any]) -> go.Figure | None:
         row=2,
         col=1,
     )
-    fig.add_hline(y=0.0, line_dash="dot", line_color="#6b7280", row=2, col=1)
+
+    def _rate_g_s(col_pref: tuple[str, ...], mass_col: str | None) -> pd.Series | None:
+        for c in col_pref:
+            if c in df.columns:
+                s = pd.to_numeric(df[c], errors="coerce") * 1.0e3
+                if s.notna().any():
+                    return s
+        if mass_col and mass_col in df.columns and "cycle_period_s" in df.columns:
+            # Fallback if period stored; else leave None (caller may skip)
+            return None
+        return None
+
+    h2_rate = _rate_g_s(("mdot_h2_inj_kg_s", "mdot_h2_cmd_kg_s"), "cycle_h2_in_kg")
+    o2_rate = _rate_g_s(("mdot_o2_inj_kg_s", "mdot_o2_cmd_kg_s"), "cycle_o2_in_kg")
+    # Fallback: mass/cycle ÷ (120/rpm) when speed known on summary
+    rpm = summary.get("speed_rpm")
+    if h2_rate is None and "cycle_h2_in_kg" in df.columns and rpm:
+        t_cyc = 120.0 / float(rpm)
+        h2_rate = pd.to_numeric(df["cycle_h2_in_kg"], errors="coerce") / t_cyc * 1.0e3
+    if o2_rate is None and "cycle_o2_in_kg" in df.columns and rpm:
+        t_cyc = 120.0 / float(rpm)
+        o2_rate = pd.to_numeric(df["cycle_o2_in_kg"], errors="coerce") / t_cyc * 1.0e3
+    if h2_rate is not None and h2_rate.notna().any():
+        fig.add_trace(
+            go.Scatter(
+                x=df["cycle"],
+                y=h2_rate,
+                mode="lines+markers",
+                name="ṁ H₂",
+                line={"color": "#7d3c98", "width": 1.8},
+                marker={"size": 3},
+            ),
+            row=3,
+            col=1,
+        )
+    if o2_rate is not None and o2_rate.notna().any():
+        fig.add_trace(
+            go.Scatter(
+                x=df["cycle"],
+                y=o2_rate,
+                mode="lines+markers",
+                name="ṁ O₂",
+                line={"color": "#2471a3", "width": 1.8},
+                marker={"size": 3},
+            ),
+            row=3,
+            col=1,
+        )
+
     fig.update_yaxes(title_text="Mass [g/cycle]", row=1, col=1)
     fig.update_yaxes(title_text="Net [g/cycle]", row=2, col=1)
-    fig.update_xaxes(title_text="Cycle", row=2, col=1)
+    fig.update_yaxes(title_text="ṁ [g/s]", row=3, col=1)
+    fig.update_xaxes(title_text="Cycle", row=3, col=1)
+    fig.add_hline(y=0.0, line_dash="dot", line_color="#6b7280", row=2, col=1)
     fig.update_layout(legend={"orientation": "h", "yanchor": "bottom", "y": 1.02})
     _apply_axis_style(fig)
     return fig
@@ -1444,7 +1496,16 @@ def fig_cylinder_cycle_means(summary: dict[str, Any]) -> go.Figure | None:
 def fig_engine_kpis(perf: dict[str, Any]) -> go.Figure | None:
     if not perf:
         return None
-    fig = make_subplots(rows=1, cols=3, subplot_titles=("MEP breakdown", "Efficiencies", f"Power @ {perf.get('speed_rpm', 0):.0f} rpm"))
+    fig = make_subplots(
+        rows=1,
+        cols=4,
+        subplot_titles=(
+            "MEP breakdown",
+            "Efficiencies",
+            f"Power @ {perf.get('speed_rpm', 0):.0f} rpm",
+            "Injection rates",
+        ),
+    )
     imeps = [p / 1e5 for p in perf.get("IMEP_Pa_per_cyl", [])]
     labels = [f"Cyl {i + 1}" for i in range(len(imeps))]
     fig.add_trace(go.Bar(x=labels, y=imeps, name="IMEP/cyl", marker_color="#3d6b8c"), row=1, col=1)
@@ -1464,6 +1525,21 @@ def fig_engine_kpis(perf: dict[str, Any]) -> go.Figure | None:
     p_vals = [float(perf.get("indicated_power_kW") or 0), float(perf.get("brake_power_est_kW") or 0), float(perf.get("electric_power_est_kW") or 0)]
     fig.add_trace(go.Bar(x=p_names, y=p_vals, marker_color="#8b6b4a", showlegend=False), row=1, col=3)
     fig.update_yaxes(title_text="Power [kW]", row=1, col=3)
+    h2_g = float(perf.get("mdot_h2_inj_g_s") or 0.0)
+    o2_g = float(perf.get("mdot_o2_inj_g_s") or 0.0)
+    fig.add_trace(
+        go.Bar(
+            x=["H₂", "O₂"],
+            y=[h2_g, o2_g],
+            marker_color="#5b8def",
+            showlegend=False,
+            text=[f"{h2_g:.3g}", f"{o2_g:.3g}"],
+            textposition="outside",
+        ),
+        row=1,
+        col=4,
+    )
+    fig.update_yaxes(title_text="Injection ṁ [g/s]", row=1, col=4)
     return fig
 
 

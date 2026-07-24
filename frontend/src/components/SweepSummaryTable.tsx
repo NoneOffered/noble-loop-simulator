@@ -36,6 +36,7 @@ export function SweepSummaryTable({
     seriesEnabled && rows.some((r) => finiteNumber(r.series_value) != null);
   const seriesLabel = showSeries ? axisTitle(seriesAxis) : null;
   const seriesCol = showSeries ? axisColumn(seriesAxis) : null;
+  const hasCaseLabel = rows.some((r) => String(r.case_label ?? '').trim().length > 0);
 
   const sorted = [...rows].sort((a, b) => {
     const sx = finiteNumber(a[xCol]) ?? finiteNumber(a.x_value) ?? 0;
@@ -78,8 +79,9 @@ export function SweepSummaryTable({
           <thead>
             <tr>
               <th>#</th>
+              {hasCaseLabel ? <th>Case</th> : null}
               <th>{xLabel}</th>
-              {showSeries && seriesLabel ? <th>{seriesLabel}</th> : null}
+              {showSeries && seriesLabel && !hasCaseLabel ? <th>{seriesLabel}</th> : null}
               <th>Converged</th>
               <th>Cycles</th>
               <th>MBT [N·m]</th>
@@ -105,8 +107,11 @@ export function SweepSummaryTable({
                   title={onRowClick ? 'Click to view crank-angle resolved data for this point' : undefined}
                 >
                   <td>{i + 1}</td>
+                  {hasCaseLabel ? (
+                    <td style={{ whiteSpace: 'nowrap' }}>{String(row.case_label ?? '—')}</td>
+                  ) : null}
                   <td>{formatAxisValue(xAxis, xRaw)}</td>
-                  {showSeries && seriesLabel ? (
+                  {showSeries && seriesLabel && !hasCaseLabel ? (
                     <td>
                       {sRaw != null ? formatAxisValue(seriesAxis, sRaw) : '—'}
                     </td>

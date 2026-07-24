@@ -115,6 +115,13 @@ def evaluate_trajectory_autoignition(
     if cfg.integral_start == "spark_timing" and spark is None:
         spark = 0.0  # firing TDC fallback; caller should pass spark when known
 
+    soc = traj.get("soc_deg")
+    dur = traj.get("duration_deg")
+    wiebe_soc = float(soc) if soc is not None else None
+    wiebe_eoc = None
+    if wiebe_soc is not None and dur is not None:
+        wiebe_eoc = float(wiebe_soc) + float(dur)
+
     result = integrate_livengood_wu(
         states,
         delay_model=runtime.delay_model,
@@ -123,6 +130,9 @@ def evaluate_trajectory_autoignition(
         integral_start=cfg.integral_start,
         spark_timing_deg_aTDC=spark,
         no_ignition_policy=cfg.no_ignition_policy,
+        wiebe_soc_deg=wiebe_soc,
+        wiebe_eoc_deg=wiebe_eoc,
+        only_during_wiebe=True,
     )
     if used_bulk:
         result.notes.append(

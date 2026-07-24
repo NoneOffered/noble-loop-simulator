@@ -105,6 +105,9 @@ export function AppBar() {
         <Button kind="ghost" size="sm" onClick={() => openTab('sweeps')}>
           Sweeps
         </Button>
+        <Button kind="ghost" size="sm" onClick={() => openTab('inj_locations')}>
+          Inj. locations
+        </Button>
         <Button kind="ghost" size="sm" onClick={() => openTab('optimisation')}>
           Optimisation
         </Button>
@@ -199,7 +202,9 @@ export function AppBar() {
               'Noble Power Loop Simulator\n\n' +
                 '• Edit parameters in Model explorer → Properties\n' +
                 '• Run Simulation for a single operating point\n' +
-                '• Sweeps (toolbar or Model explorer → Parameter sweeps): full-load, speed–load map, spark, valve timing\n' +
+                '• Sweeps (toolbar or Model explorer → Parameter sweeps): pick X-axis grid, optional series overlay, fixed OP, KPIs, then Run sweep\n' +
+                '• Inj. locations: full-load speed curves for H₂/O₂(/water) injection locations\n' +
+                '• Click a sweep-table row for crank-angle detail of that point\n' +
                 '• Phone (toolbar): set up ntfy alerts for Hamilton progress',
             )
           }

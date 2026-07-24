@@ -42,6 +42,7 @@ class RunSweepRequest(BaseModel):
         "valve_timing",
         "compression_ratio",
         "parameter",
+        "injection_location",
     ]
     mode: Literal["motored", "fired"] = "fired"
     speeds_rpm: list[float] | None = None
@@ -61,6 +62,12 @@ class RunSweepRequest(BaseModel):
     valve_event: Literal["ivo", "ivc", "evo", "evc"] | None = None
     axis: Literal["ivo", "ivc", "evo", "evc"] | None = None
     values_deg: list[float] | None = None
+    # Injection-location full-load sweep
+    h2_targets: list[str] | None = None
+    o2_targets: list[str] | None = None
+    water_enabled_modes: list[bool] | None = None
+    matched_h2_o2: bool | None = None
+    water_pulse_mass_kg: float | None = None
     max_cycles: int | None = None
     ca_step_deg: float | None = None
     system_pressure_Pa: float | None = None
@@ -251,6 +258,7 @@ def run_sweep_endpoint(body: RunSweepRequest, request: Request) -> dict[str, Any
         "valve_timing": "results/sweeps/valve_timing_sweep.csv",
         "compression_ratio": "results/sweeps/compression_ratio_sweep.csv",
         "parameter": "results/sweeps/parameter_sweep.csv",
+        "injection_location": "results/sweeps/injection_location_full_load.csv",
     }[body.kind]
     out_csv = Path(body.out_csv or default_csv)
     if not out_csv.is_absolute():
@@ -270,6 +278,13 @@ def run_sweep_endpoint(body: RunSweepRequest, request: Request) -> dict[str, Any
             raise HTTPException(400, "parameter series_axis requires series_values")
     if body.kind == "full_load" and not body.speeds_rpm:
         raise HTTPException(400, "full_load requires speeds_rpm")
+    if body.kind == "injection_location":
+        if not body.speeds_rpm:
+            raise HTTPException(400, "injection_location requires speeds_rpm")
+        if not body.h2_targets or not body.o2_targets:
+            raise HTTPException(
+                400, "injection_location requires h2_targets and o2_targets"
+            )
     if body.kind == "speed_load_map" and (
         not body.speeds_rpm
         or not (body.m_o2_g_cycle_list or body.mdot_o2_g_s_list)
@@ -280,7 +295,7 @@ def run_sweep_endpoint(body: RunSweepRequest, request: Request) -> dict[str, Any
             "(or legacy mdot_o2_g_s_list)",
         )
 
-    from ui.sweep_runner import STANDARD_O2_G_CYCLE
+    from ui.sweep_runner import STANDARD_O2_G_CYCLE, build_injection_location_cases
 
     payload = body.model_dump()
     if body.system_pressure_Pa is None:
@@ -295,6 +310,10 @@ def run_sweep_endpoint(body: RunSweepRequest, request: Request) -> dict[str, Any
         payload["max_cycles"] = int(proj.config.numerics.max_cycles)
     if body.ca_step_deg is None:
         payload["ca_step_deg"] = float(proj.config.numerics.ca_step_deg)
+    if body.kind == "injection_location" and body.matched_h2_o2 is None:
+        payload["matched_h2_o2"] = True
+    if body.kind == "injection_location" and body.water_enabled_modes is None:
+        payload["water_enabled_modes"] = [False]
 
     cfg = proj.config
     executor = get_executor()
@@ -315,6 +334,17 @@ def run_sweep_endpoint(body: RunSweepRequest, request: Request) -> dict[str, Any
         n_points = len(body.compression_ratios)
     elif body.kind == "parameter" and body.x_values:
         n_points = len(body.x_values) * max(1, len(body.series_values or [1]))
+    elif body.kind == "injection_location" and body.speeds_rpm:
+        try:
+            cases = build_injection_location_cases(
+                h2_targets=body.h2_targets or [],
+                o2_targets=body.o2_targets or [],
+                water_enabled_modes=payload.get("water_enabled_modes") or [False],
+                matched_h2_o2=bool(payload.get("matched_h2_o2", True)),
+            )
+            n_points = len(body.speeds_rpm) * max(1, len(cases))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     user_workers = clamp_n_workers(body.n_workers, n_points=n_points)
     if user_workers is not None:

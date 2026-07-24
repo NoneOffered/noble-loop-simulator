@@ -106,6 +106,10 @@ condenser:
 # Load = O₂ mass per engine cycle [g/cycle] (full load STANDARD_O2_G_CYCLE = 0.78
 # ≡ 13 g/s at 2000 rpm). Injector rates below are reference values; the UI sets
 # ṁ = m_O2 [g/cycle] × N [rpm] / 120 with H2 = O2/8 by mass (stoich_injection).
+# target: intake_manifold | intake_runner | in_cylinder | cylinder_<id>
+# Cylinder-connected targets (intake_runner / in_cylinder) use local-CA pulses:
+# continuous ṁ is converted to pulse_mass = ṁ · (120/N) and delivered over
+# pulse_duration_deg starting at pulse_start_deg (defaults: DI −40°/25°, port 360°/120°).
 injections:
   - id: h2_intake_manifold
     enabled: true
@@ -129,6 +133,18 @@ injections:
     pulse_start_deg: 0.0
     pulse_duration_deg: 0.0
     angle_basis: global
+
+# Optional liquid water DI (per cylinder). Off by default.
+water_injection:
+  enabled: false
+  temperature_K: 300.0
+  mdot_kg_s: 0.0
+  pulse_mass_kg: 0.0
+  pulse_start_deg: -60.0
+  pulse_duration_deg: 20.0
+  angle_basis: local
+  evaporation_time_constant_s: 0.01
+  max_evaporation_rate_1_per_s: 200.0
 
 heat_transfer:
   # cylinder_model: constant | woschni

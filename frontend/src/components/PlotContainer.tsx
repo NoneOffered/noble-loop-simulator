@@ -1,8 +1,10 @@
 import Plot from 'react-plotly.js';
 import type { Data, Layout } from 'plotly.js';
 import {
+  FIG_HEIGHT_MAP,
   FIG_HEIGHT_SINGLE,
   PLOTLY_CONFIG,
+  PUB_FONT,
   publicationLayout,
   styleScatterTraces,
 } from '../charts/publicationStyle';
@@ -10,6 +12,8 @@ import {
 interface Props {
   title: string;
   chartId?: string;
+  /** Optional one-line context under the figure caption. */
+  subtitle?: string;
   data: Data[];
   layout?: Partial<Layout>;
   height?: number;
@@ -19,28 +23,39 @@ interface Props {
   requireAxisTitles?: boolean;
   /** Plotly resize handler — disable for dense map grids to cut listener churn. */
   useResizeHandler?: boolean;
+  /** Force map chrome (taller frame + map margins). Auto-detected from traces. */
+  isMap?: boolean;
+}
+
+function looksLikeMap(data: Data[]): boolean {
+  return data.some((d) => {
+    const t = (d as { type?: string }).type;
+    return t === 'contour' || t === 'heatmap';
+  });
 }
 
 export function PlotContainer({
   title,
   chartId,
+  subtitle,
   data,
   layout,
-  height = FIG_HEIGHT_SINGLE,
+  height,
   styleTraces = true,
   requireAxisTitles = true,
   useResizeHandler = true,
+  isMap: isMapProp,
 }: Props) {
+  const isMap = isMapProp ?? looksLikeMap(data);
+  const resolvedHeight = height ?? (isMap ? FIG_HEIGHT_MAP : FIG_HEIGHT_SINGLE);
   const hasAnnotations = Boolean(layout?.annotations?.length);
   const merged = publicationLayout(
     {
       ...layout,
-      // Prefer explicit axis titles from callers; base still supplies ticks/box
     },
-    { height, hasAnnotations },
+    { height: resolvedHeight, hasAnnotations, isMap },
   );
 
-  // Ensure both axes always have a non-empty title (fallback to dimensionless)
   if (requireAxisTitles) {
     const xTitle = (merged.xaxis as { title?: { text?: string } | string } | undefined)?.title;
     const yTitle = (merged.yaxis as { title?: { text?: string } | string } | undefined)?.title;
@@ -49,37 +64,41 @@ export function PlotContainer({
     if (!xText) {
       merged.xaxis = {
         ...(merged.xaxis as object),
-        title: { text: 'x', font: { size: 13, family: 'Times New Roman, Times, serif' } },
+        title: { text: 'x', font: { size: 14, family: PUB_FONT } },
       } as Layout['xaxis'];
     }
     if (!yText) {
       merged.yaxis = {
         ...(merged.yaxis as object),
-        title: { text: 'y', font: { size: 13, family: 'Times New Roman, Times, serif' } },
+        title: { text: 'y', font: { size: 14, family: PUB_FONT } },
       } as Layout['yaxis'];
     }
   }
 
   const styled = styleTraces ? styleScatterTraces(data) : data;
+  const wrapClass = `npl-plot-wrap${isMap ? ' npl-plot-wrap--map' : ''}`;
 
   return (
-    <div className="npl-plot-wrap" aria-label={title}>
-      <div className="npl-plot-caption">
-        {chartId ? (
-          <span className="npl-plot-id">
-            Fig. {chartId}
-            {' — '}
-          </span>
-        ) : null}
-        {title}
-      </div>
+    <figure className={wrapClass} aria-label={title}>
+      <figcaption className="npl-plot-caption">
+        <div className="npl-plot-caption__title">
+          {chartId ? (
+            <span className="npl-plot-id">
+              Fig. {chartId}
+              {' — '}
+            </span>
+          ) : null}
+          {title}
+        </div>
+        {subtitle ? <div className="npl-plot-caption__sub">{subtitle}</div> : null}
+      </figcaption>
       <Plot
         data={styled}
         layout={merged}
         config={PLOTLY_CONFIG}
-        style={{ width: '100%', height }}
+        style={{ width: '100%', height: resolvedHeight }}
         useResizeHandler={useResizeHandler}
       />
-    </div>
+    </figure>
   );
 }

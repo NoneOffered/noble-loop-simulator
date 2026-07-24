@@ -24,15 +24,17 @@ python examples/run_fired.py
 python -m noble_loop.api.cli          # API on http://127.0.0.1:8000
 cd frontend && npm install && npm run dev   # UI on http://localhost:5173
 
-# Native desktop UI (no browser) — publication charts, stable at 20k–100k+ points
+# Desktop CAE — full web parity in a native window (no external browser)
 pip install -e ".[desktop]"
+cd frontend && npx vite build && cd ..
 noble-loop-desktop
-# or: python -m noble_loop.desktop.cli
+# matplotlib-only shell: noble-loop-desktop --native
 ```
 
 Project files use the **`.npl.json`** format (`projects/default.npl.json`).
-New / Open / Save in the web UI work on this JSON (embeds the full simulator config).
-The desktop app opens the same YAML configs and `results/` folders.
+New / Open / Save in the CAE work on this JSON (embeds the full simulator config).
+`noble-loop-desktop` serves the built React UI from `frontend/dist` inside Qt WebEngine
+together with the local API (default http://127.0.0.1:8765).
 
 ## What works
 
@@ -48,6 +50,7 @@ The desktop app opens the same YAML configs and `results/` folders.
 | Diagnostics CSV/JSON/plots | Ready |
 | CAE UI (Carbon + FastAPI, multi-threaded jobs) | Ready |
 | Native desktop UI (PySide6, no browser) | Ready |
+| Desktop CAE shell (full web parity in Qt) | Ready |
 | Fortran closed-cycle DLL | Schema stub (`NotImplementedError`) |
 
 ## Configuration

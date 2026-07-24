@@ -29,9 +29,15 @@ from noble_loop.flow import bidirectional_valve_mdot
 from noble_loop.geometry import CylinderGeometry
 from noble_loop.injection import (
     InjectorRuntime,
+    STOICH_O2_PER_H2_MASS,
+    WaterInjectorRuntime,
+    apply_timed_injection_to_config_list,
     average_recycle_flow_samples,
     build_tracked_species,
+    ensure_timed_cylinder_injection,
     injectant_enthalpy,
+    is_cylinder_connected_target,
+    mdot_h2_from_o2,
     mdots_from_condensate_rate,
     mdots_topup_o2_target,
     reactant_mdot_from_fuel_burn_rate,
@@ -53,12 +59,10 @@ from noble_loop.valve_timing_map import (
 )
 from noble_loop.valve_timing_opt import ValveTimingOptimizer
 
-# Mass O2 / mass H2 for 2 H2 + O2 → 2 H2O (exact MW: 31.9988 / (2·2.016))
-_O2_PER_H2_MASS = 31.9988 / (2.0 * 2.016)
+# Alias kept for call sites / tests that import from engine.
+_O2_PER_H2_MASS = STOICH_O2_PER_H2_MASS
 # Product mass closes exactly: m_H2O = m_H2 + m_O2
 _H2O_PER_H2_MASS = 1.0 + _O2_PER_H2_MASS
-
-STOICH_O2_PER_H2_MASS = _O2_PER_H2_MASS
 
 
 def _charge_metrics_at_angle(
@@ -267,7 +271,14 @@ class Engine:
 
         comps_for_track = [self.intake_X, self.exhaust_X]
         self.injector_runtime: list[InjectorRuntime] = []
-        for inj in cfg.injections:
+        cyl_ids = list(cfg.engine.firing_order)
+        n_cyl = max(len(cyl_ids), 1)
+        # Cylinder / port injection must be timed (local CA pulse).
+        timed_injections = apply_timed_injection_to_config_list(
+            list(cfg.injections),
+            speed_rpm=float(cfg.engine.speed_rpm),
+        )
+        for inj in timed_injections:
             comp = self._normalize_comp(inj.composition)
             comps_for_track.append(comp)
             Y, h = injectant_enthalpy(
@@ -277,23 +288,61 @@ class Engine:
                 pressure_Pa=cfg.thermo.intake_pressure_Pa,
                 basis=inj.basis,
             )
-            self.injector_runtime.append(
-                InjectorRuntime(
-                    id=inj.id,
-                    target=inj.target,
-                    enabled=inj.enabled,
-                    Y=Y,
-                    h_J_per_kg=h,
-                    temperature_K=float(inj.temperature_K),
-                    mdot_kg_s=inj.mdot_kg_s,
-                    pulse_mass_kg=inj.pulse_mass_kg,
-                    pulse_start_deg=inj.pulse_start_deg,
-                    pulse_duration_deg=inj.pulse_duration_deg,
-                    angle_basis=inj.angle_basis,
+            if inj.target == "in_cylinder":
+                share_m = float(inj.mdot_kg_s) / n_cyl
+                share_p = float(inj.pulse_mass_kg) / n_cyl
+                for cid in cyl_ids:
+                    self.injector_runtime.append(
+                        InjectorRuntime(
+                            id=f"{inj.id}_cyl{cid}",
+                            target=f"cylinder_{cid}",
+                            enabled=inj.enabled,
+                            Y=Y,
+                            h_J_per_kg=h,
+                            temperature_K=float(inj.temperature_K),
+                            mdot_kg_s=share_m,
+                            pulse_mass_kg=share_p,
+                            pulse_start_deg=inj.pulse_start_deg,
+                            pulse_duration_deg=inj.pulse_duration_deg,
+                            angle_basis=inj.angle_basis,
+                        )
+                    )
+            else:
+                # intake_runner keeps one injector; ODE splits ṁ/pulse across cylinders.
+                self.injector_runtime.append(
+                    InjectorRuntime(
+                        id=inj.id,
+                        target=inj.target,
+                        enabled=inj.enabled,
+                        Y=Y,
+                        h_J_per_kg=h,
+                        temperature_K=float(inj.temperature_K),
+                        mdot_kg_s=inj.mdot_kg_s,
+                        pulse_mass_kg=inj.pulse_mass_kg,
+                        pulse_start_deg=inj.pulse_start_deg,
+                        pulse_duration_deg=inj.pulse_duration_deg,
+                        angle_basis=inj.angle_basis,
+                    )
                 )
-            )
         if cfg.stoich_injection:
             self._enforce_stoich_h2_o2()
+        self._ensure_runtime_timed_injection()
+
+        wcfg = getattr(cfg, "water_injection", None)
+        if wcfg is not None and bool(getattr(wcfg, "enabled", False)):
+            self.water_injector_runtime: WaterInjectorRuntime | None = WaterInjectorRuntime(
+                enabled=True,
+                temperature_K=float(wcfg.temperature_K),
+                mdot_kg_s=float(wcfg.mdot_kg_s),
+                pulse_mass_kg=float(wcfg.pulse_mass_kg),
+                pulse_start_deg=float(wcfg.pulse_start_deg),
+                pulse_duration_deg=float(wcfg.pulse_duration_deg),
+                angle_basis=str(wcfg.angle_basis),
+                evaporation_time_constant_s=float(wcfg.evaporation_time_constant_s),
+                max_evaporation_rate_1_per_s=float(wcfg.max_evaporation_rate_1_per_s),
+            )
+        else:
+            self.water_injector_runtime = None
 
         self._mass_balance_mdot_kg_s = self._bootstrap_mass_balance_mdot_kg_s(cfg)
         self._injection_o2_target_frac: float | None = None
@@ -547,6 +596,20 @@ class Engine:
                 adiabatic=True,
             )
 
+        # Optional liquid water + direct gas injectors during IVC→EVO.
+        setattr(self.closed_cycle, "water_injector", self.water_injector_runtime)
+        di_map: dict[int, list[InjectorRuntime]] = {cid: [] for cid in cfg.engine.firing_order}
+        for inj in self.injector_runtime:
+            if not inj.enabled or not str(inj.target).startswith("cylinder_"):
+                continue
+            try:
+                cid = int(str(inj.target).split("_", 1)[1])
+            except (ValueError, IndexError):
+                continue
+            if cid in di_map:
+                di_map[cid].append(inj)
+        setattr(self.closed_cycle, "direct_injectors", di_map)
+
         self.mode = mode
         self._im_hist = self._empty_manifold_hist()
         self._em_hist = self._empty_manifold_hist()
@@ -583,6 +646,32 @@ class Engine:
             )
             if self.autoignition_runtime is not None:
                 self.closed_cycle.autoignition_runtime = self.autoignition_runtime
+
+    def _ensure_runtime_timed_injection(self) -> None:
+        """Force cylinder-connected runtime injectors onto local-CA pulses."""
+        rpm = float(self.cfg.engine.speed_rpm)
+        for i, inj in enumerate(self.injector_runtime):
+            if not inj.enabled or not is_cylinder_connected_target(inj.target):
+                continue
+            upd = ensure_timed_cylinder_injection(
+                target=inj.target,
+                mdot_kg_s=float(inj.mdot_kg_s),
+                pulse_mass_kg=float(inj.pulse_mass_kg),
+                pulse_start_deg=float(inj.pulse_start_deg),
+                pulse_duration_deg=float(inj.pulse_duration_deg),
+                angle_basis=str(inj.angle_basis),
+                speed_rpm=rpm,
+            )
+            if not upd:
+                continue
+            self.injector_runtime[i] = replace(
+                inj,
+                mdot_kg_s=float(upd["mdot_kg_s"]),
+                pulse_mass_kg=float(upd["pulse_mass_kg"]),
+                pulse_start_deg=float(upd["pulse_start_deg"]),
+                pulse_duration_deg=float(upd["pulse_duration_deg"]),
+                angle_basis=str(upd["angle_basis"]),
+            )
 
     def _empty_injection_hist(self) -> dict[str, Any]:
         hist: dict[str, Any] = {"theta": []}
@@ -633,63 +722,58 @@ class Engine:
                 self._boundary_hist[pid]["Y"][sp].append(float(Y.get(sp, 0.0)))
 
     def _enforce_stoich_h2_o2(self) -> None:
-        """Force intake-manifold O2 injector ṁ = 8 × Σ H2 ṁ (stoich mass)."""
+        """Force H₂ injector ṁ = Σ O₂ ṁ / stoich ratio. O₂ is the load input."""
         h2_list = [
             i
             for i, inj in enumerate(self.injector_runtime)
-            if inj.enabled
-            and inj.target == "intake_manifold"
-            and float(inj.Y.get("H2", 0.0)) > 0.9
+            if inj.enabled and float(inj.Y.get("H2", 0.0)) > 0.9
         ]
         o2_list = [
             i
             for i, inj in enumerate(self.injector_runtime)
-            if inj.enabled
-            and inj.target == "intake_manifold"
-            and float(inj.Y.get("O2", 0.0)) > 0.9
+            if inj.enabled and float(inj.Y.get("O2", 0.0)) > 0.9
         ]
-        if not h2_list:
-            return
-        m_h2 = sum(self.injector_runtime[i].mdot_kg_s for i in h2_list)
-        p_h2 = sum(self.injector_runtime[i].pulse_mass_kg for i in h2_list)
-        m_o2 = _O2_PER_H2_MASS * m_h2
-        p_o2 = _O2_PER_H2_MASS * p_h2
         if not o2_list:
-            ref = self.injector_runtime[h2_list[0]]
+            return
+        m_o2 = sum(self.injector_runtime[i].mdot_kg_s for i in o2_list)
+        p_o2 = sum(self.injector_runtime[i].pulse_mass_kg for i in o2_list)
+        m_h2 = mdot_h2_from_o2(m_o2)
+        p_h2 = mdot_h2_from_o2(p_o2)
+        if not h2_list:
+            ref = self.injector_runtime[o2_list[0]]
             Y, h = injectant_enthalpy(
                 self.backend,
-                {"O2": 1.0},
-                temperature_K=300.0,
+                {"H2": 1.0},
+                temperature_K=float(ref.temperature_K),
                 pressure_Pa=self.cfg.thermo.intake_pressure_Pa,
                 basis="mole",
             )
             self.injector_runtime.append(
                 InjectorRuntime(
-                    id="o2_stoich_auto",
-                    target="intake_manifold",
+                    id="h2_stoich_auto",
+                    target=ref.target if not ref.target.startswith("cylinder_") else "intake_manifold",
                     enabled=True,
                     Y=Y,
                     h_J_per_kg=h,
-                    temperature_K=300.0,
-                    mdot_kg_s=m_o2,
-                    pulse_mass_kg=p_o2,
+                    temperature_K=float(ref.temperature_K),
+                    mdot_kg_s=m_h2,
+                    pulse_mass_kg=p_h2,
                     pulse_start_deg=ref.pulse_start_deg,
                     pulse_duration_deg=ref.pulse_duration_deg,
                     angle_basis=ref.angle_basis,
                 )
             )
             return
-        # Put all stoich O2 on the first O2 injector; disable extras
-        i0 = o2_list[0]
-        self.injector_runtime[i0] = replace(
-            self.injector_runtime[i0],
-            mdot_kg_s=m_o2,
-            pulse_mass_kg=p_o2,
-            enabled=True,
-        )
-        for i in o2_list[1:]:
+        # Put stoich H₂ across all H₂ injectors (equal share).
+        n_h2 = len(h2_list)
+        share_m = m_h2 / n_h2
+        share_p = p_h2 / n_h2
+        for i in h2_list:
             self.injector_runtime[i] = replace(
-                self.injector_runtime[i], enabled=False, mdot_kg_s=0.0, pulse_mass_kg=0.0
+                self.injector_runtime[i],
+                mdot_kg_s=share_m,
+                pulse_mass_kg=share_p,
+                enabled=True,
             )
 
     def _uses_mass_balanced_injection(self) -> bool:
@@ -722,7 +806,6 @@ class Engine:
                 inj.mdot_kg_s
                 for inj in self.injector_runtime
                 if inj.enabled
-                and inj.target in ("intake_manifold", "intake_ambient")
                 and (
                     float(inj.Y.get("H2", 0.0)) > 0.9 or float(inj.Y.get("O2", 0.0)) > 0.9
                 )
@@ -735,13 +818,52 @@ class Engine:
         return max(self._intake_reactant_mdot_kg_s(), 0.0)
 
     def _set_intake_injector_mdots(self, mdot_h2: float, mdot_o2: float) -> None:
-        for i, inj in enumerate(self.injector_runtime):
-            if not inj.enabled or inj.target not in ("intake_manifold", "intake_ambient"):
-                continue
-            if float(inj.Y.get("H2", 0.0)) > 0.9:
-                self.injector_runtime[i] = replace(inj, mdot_kg_s=float(max(mdot_h2, 0.0)))
-            elif float(inj.Y.get("O2", 0.0)) > 0.9:
-                self.injector_runtime[i] = replace(inj, mdot_kg_s=float(max(mdot_o2, 0.0)))
+        """Set total H₂/O₂ injector rates (any location), split equally per species.
+
+        Cylinder-connected injectors store the dose as a local-CA ``pulse_mass``
+        (continuous ṁ cleared). Manifold injectors keep continuous ṁ.
+        """
+        h2_idx = [
+            i
+            for i, inj in enumerate(self.injector_runtime)
+            if inj.enabled and float(inj.Y.get("H2", 0.0)) > 0.9
+        ]
+        o2_idx = [
+            i
+            for i, inj in enumerate(self.injector_runtime)
+            if inj.enabled and float(inj.Y.get("O2", 0.0)) > 0.9
+        ]
+
+        def _apply(indices: list[int], mdot_total: float) -> None:
+            if not indices:
+                return
+            share = float(max(mdot_total, 0.0)) / len(indices)
+            rpm = float(self.cfg.engine.speed_rpm)
+            for i in indices:
+                inj = self.injector_runtime[i]
+                if is_cylinder_connected_target(inj.target):
+                    upd = ensure_timed_cylinder_injection(
+                        target=inj.target,
+                        mdot_kg_s=share,
+                        pulse_mass_kg=0.0,
+                        pulse_start_deg=inj.pulse_start_deg,
+                        pulse_duration_deg=inj.pulse_duration_deg,
+                        angle_basis=inj.angle_basis,
+                        speed_rpm=rpm,
+                    )
+                    self.injector_runtime[i] = replace(
+                        inj,
+                        mdot_kg_s=0.0,
+                        pulse_mass_kg=float(upd["pulse_mass_kg"]),
+                        pulse_start_deg=float(upd["pulse_start_deg"]),
+                        pulse_duration_deg=float(upd["pulse_duration_deg"]),
+                        angle_basis="local",
+                    )
+                else:
+                    self.injector_runtime[i] = replace(inj, mdot_kg_s=share)
+
+        _apply(h2_idx, mdot_h2)
+        _apply(o2_idx, mdot_o2)
 
     def _update_mass_balanced_injection(
         self,
@@ -850,6 +972,7 @@ class Engine:
                 "equivalence_ratio": self.cfg.combustion_placeholder.equivalence_ratio,
                 "fuel_species": self.cfg.combustion_placeholder.fuel_species,
             },
+            liquid_h2o_kg=float(getattr(cyl, "m_liquid_h2o_kg", 0.0) or 0.0),
         )
 
     def _cycle_pdv_work_and_heat(
@@ -1002,6 +1125,7 @@ class Engine:
         cyl.cv.U_J = evo.total_internal_energy_J
         cyl.cv.Y = {sp: m / evo.mass_kg for sp, m in evo.species_masses_kg.items()}
         cyl.cv.refresh_state()
+        cyl.m_liquid_h2o_kg = float(getattr(evo, "liquid_h2o_kg", 0.0) or 0.0)
         # Soft check: recovered P should be near reported
         if abs(cyl.cv.state.P - evo.pressure_Pa) / max(evo.pressure_Pa, 1.0) > 0.05:
             # Prefer conserved (ρ,u,Y); log via diagnostic field
@@ -1231,16 +1355,12 @@ class Engine:
         m_h2_cmd = sum(
             inj.mdot_kg_s
             for inj in self.injector_runtime
-            if inj.enabled
-            and inj.target in ("intake_manifold", "intake_ambient")
-            and float(inj.Y.get("H2", 0.0)) > 0.9
+            if inj.enabled and float(inj.Y.get("H2", 0.0)) > 0.9
         )
         m_o2_cmd = sum(
             inj.mdot_kg_s
             for inj in self.injector_runtime
-            if inj.enabled
-            and inj.target in ("intake_manifold", "intake_ambient")
-            and float(inj.Y.get("O2", 0.0)) > 0.9
+            if inj.enabled and float(inj.Y.get("O2", 0.0)) > 0.9
         )
         R_ar = 8314.462618 / 39.948
         rho_ar = float(cfg.thermo.intake_pressure_Pa) / (
@@ -1272,6 +1392,7 @@ class Engine:
             evo_deg=evo,
             species_names=self.tracked_species,
             injectors=self.injector_runtime,
+            water_injector=self.water_injector_runtime,
             intake_runners=self.intake_runners,
             exhaust_runners=self.exhaust_runners,
             condenser_model=self.condenser_model,
@@ -1422,8 +1543,16 @@ class Engine:
                                     cyl.closed_trajectory[k] = [
                                         dict(item) if item is not None else {} for item in v
                                     ]
+                                elif isinstance(v, (str, bytes)):
+                                    continue
                                 else:
-                                    cyl.closed_trajectory[k] = list(v)
+                                    # Trajectory series are sequences; scalar
+                                    # metadata (soc_deg, duration_deg, …) is
+                                    # kept on ``traj`` for L–W gating only.
+                                    try:
+                                        cyl.closed_trajectory[k] = list(v)
+                                    except TypeError:
+                                        continue
                         else:
                             cyl.closed_trajectory = None
                         if traj and traj.get("Q_dot_wall_W"):
@@ -1471,6 +1600,12 @@ class Engine:
                             # Keep full last-event histories for export plots
                             hist = ai.as_dict()
                             hist["cylinder_id"] = cyl.cylinder_id
+                            soc_meta = traj.get("soc_deg") if traj else None
+                            dur_meta = traj.get("duration_deg") if traj else None
+                            if soc_meta is not None:
+                                hist["wiebe_soc_deg"] = float(soc_meta)
+                                if dur_meta is not None:
+                                    hist["wiebe_eoc_deg"] = float(soc_meta) + float(dur_meta)
                             self._autoignition_histories[int(cyl.cylinder_id)] = hist
                             if self.cfg.autoignition.diagnostics and ai.autoignition_detected:
                                 _log(
@@ -1813,23 +1948,27 @@ class Engine:
             )
             if self._uses_mass_balanced_injection():
                 entry["mass_balance_mdot_kg_s"] = float(self._mass_balance_mdot_kg_s)
+            # Commanded and delivered injector rates (always — for KPI / live plots).
+            t_cyc = max(self._cycle_period_s(), 1e-12)
+            m_h2_cmd = sum(
+                inj.mdot_kg_s
+                for inj in self.injector_runtime
+                if inj.enabled and float(inj.Y.get("H2", 0.0)) > 0.9
+            )
+            m_o2_cmd = sum(
+                inj.mdot_kg_s
+                for inj in self.injector_runtime
+                if inj.enabled and float(inj.Y.get("O2", 0.0)) > 0.9
+            )
+            entry["mdot_h2_cmd_kg_s"] = float(m_h2_cmd)
+            entry["mdot_o2_cmd_kg_s"] = float(m_o2_cmd)
+            entry["mdot_h2_inj_kg_s"] = float(self._cycle_h2_in_kg) / t_cyc
+            entry["mdot_o2_inj_kg_s"] = float(self._cycle_o2_in_kg) / t_cyc
             if self._uses_cycle_averaged_injection():
                 entry["injection_avg_cycles"] = int(self._injection_avg_window())
                 entry["cycle_recycle_mdot_kg_s"] = float(
-                    self._cycle_recycle_kg / max(self._cycle_period_s(), 1e-12)
+                    self._cycle_recycle_kg / t_cyc
                 )
-                m_h2_now = sum(
-                    inj.mdot_kg_s
-                    for inj in self.injector_runtime
-                    if inj.enabled and float(inj.Y.get("H2", 0.0)) > 0.9
-                )
-                m_o2_now = sum(
-                    inj.mdot_kg_s
-                    for inj in self.injector_runtime
-                    if inj.enabled and float(inj.Y.get("O2", 0.0)) > 0.9
-                )
-                entry["mdot_h2_cmd_kg_s"] = float(m_h2_now)
-                entry["mdot_o2_cmd_kg_s"] = float(m_o2_now)
             for sp in sp_tracked:
                 m_end_sp = self._system_species_mass_kg(sp)
                 entry[f"m_{sp}_start_kg"] = float(sp_start[sp])

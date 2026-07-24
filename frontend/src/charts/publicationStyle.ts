@@ -6,31 +6,35 @@
 import type { Layout, Data } from 'plotly.js';
 
 /** Single-column journal figure height (px) — ~90 mm at 96 dpi. */
-export const FIG_HEIGHT_SINGLE = 440;
+export const FIG_HEIGHT_SINGLE = 460;
 /** Square / map panel height (extra room for horizontal stepped colour bar). */
-export const FIG_HEIGHT_MAP = 520;
+export const FIG_HEIGHT_MAP = 560;
 /** Tall crank-angle trace. */
-export const FIG_HEIGHT_CYCLE = 480;
+export const FIG_HEIGHT_CYCLE = 500;
 /** Sankey balance diagrams. */
-export const FIG_HEIGHT_SANKEY = 520;
+export const FIG_HEIGHT_SANKEY = 540;
 
 export const PUB_FONT =
-  'Times New Roman, Times, Liberation Serif, serif';
+  'Times New Roman, Times, Liberation Serif, Cambria, serif';
 
 export const PUB_COLORS = {
   axis: '#111111',
-  grid: '#d0d0d0',
+  grid: '#d8d8d8',
   paper: '#ffffff',
   plot: '#ffffff',
   annotation: '#333333',
+  /** Colour-blind–friendly, print-safe series (black + strong hues). */
   series: [
-    '#000000',
+    '#111111',
     '#c0392b',
-    '#2471a3',
+    '#1f4e79',
     '#1e8449',
     '#7d3c98',
-    '#d68910',
+    '#b9770e',
     '#117a65',
+    '#922b21',
+    '#1a5276',
+    '#196f3d',
   ],
 };
 
@@ -38,8 +42,8 @@ export const PUB_COLORS = {
 export function axisTitle(text: string): { text: string; font: object; standoff: number } {
   return {
     text,
-    font: { size: 13, family: PUB_FONT, color: PUB_COLORS.axis },
-    standoff: 12,
+    font: { size: 14, family: PUB_FONT, color: PUB_COLORS.axis },
+    standoff: 14,
   };
 }
 
@@ -48,20 +52,21 @@ export function baseAxis(titleText: string): Partial<NonNullable<Layout['xaxis']
     title: axisTitle(titleText) as never,
     showline: true,
     mirror: true,
-    linewidth: 1.2,
+    linewidth: 1.35,
     linecolor: PUB_COLORS.axis,
     ticks: 'outside',
-    ticklen: 5,
-    tickwidth: 1,
+    ticklen: 6,
+    tickwidth: 1.1,
     tickcolor: PUB_COLORS.axis,
-    tickfont: { size: 11, family: PUB_FONT, color: PUB_COLORS.axis },
+    tickfont: { size: 12, family: PUB_FONT, color: PUB_COLORS.axis },
     showgrid: true,
-    gridwidth: 0.6,
+    gridwidth: 0.55,
     gridcolor: PUB_COLORS.grid,
     zeroline: false,
     automargin: true,
     exponentformat: 'power',
     showexponent: 'last',
+    separatethousands: true,
   };
 }
 
@@ -105,7 +110,6 @@ export function crankAngleAxis(
     tickmode: 'linear',
     tick0: 0,
     dtick,
-    // Suppress Plotly auto-nudge that can invent non-degree ticks
     nticks: undefined,
     tickformat: 'd',
     minor: {
@@ -120,20 +124,126 @@ export function crankAngleAxis(
   };
 }
 
+/** Legend + margin for multi-line KPI figures (sweep overlays). */
+export function multiSeriesFigureLayout(nSeries: number): Partial<Layout> {
+  if (nSeries <= 1) {
+    return {
+      showlegend: false,
+      margin: { t: 40, r: 40, b: 72, l: 78 },
+    };
+  }
+  if (nSeries <= 5) {
+    return {
+      showlegend: true,
+      legend: {
+        orientation: 'h',
+        yanchor: 'bottom',
+        y: 1.04,
+        xanchor: 'left',
+        x: 0,
+        bgcolor: 'rgba(255,255,255,0.95)',
+        bordercolor: '#c6c6c6',
+        borderwidth: 0.6,
+        font: { size: 11, family: PUB_FONT },
+        itemsizing: 'constant',
+        itemwidth: 36,
+        traceorder: 'normal',
+      },
+      margin: { t: 72, r: 36, b: 72, l: 78 },
+    };
+  }
+  return {
+    showlegend: true,
+    legend: {
+      orientation: 'v',
+      yanchor: 'top',
+      y: 1,
+      xanchor: 'left',
+      x: 1.01,
+      bgcolor: 'rgba(255,255,255,0.96)',
+      bordercolor: '#c6c6c6',
+      borderwidth: 0.6,
+      font: { size: 10, family: PUB_FONT },
+      itemsizing: 'constant',
+      traceorder: 'normal',
+    },
+    margin: { t: 44, r: 210, b: 72, l: 78 },
+  };
+}
+
+/** Bottom margin / colorbar layout for horizontal stepped colour bars. */
+export function discreteMapLayoutExtras(): Partial<Layout> {
+  return {
+    margin: { t: 56, r: 40, b: 124, l: 72 },
+  };
+}
+
+/** Shared layout extras for speed–load maps / filled contours. */
+export function mapPublicationLayout(opts?: {
+  xTitle?: string;
+  yTitle?: string;
+  note?: string;
+}): Partial<Layout> {
+  const note = opts?.note;
+  return {
+    ...discreteMapLayoutExtras(),
+    hovermode: 'closest',
+    dragmode: 'zoom',
+    showlegend: true,
+    legend: {
+      orientation: 'h',
+      yanchor: 'top',
+      y: -0.38,
+      x: 0,
+      xanchor: 'left',
+      bgcolor: 'rgba(255,255,255,0.95)',
+      bordercolor: '#c6c6c6',
+      borderwidth: 0.5,
+      font: { size: 10, family: PUB_FONT },
+    },
+    xaxis: {
+      ...baseAxis(opts?.xTitle ?? 'Engine speed [rpm]'),
+      constrain: 'domain',
+    },
+    yaxis: {
+      ...baseAxis(opts?.yTitle ?? 'Load'),
+      constrain: 'domain',
+    },
+    annotations: note
+      ? [
+          {
+            text: note,
+            xref: 'paper',
+            yref: 'paper',
+            x: 0,
+            y: 1.065,
+            showarrow: false,
+            font: { size: 10, family: PUB_FONT, color: '#525252' },
+            xanchor: 'left',
+          },
+        ]
+      : undefined,
+  };
+}
+
 export function publicationLayout(
   overrides: Partial<Layout> = {},
-  opts?: { height?: number; hasAnnotations?: boolean },
+  opts?: { height?: number; hasAnnotations?: boolean; isMap?: boolean },
 ): Partial<Layout> {
   const height = opts?.height ?? FIG_HEIGHT_SINGLE;
-  const top = opts?.hasAnnotations ? 72 : 48;
+  const top = opts?.isMap ? 56 : opts?.hasAnnotations ? 76 : 48;
   const base: Partial<Layout> = {
     autosize: true,
     height,
-    margin: { t: top, r: 56, b: 68, l: 72 },
+    margin: opts?.isMap
+      ? { t: top, r: 48, b: 118, l: 72 }
+      : { t: top, r: 48, b: 72, l: 78 },
     paper_bgcolor: PUB_COLORS.paper,
     plot_bgcolor: PUB_COLORS.plot,
     font: { size: 12, family: PUB_FONT, color: PUB_COLORS.axis },
     title: undefined,
+    hovermode: 'closest',
+    dragmode: 'zoom',
     showlegend: true,
     legend: {
       orientation: 'h',
@@ -141,8 +251,8 @@ export function publicationLayout(
       y: 1.02,
       xanchor: 'left',
       x: 0,
-      bgcolor: 'rgba(255,255,255,0.92)',
-      bordercolor: '#bbbbbb',
+      bgcolor: 'rgba(255,255,255,0.94)',
+      bordercolor: '#c6c6c6',
       borderwidth: 0.5,
       font: { size: 11, family: PUB_FONT },
       itemsizing: 'constant',
@@ -187,7 +297,6 @@ export function deepMergeLayout(
       !Array.isArray(prev)
     ) {
       out[k] = { ...(prev as object), ...(v as object) };
-      // nested title objects
       const pTitle = (prev as { title?: unknown }).title;
       const vTitle = (v as { title?: unknown }).title;
       if (
@@ -208,7 +317,7 @@ export function deepMergeLayout(
   return out as Partial<Layout>;
 }
 
-/** Style scatter traces for print clarity. */
+/** Style scatter traces for print clarity (preserve caller colours). */
 export function styleScatterTraces(data: Data[]): Data[] {
   return data.map((tr, i) => {
     const t = { ...tr } as Data & {
@@ -216,23 +325,30 @@ export function styleScatterTraces(data: Data[]): Data[] {
       mode?: string;
       line?: Record<string, unknown>;
       marker?: Record<string, unknown>;
+      hoverlabel?: Record<string, unknown>;
     };
     if (t.type === 'scatter' || t.type == null || !('z' in t)) {
       const color = PUB_COLORS.series[i % PUB_COLORS.series.length];
       const mode = t.mode ?? 'lines';
-      t.line = {
-        width: 1.8,
-        color: (t.line as { color?: string } | undefined)?.color ?? color,
-        ...(t.line ?? {}),
-      };
+      const existingLine = { ...(t.line ?? {}) };
+      const lineColor = (existingLine as { color?: string }).color ?? color;
+      const lineWidth = Number((existingLine as { width?: number }).width ?? 2);
+      t.line = { ...existingLine, width: lineWidth, shape: 'linear', color: lineColor };
       if (mode.includes('markers')) {
+        const existingMarker = { ...(t.marker ?? {}) };
         t.marker = {
           size: 7,
-          color: (t.marker as { color?: string } | undefined)?.color ?? color,
-          line: { width: 0.6, color: PUB_COLORS.paper },
-          ...(t.marker ?? {}),
+          color: (existingMarker as { color?: string }).color ?? color,
+          line: { width: 0.7, color: PUB_COLORS.paper },
+          ...existingMarker,
         };
       }
+      t.hoverlabel = {
+        bgcolor: '#ffffff',
+        bordercolor: '#525252',
+        font: { family: PUB_FONT, size: 11, color: PUB_COLORS.axis },
+        ...(t.hoverlabel ?? {}),
+      };
     }
     return t as Data;
   });
@@ -256,7 +372,7 @@ export const RAINBOW_JET_COLORS = [
 ] as const;
 
 /** Default number of discrete colour bands on heatmaps / filled contours. */
-export const MAP_COLOUR_BANDS = 14;
+export const MAP_COLOUR_BANDS = 12;
 
 function hexToRgb(hex: string): [number, number, number] {
   const h = hex.replace('#', '');
@@ -335,7 +451,6 @@ export function niceContourLevels(
   const start = Math.floor(lo / step) * step;
   const end = Math.ceil(hi / step) * step;
   const levels: number[] = [];
-  // Guard against floating-point drift.
   const nMax = 64;
   for (let i = 0; i <= nMax; i++) {
     const v = Number((start + i * step).toPrecision(12));
@@ -374,13 +489,6 @@ function levelLabelFormat(levels: number[]): string {
   return '.3g';
 }
 
-/** Bottom margin / colorbar layout for horizontal stepped colour bars. */
-export function discreteMapLayoutExtras(): Partial<Layout> {
-  return {
-    margin: { t: 48, r: 48, b: 110, l: 64 },
-  };
-}
-
 /**
  * Style contour / heatmap traces with a discrete jet-style rainbow scale:
  * fixed level boundaries, uniform band colours, thin black isolines + labels
@@ -405,7 +513,6 @@ export function styleContourTrace(
   if (t.type !== 'contour' && t.type !== 'heatmap') return t as Data;
 
   const existingContours = (t.contours ?? {}) as Record<string, unknown>;
-  // Preserve line-only overlays (coloring: 'none') — no filled scale / colorbar.
   if (t.type === 'contour' && existingContours.coloring === 'none') {
     return t as Data;
   }
@@ -436,20 +543,20 @@ export function styleContourTrace(
     orientation: 'h',
     x: 0.5,
     xanchor: 'center',
-    y: -0.22,
+    y: -0.18,
     yanchor: 'top',
-    len: 0.78,
-    thickness: 16,
-    outlinewidth: 0.8,
+    len: 0.86,
+    thickness: 18,
+    outlinewidth: 0.9,
     outlinecolor: PUB_COLORS.axis,
     tickmode: 'array',
     tickvals: levels,
-    tickfont: { size: 10, family: PUB_FONT },
+    tickfont: { size: 11, family: PUB_FONT, color: PUB_COLORS.axis },
     showticklabels: true,
     title: {
       text: titleText,
       side: 'bottom',
-      font: { size: 11, family: PUB_FONT },
+      font: { size: 12, family: PUB_FONT, color: PUB_COLORS.axis },
     },
   };
 
@@ -460,7 +567,7 @@ export function styleContourTrace(
       coloring: 'fill',
       showlines: true,
       showlabels: opts?.showLabels !== false,
-      labelfont: { size: 8, family: PUB_FONT, color: '#111111' },
+      labelfont: { size: 9, family: PUB_FONT, color: '#111111' },
       labelformat: fmt,
       start,
       end,
@@ -468,7 +575,7 @@ export function styleContourTrace(
     };
     t.line = {
       ...(t.line ?? {}),
-      width: 0.6,
+      width: 0.7,
       color: '#111111',
     };
   }
@@ -483,9 +590,9 @@ export const PLOTLY_CONFIG = {
   toImageButtonOptions: {
     format: 'png' as const,
     filename: 'noble_loop_figure',
-    height: 900,
-    width: 1200,
-    scale: 2,
+    height: 1000,
+    width: 1400,
+    scale: 3,
   },
   modeBarButtonsToRemove: ['lasso2d', 'select2d'] as string[],
 };

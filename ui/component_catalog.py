@@ -58,7 +58,7 @@ def build_catalog(cfg: SimulatorConfig) -> dict[str, ComponentDef]:
             id="intake_manifold",
             label="Intake manifold",
             kind="manifold",
-            blurb="Shared 0-D CV: stoich H2/O2 injectors + recycle. Initial P = loop fill.",
+            blurb="Shared 0-D CV: H2/O2 injectors (configurable location) + recycle. Initial P = loop fill.",
             params_fn=lambda c: {
                 "volume_L": c.pipes.intake_manifold_volume_m3 * 1e3,
                 "wall_T_K": c.heat_transfer.intake_manifold_Tw_K,

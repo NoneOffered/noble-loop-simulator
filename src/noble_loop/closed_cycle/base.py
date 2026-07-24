@@ -35,6 +35,8 @@ class IVCState:
     evo_deg_local: float
     geometry: EngineGeometryView
     fuel_parameters: dict[str, Any] = field(default_factory=dict)
+    # Optional liquid water film carried into the closed period [kg]
+    liquid_h2o_kg: float = 0.0
 
 
 @dataclass
@@ -50,6 +52,8 @@ class EVOState:
     wall_heat_transfer_J: float
     fuel_consumed_kg: float
     diagnostic_limits: dict[str, Any] = field(default_factory=dict)
+    # Remaining liquid film at EVO [kg]
+    liquid_h2o_kg: float = 0.0
 
 
 class ClosedCycleModel(ABC):

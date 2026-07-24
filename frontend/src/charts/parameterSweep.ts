@@ -273,3 +273,50 @@ export function multiSeriesKpiTraces(
   }
   return traces;
 }
+
+/** One KPI vs x-axis, grouping by a string series column (e.g. case_label). */
+export function stringSeriesKpiTraces(
+  rows: Record<string, unknown>[],
+  xColumn: string,
+  yKey: string,
+  scale = 1,
+  seriesKey = 'case_label',
+): Data[] {
+  const groups = new Map<string, Record<string, unknown>[]>();
+  for (const r of rows) {
+    const label = String(r[seriesKey] ?? '').trim() || 'case';
+    const list = groups.get(label) ?? [];
+    list.push(r);
+    groups.set(label, list);
+  }
+  const traces: Data[] = [];
+  let i = 0;
+  for (const label of [...groups.keys()].sort()) {
+    const group = [...(groups.get(label) ?? [])].sort(
+      (a, b) => (num(a, xColumn) ?? 0) - (num(b, xColumn) ?? 0),
+    );
+    const xs: number[] = [];
+    const ys: (number | null)[] = [];
+    for (const r of group) {
+      const x = num(r, xColumn);
+      if (x == null) continue;
+      const y = num(r, yKey);
+      xs.push(x);
+      ys.push(y == null ? null : y * scale);
+    }
+    if (!xs.length || ys.every((y) => y == null)) continue;
+    const color = PUB_COLORS.series[i % PUB_COLORS.series.length];
+    traces.push({
+      x: xs,
+      y: ys,
+      type: 'scatter',
+      mode: 'lines+markers',
+      name: label,
+      connectgaps: false,
+      line: { width: 1.8, color },
+      marker: { size: 7, color, line: { width: 0.5, color: '#ffffff' } },
+    });
+    i += 1;
+  }
+  return traces;
+}
