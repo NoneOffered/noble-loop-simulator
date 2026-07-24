@@ -25,3 +25,9 @@ pw.txt
 *.pem
 .env
 .env.*
+
+# Scratch / recovery artefacts
+_tmp_*/
+_restore_backup/
+_tmp_*.py
+_tmp_*.json

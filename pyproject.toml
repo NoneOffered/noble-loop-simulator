@@ -33,6 +33,9 @@ ui = [
     "plotly>=5.18",
     "paramiko>=3.4",
 ]
+desktop = [
+    "PySide6>=6.7",
+]
 optimisation = [
     "scikit-learn>=1.4",
 ]
@@ -43,6 +46,7 @@ fast = [
 [project.scripts]
 noble-loop-events = "noble_loop.diagnostics:cli_event_plot"
 noble-loop-api = "noble_loop.api.cli:main"
+noble-loop-desktop = "noble_loop.desktop.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

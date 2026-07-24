@@ -23,10 +23,16 @@ python examples/run_fired.py
 # CAE UI (FastAPI + Carbon React)
 python -m noble_loop.api.cli          # API on http://127.0.0.1:8000
 cd frontend && npm install && npm run dev   # UI on http://localhost:5173
+
+# Native desktop UI (no browser) — publication charts, stable at 20k–100k+ points
+pip install -e ".[desktop]"
+noble-loop-desktop
+# or: python -m noble_loop.desktop.cli
 ```
 
 Project files use the **`.npl.json`** format (`projects/default.npl.json`).
-New / Open / Save in the UI work on this JSON (embeds the full simulator config).
+New / Open / Save in the web UI work on this JSON (embeds the full simulator config).
+The desktop app opens the same YAML configs and `results/` folders.
 
 ## What works
 
@@ -41,6 +47,7 @@ New / Open / Save in the UI work on this JSON (embeds the full simulator config)
 | Wiebe / H₂-scaled combustion | Ready |
 | Diagnostics CSV/JSON/plots | Ready |
 | CAE UI (Carbon + FastAPI, multi-threaded jobs) | Ready |
+| Native desktop UI (PySide6, no browser) | Ready |
 | Fortran closed-cycle DLL | Schema stub (`NotImplementedError`) |
 
 ## Configuration
@@ -52,7 +59,7 @@ New / Open / Save in the UI work on this JSON (embeds the full simulator config)
 ## Project layout
 
 ```
-src/noble_loop/     simulation core + API
+src/noble_loop/     simulation core + API + desktop UI
 ui/                 sweep_runner + legacy helpers (Streamlit removed)
 frontend/           Carbon React CAE shell
 projects/           .npl.json project documents
