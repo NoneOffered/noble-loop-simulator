@@ -43,6 +43,7 @@ export interface SimulationCase {
   kind: string;
   mode: string;
   speed_rpm?: number | null;
+  m_o2_g_cycle?: number | null;
   mdot_o2_g_s?: number | null;
   max_cycles?: number | null;
   ca_step_deg?: number | null;
@@ -110,6 +111,24 @@ export interface JobRecord {
   logs: { time: string; severity: string; source: string; text: string }[];
 }
 
+export interface NtfyStatus {
+  configured: boolean;
+  enabled: boolean;
+  disabled: boolean;
+  source: string | null;
+  url: string | null;
+  topic: string | null;
+  host: string | null;
+  has_token: boolean;
+  secrets_path: string;
+  suggested_topic: string;
+  suggested_url: string;
+  secret_topic?: string;
+  secret_url?: string;
+  steps: { id: string; title: string; detail: string }[];
+  app_links: { ios: string; android: string; web: string; docs: string };
+}
+
 export const api = {
   health: () => request<{ status: string; version: string }>('/api/health'),
   getProject: () => request<ProjectResponse>('/api/project/current'),
@@ -162,6 +181,31 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ executor }),
     }),
+  ntfyStatus: () => request<NtfyStatus>('/api/notify/status'),
+  ntfySave: (body: {
+    url: string;
+    token?: string | null;
+    enable?: boolean;
+    send_test?: boolean;
+  }) =>
+    request<{
+      status: NtfyStatus;
+      test: { ok: boolean; topic?: string; url?: string; error?: string | null } | null;
+    }>('/api/notify/save', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  ntfySetEnabled: (enabled: boolean) =>
+    request<NtfyStatus>('/api/notify/enabled', {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
+    }),
+  ntfyTest: () =>
+    request<{ ok: boolean; topic: string; url: string }>('/api/notify/test', {
+      method: 'POST',
+      body: '{}',
+    }),
+  ntfyClear: () => request<NtfyStatus>('/api/notify/config', { method: 'DELETE' }),
   cancelRunning: () =>
     request<JobRecord>('/api/jobs/cancel-running', { method: 'POST' }),
   cancelJob: (id: string) =>
@@ -274,10 +318,12 @@ export const api = {
       '/api/optimisation/studies',
       { method: 'POST', body: JSON.stringify(body) },
     ),
-  optGetStudy: (id: string) =>
-    request<{ study: Record<string, unknown>; header: Record<string, unknown> }>(
-      `/api/optimisation/studies/${encodeURIComponent(id)}`,
-    ),
+  optGetStudy: (id: string, opts: { view?: 'full' | 'lean' | 'maps' } = {}) => {
+    const view = opts.view ?? 'lean';
+    return request<{ study: Record<string, unknown>; header: Record<string, unknown> }>(
+      `/api/optimisation/studies/${encodeURIComponent(id)}?view=${encodeURIComponent(view)}`,
+    );
+  },
   optDeleteStudy: (id: string) =>
     request<{ ok: boolean; study_id: string }>(
       `/api/optimisation/studies/${encodeURIComponent(id)}`,
@@ -328,6 +374,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  optHamiltonArray: (id: string) =>
+    request<{
+      study_id: string;
+      active_array: Record<string, unknown> | null;
+      can_reattach: boolean;
+    }>(`/api/optimisation/studies/${encodeURIComponent(id)}/hamilton-array`),
+  optReattachHamilton: (id: string) =>
+    request<JobRecord>(
+      `/api/optimisation/studies/${encodeURIComponent(id)}/reattach-hamilton`,
+      { method: 'POST', body: '{}' },
+    ),
   optResetSample: (id: string, caseId: string) =>
     request<{ study: Record<string, unknown>; header: Record<string, unknown> }>(
       `/api/optimisation/studies/${encodeURIComponent(id)}/samples/${encodeURIComponent(caseId)}/reset`,
@@ -356,6 +413,34 @@ export const api = {
       `/api/optimisation/studies/${encodeURIComponent(id)}/samples/${encodeURIComponent(caseId)}/rerun`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
+  optRerunByStatus: (
+    id: string,
+    body: {
+      statuses?: string[];
+      use_mock?: boolean;
+      max_cycles?: number | null;
+      ca_step_deg?: number | null;
+      n_workers?: number | null;
+      run_now?: boolean;
+    } = {},
+  ) =>
+    request<{
+      study: Record<string, unknown>;
+      header: Record<string, unknown>;
+      reset_case_ids: string[];
+      job?: JobRecord | null;
+      message?: string;
+    }>(`/api/optimisation/studies/${encodeURIComponent(id)}/rerun-by-status`, {
+      method: 'POST',
+      body: JSON.stringify({
+        statuses: body.statuses ?? ['incomplete_result'],
+        use_mock: body.use_mock ?? false,
+        n_workers: body.n_workers ?? null,
+        max_cycles: body.max_cycles ?? null,
+        ca_step_deg: body.ca_step_deg ?? null,
+        run_now: body.run_now ?? true,
+      }),
+    }),
   optFitSurrogate: (id: string) =>
     request<{
       study: Record<string, unknown>;
@@ -409,4 +494,29 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  optGetSample: (id: string, caseId: string) =>
+    request<{
+      case: Record<string, unknown>;
+      out_dir: string;
+      available: boolean;
+      from_cache: boolean;
+    }>(
+      `/api/optimisation/studies/${encodeURIComponent(id)}/samples/${encodeURIComponent(caseId)}`,
+    ),
+  optSampleCycleTraces: (
+    id: string,
+    caseId: string,
+    body: { force?: boolean; max_cycles?: number | null; ca_step_deg?: number | null } = {},
+  ) =>
+    request<{
+      case: Record<string, unknown>;
+      out_dir: string;
+      available: boolean;
+      from_cache: boolean;
+      job?: JobRecord | null;
+      message?: string;
+    }>(
+      `/api/optimisation/studies/${encodeURIComponent(id)}/samples/${encodeURIComponent(caseId)}/cycle-traces`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
 };

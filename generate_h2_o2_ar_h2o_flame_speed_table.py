@@ -470,15 +470,28 @@ def _plot_maps(
     heatmap_path: Path,
 ) -> None:
     """Contour + heatmap; failed points marked (never plotted as Su=0)."""
+    from matplotlib.colors import BoundaryNorm
+    from noble_loop.plotting import (
+        discrete_contourf,
+        discrete_jet_cmap,
+        nice_contour_levels,
+    )
+
     O2, W = np.meshgrid(x_o2, x_w)
     masked = np.ma.array(speed, mask=~converged | ~np.isfinite(speed))
 
     fig, ax = plt.subplots(figsize=(8, 5.5))
     if np.isfinite(speed[converged]).any():
-        levels = 12
-        cs = ax.contourf(O2, W, masked, levels=levels, cmap="viridis")
-        fig.colorbar(cs, ax=ax, label="Laminar flame speed [m/s]")
-        ax.contour(O2, W, masked, levels=levels, colors="k", linewidths=0.3, alpha=0.4)
+        discrete_contourf(
+            ax,
+            O2,
+            W,
+            masked,
+            cbar_label="Laminar flame speed [m/s]",
+            fig=fig,
+            target_bands=10,
+            extend="both",
+        )
     fail_o2 = O2[~converged]
     fail_w = W[~converged]
     if fail_o2.size:
@@ -501,16 +514,29 @@ def _plot_maps(
     plt.close(fig)
 
     fig, ax = plt.subplots(figsize=(9, 5.5))
-    cmap = plt.get_cmap("viridis").copy()
+    levels = nice_contour_levels(np.ma.filled(masked, np.nan), target_bands=10)
+    cmap = discrete_jet_cmap(max(len(levels) - 1, 2))
     cmap.set_bad(color="#d0d0d0")
+    norm = BoundaryNorm(levels, ncolors=cmap.N, clip=False)
     im = ax.imshow(
         masked,
         origin="lower",
         aspect="auto",
         cmap=cmap,
+        norm=norm,
         extent=[x_o2[0], x_o2[-1], x_w[0], x_w[-1]],
     )
-    fig.colorbar(im, ax=ax, label="Laminar flame speed [m/s]")
+    cbar = fig.colorbar(
+        im,
+        ax=ax,
+        orientation="horizontal",
+        ticks=levels,
+        spacing="uniform",
+        pad=0.12,
+        extend="both",
+        fraction=0.046,
+    )
+    cbar.set_label("Laminar flame speed [m/s]")
     if fail_o2.size:
         ax.scatter(
             fail_o2, fail_w, marker="x", c="red", s=50, linewidths=1.5, label="failed"

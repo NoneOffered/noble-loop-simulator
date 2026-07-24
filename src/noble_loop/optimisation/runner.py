@@ -19,18 +19,37 @@ from noble_loop.optimisation.schema import (
     SurrogateMetrics,
 )
 from noble_loop.optimisation.surrogate.factory import make_surrogate
-from noble_loop.optimisation.variables import enabled_variables
+from noble_loop.optimisation.variables import (
+    apply_fixed_valve_durations,
+    effective_free_bounds,
+    free_decision_variables,
+)
+
+
+def sample_usable_for_fit(sample: Any, *, include_nonconverged: bool) -> bool:
+    """Whether a sample may enter the surrogate / map-search training set."""
+    if getattr(sample, "excluded", False):
+        return False
+    if not getattr(sample, "outputs", None):
+        return False
+    status = getattr(sample, "status", None)
+    if status == FeasibilityClass.FEASIBLE:
+        return True
+    if include_nonconverged and status == FeasibilityClass.NON_CONVERGENCE:
+        return True
+    return False
 
 
 def _feature_matrix(
     study: OptimisationStudy,
 ) -> tuple[np.ndarray, list[str], list[str]]:
-    keys = [v.key for v in enabled_variables(study.variables)]
+    keys = [v.key for v in free_decision_variables(study.variables)]
     feat_keys = ["speed_rpm", "load_value", *keys]
     rows = []
     ids = []
+    include_nc = bool(getattr(study, "include_nonconverged_in_fit", False))
     for s in study.samples:
-        if s.excluded or s.status != FeasibilityClass.FEASIBLE or not s.outputs:
+        if not sample_usable_for_fit(s, include_nonconverged=include_nc):
             continue
         vec = [s.speed_rpm, s.load_value] + [float(s.decision.get(k, 0.0)) for k in keys]
         rows.append(vec)
@@ -64,7 +83,9 @@ def fit_surrogates(study: OptimisationStudy) -> OptimisationStudy:
     feasible = [
         s
         for s in study.samples
-        if not s.excluded and s.status == FeasibilityClass.FEASIBLE and s.outputs
+        if sample_usable_for_fit(
+            s, include_nonconverged=bool(study.include_nonconverged_in_fit)
+        )
     ]
     metrics_out: list[SurrogateMetrics] = []
     for metric in targets:
@@ -150,21 +171,17 @@ def run_surrogate_optimisation(
 ) -> OptimisationRun:
     """Search surrogates at a fixed operating point; return candidate run."""
     _X_all, feat_keys, _ids = _feature_matrix(study)
-    keys = [v.key for v in enabled_variables(study.variables)]
-    bounds = [
-        (
-            float(v.lower if v.lower is not None else 0.0),
-            float(v.upper if v.upper is not None else 1.0),
-        )
-        for v in enabled_variables(study.variables)
-    ]
+    keys = [v.key for v in free_decision_variables(study.variables)]
+    bounds = [effective_free_bounds(v, study.variables) for v in free_decision_variables(study.variables)]
     objs = _enabled_objectives(study)
     obj = _primary_objective(study)
     kind = study.surrogate_kind.value if hasattr(study.surrogate_kind, "value") else str(study.surrogate_kind)
     feasible = [
         s
         for s in study.samples
-        if not s.excluded and s.status == FeasibilityClass.FEASIBLE and s.outputs
+        if sample_usable_for_fit(
+            s, include_nonconverged=bool(study.include_nonconverged_in_fit)
+        )
     ]
     if not feasible or not keys:
         return OptimisationRun(
@@ -233,7 +250,10 @@ def run_surrogate_optimisation(
             constraints=cons_fns or None,
         )
         for p in result.get("pareto_front") or []:
-            dec = {keys[i]: float(p["x"][i]) for i in range(len(keys))}
+            dec = apply_fixed_valve_durations(
+                {keys[i]: float(p["x"][i]) for i in range(len(keys))},
+                study.variables,
+            )
             pred = {
                 objs[j].metric: float(
                     models[objs[j].metric].predict(pack(p["x"]))[0]
@@ -242,7 +262,10 @@ def run_surrogate_optimisation(
             }
             pareto_front.append({"decision": dec, "predicted": pred})
         x_best = result["x"]
-        decision = {keys[i]: float(x_best[i]) for i in range(len(keys))}
+        decision = apply_fixed_valve_durations(
+            {keys[i]: float(x_best[i]) for i in range(len(keys))},
+            study.variables,
+        )
         pred_obj = float(models[obj.metric].predict(pack(x_best))[0])
         msg = result.get("message") or "pareto complete"
         hist = result.get("history") or []
@@ -270,7 +293,10 @@ def run_surrogate_optimisation(
             constraints=cons_fns or None,
         )
         x_best = result["x"]
-        decision = {keys[i]: float(x_best[i]) for i in range(len(keys))}
+        decision = apply_fixed_valve_durations(
+            {keys[i]: float(x_best[i]) for i in range(len(keys))},
+            study.variables,
+        )
         pred_obj = float(models[obj.metric].predict(pack(x_best))[0])
         msg = result.get("message") or "complete"
         hist = result.get("history") or []

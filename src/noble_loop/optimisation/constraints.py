@@ -109,7 +109,7 @@ CONSTRAINT_CATALOGUE: list[dict[str, Any]] = [
         "units": "–",
         "hard": True,
         "safety_margin": 0.0,
-        "notes": "Uses 1.0/0.0 encoding of boolean converged flag.",
+        "notes": "Uses 1.0/0.0 encoding. State convergence or weak KPI convergence both count.",
     },
     {
         "key": "max_system_pressure",
@@ -210,7 +210,9 @@ def evaluate_constraints(
         except (TypeError, ValueError):
             continue
         if c.metric == "converged":
-            val = 1.0 if bool(raw) or val >= 0.5 else 0.0
+            # Accept full state convergence or weak KPI cycle-mean stability.
+            ok = bool(raw) or val >= 0.5 or bool(outputs.get("kpi_converged"))
+            val = 1.0 if ok else 0.0
         m = constraint_margin(c.operator, val, c.limit, c.safety_margin)
         values[c.key] = val
         margins[c.key] = m

@@ -7,8 +7,8 @@ import type { Layout, Data } from 'plotly.js';
 
 /** Single-column journal figure height (px) — ~90 mm at 96 dpi. */
 export const FIG_HEIGHT_SINGLE = 440;
-/** Square / map panel height. */
-export const FIG_HEIGHT_MAP = 460;
+/** Square / map panel height (extra room for horizontal stepped colour bar). */
+export const FIG_HEIGHT_MAP = 520;
 /** Tall crank-angle trace. */
 export const FIG_HEIGHT_CYCLE = 480;
 /** Sankey balance diagrams. */
@@ -238,47 +238,241 @@ export function styleScatterTraces(data: Data[]): Data[] {
   });
 }
 
-/** Style contour / heatmap colorbars with units. */
+/**
+ * Jet-style rainbow keypoints: dark blue → cyan → green → yellow → orange → dark red.
+ * Sampled (with interpolation) across bands so maps always span the full blue–red range.
+ */
+export const RAINBOW_JET_COLORS = [
+  '#000083',
+  '#0000ff',
+  '#0080ff',
+  '#00ffff',
+  '#00ff80',
+  '#80ff00',
+  '#ffff00',
+  '#ff8000',
+  '#ff0000',
+  '#800000',
+] as const;
+
+/** Default number of discrete colour bands on heatmaps / filled contours. */
+export const MAP_COLOUR_BANDS = 14;
+
+function hexToRgb(hex: string): [number, number, number] {
+  const h = hex.replace('#', '');
+  return [
+    Number.parseInt(h.slice(0, 2), 16),
+    Number.parseInt(h.slice(2, 4), 16),
+    Number.parseInt(h.slice(4, 6), 16),
+  ];
+}
+
+function rgbToHex(r: number, g: number, b: number): string {
+  const c = (n: number) =>
+    Math.max(0, Math.min(255, Math.round(n)))
+      .toString(16)
+      .padStart(2, '0');
+  return `#${c(r)}${c(g)}${c(b)}`;
+}
+
+/** Sample the jet keypoint ramp at ``t`` ∈ [0, 1], interpolating between stops. */
+export function sampleRainbowJet(t: number): string {
+  const colors = RAINBOW_JET_COLORS;
+  const x = Math.min(1, Math.max(0, t)) * (colors.length - 1);
+  const i = Math.floor(x);
+  const f = x - i;
+  if (i >= colors.length - 1) return colors[colors.length - 1];
+  const [r0, g0, b0] = hexToRgb(colors[i]);
+  const [r1, g1, b1] = hexToRgb(colors[i + 1]);
+  return rgbToHex(r0 + (r1 - r0) * f, g0 + (g1 - g0) * f, b0 + (b1 - b0) * f);
+}
+
+/**
+ * Build a Plotly colourscale with flat plateaus so each band is one uniform colour
+ * (no interpolation within a band).
+ */
+export function steppedRainbowColorscale(nBands: number): [number, string][] {
+  const n = Math.max(2, Math.round(nBands));
+  const out: [number, string][] = [];
+  for (let i = 0; i < n; i++) {
+    const t0 = i / n;
+    const t1 = (i + 1) / n;
+    const color = sampleRainbowJet((i + 0.5) / n);
+    out.push([t0, color], [Math.min(1, t1), color]);
+  }
+  out[0] = [0, out[0][1]];
+  out[out.length - 1] = [1, out[out.length - 1][1]];
+  return out;
+}
+
+/** Nice round contour boundaries covering [zMin, zMax] (~targetBands intervals). */
+export function niceContourLevels(
+  zMin: number,
+  zMax: number,
+  targetBands = MAP_COLOUR_BANDS,
+): number[] {
+  let lo = zMin;
+  let hi = zMax;
+  if (!(Number.isFinite(lo) && Number.isFinite(hi))) return [0, 1];
+  if (hi < lo) [lo, hi] = [hi, lo];
+  if (hi === lo) {
+    const eps = Math.abs(lo) * 0.05 || 0.1;
+    lo -= eps;
+    hi += eps;
+  }
+  const span = hi - lo;
+  const rough = span / Math.max(targetBands, 2);
+  const exp = Math.floor(Math.log10(rough));
+  const mag = 10 ** exp;
+  const norm = rough / mag;
+  let step: number;
+  if (norm <= 1) step = 1 * mag;
+  else if (norm <= 2) step = 2 * mag;
+  else if (norm <= 2.5) step = 2.5 * mag;
+  else if (norm <= 5) step = 5 * mag;
+  else step = 10 * mag;
+
+  const start = Math.floor(lo / step) * step;
+  const end = Math.ceil(hi / step) * step;
+  const levels: number[] = [];
+  // Guard against floating-point drift.
+  const nMax = 64;
+  for (let i = 0; i <= nMax; i++) {
+    const v = Number((start + i * step).toPrecision(12));
+    levels.push(v);
+    if (v >= end - step * 1e-9) break;
+  }
+  if (levels.length < 2) {
+    levels.push(Number((levels[0] + step).toPrecision(12)));
+  }
+  return levels;
+}
+
+function flattenZ(z: unknown): number[] {
+  if (!Array.isArray(z)) return [];
+  const out: number[] = [];
+  for (const row of z) {
+    if (Array.isArray(row)) {
+      for (const v of row) {
+        const n = Number(v);
+        if (Number.isFinite(n)) out.push(n);
+      }
+    } else {
+      const n = Number(row);
+      if (Number.isFinite(n)) out.push(n);
+    }
+  }
+  return out;
+}
+
+function levelLabelFormat(levels: number[]): string {
+  if (levels.length < 2) return '.2g';
+  const step = Math.abs(levels[1] - levels[0]);
+  if (step >= 10) return '.0f';
+  if (step >= 1) return '.1f';
+  if (step >= 0.1) return '.2f';
+  return '.3g';
+}
+
+/** Bottom margin / colorbar layout for horizontal stepped colour bars. */
+export function discreteMapLayoutExtras(): Partial<Layout> {
+  return {
+    margin: { t: 48, r: 48, b: 110, l: 64 },
+  };
+}
+
+/**
+ * Style contour / heatmap traces with a discrete jet-style rainbow scale:
+ * fixed level boundaries, uniform band colours, thin black isolines + labels
+ * (contours), and a horizontal stepped colour bar.
+ */
 export function styleContourTrace(
   tr: Data,
   colorbarTitle: string,
+  opts?: { targetBands?: number; showLabels?: boolean },
 ): Data {
   const t = { ...tr } as Data & {
+    type?: string;
+    z?: unknown;
+    zmin?: number;
+    zmax?: number;
     colorbar?: Record<string, unknown>;
     colorscale?: unknown;
     line?: Record<string, unknown>;
     contours?: Record<string, unknown>;
+    autocontour?: boolean;
   };
-  if (t.type === 'contour' || t.type === 'heatmap') {
-    t.colorbar = {
-      title: {
-        text: colorbarTitle,
-        side: 'right',
-        font: { size: 11, family: PUB_FONT },
-      },
-      thickness: 14,
-      len: 0.82,
-      outlinewidth: 0.8,
-      tickfont: { size: 10, family: PUB_FONT },
-      ...(t.colorbar ?? {}),
-    };
-    // Ensure title text wins if caller passed a bare string earlier
-    const cbTitle = t.colorbar.title;
-    if (typeof cbTitle === 'string') {
-      t.colorbar.title = {
-        text: cbTitle,
-        side: 'right',
-        font: { size: 11, family: PUB_FONT },
-      };
-    } else if (cbTitle && typeof cbTitle === 'object') {
-      t.colorbar.title = {
-        font: { size: 11, family: PUB_FONT },
-        side: 'right',
-        ...(cbTitle as object),
-        text: (cbTitle as { text?: string }).text ?? colorbarTitle,
-      };
-    }
+  if (t.type !== 'contour' && t.type !== 'heatmap') return t as Data;
+
+  const existingContours = (t.contours ?? {}) as Record<string, unknown>;
+  // Preserve line-only overlays (coloring: 'none') — no filled scale / colorbar.
+  if (t.type === 'contour' && existingContours.coloring === 'none') {
+    return t as Data;
   }
+
+  const vals = flattenZ(t.z);
+  const zMin = vals.length ? Math.min(...vals) : 0;
+  const zMax = vals.length ? Math.max(...vals) : 1;
+  const levels = niceContourLevels(zMin, zMax, opts?.targetBands ?? MAP_COLOUR_BANDS);
+  const nBands = Math.max(levels.length - 1, 2);
+  const colorscale = steppedRainbowColorscale(nBands);
+  const fmt = levelLabelFormat(levels);
+  const start = levels[0];
+  const end = levels[levels.length - 1];
+  const size = levels.length >= 2 ? levels[1] - levels[0] : 1;
+
+  const callerTitle = t.colorbar?.title;
+  let titleText = colorbarTitle;
+  if (typeof callerTitle === 'string') titleText = callerTitle;
+  else if (callerTitle && typeof callerTitle === 'object') {
+    titleText = (callerTitle as { text?: string }).text ?? colorbarTitle;
+  }
+
+  t.colorscale = colorscale;
+  t.zmin = start;
+  t.zmax = end;
+  t.colorbar = {
+    ...(t.colorbar ?? {}),
+    orientation: 'h',
+    x: 0.5,
+    xanchor: 'center',
+    y: -0.22,
+    yanchor: 'top',
+    len: 0.78,
+    thickness: 16,
+    outlinewidth: 0.8,
+    outlinecolor: PUB_COLORS.axis,
+    tickmode: 'array',
+    tickvals: levels,
+    tickfont: { size: 10, family: PUB_FONT },
+    showticklabels: true,
+    title: {
+      text: titleText,
+      side: 'bottom',
+      font: { size: 11, family: PUB_FONT },
+    },
+  };
+
+  if (t.type === 'contour') {
+    t.autocontour = false;
+    t.contours = {
+      ...existingContours,
+      coloring: 'fill',
+      showlines: true,
+      showlabels: opts?.showLabels !== false,
+      labelfont: { size: 8, family: PUB_FONT, color: '#111111' },
+      labelformat: fmt,
+      start,
+      end,
+      size,
+    };
+    t.line = {
+      ...(t.line ?? {}),
+      width: 0.6,
+      color: '#111111',
+    };
+  }
+
   return t as Data;
 }
 

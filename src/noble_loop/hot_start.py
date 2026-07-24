@@ -292,3 +292,155 @@ def try_apply_hot_start(
         return False, f"hot-start failed ({src}): {exc} — using cold start"
 
     return True, f"hot-start applied ({kind}) from {src}"
+
+
+# ---------------------------------------------------------------------------
+# Batch hot-start bank: reuse a nearby converged ODE state
+# ---------------------------------------------------------------------------
+
+def operating_point_distance(
+    *,
+    speed_a: float,
+    load_a: float,
+    speed_b: float,
+    load_b: float,
+    spark_a: float | None = None,
+    spark_b: float | None = None,
+) -> float:
+    """Normalised distance between operating points (≈1 ⇒ meaningfully different)."""
+    dn = (float(speed_a) - float(speed_b)) / 500.0
+    dl = (float(load_a) - float(load_b)) / 2.0
+    ds = 0.0
+    if spark_a is not None and spark_b is not None:
+        ds = (float(spark_a) - float(spark_b)) / 5.0
+    return float((dn * dn + dl * dl + 0.25 * ds * ds) ** 0.5)
+
+
+class HotStartBank:
+    """On-disk bank of converged CV snapshots for batch / optimisation runs.
+
+    Workers append snapshots as cases finish; later (or parallel) cases pick the
+    nearest neighbour within ``max_distance`` as ``Engine`` initial state.
+    """
+
+    def __init__(self, root: str | Path, *, max_distance: float = 2.5) -> None:
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.index_path = self.root / "index.jsonl"
+        self.max_distance = float(max_distance)
+
+    def _entries(self) -> list[dict[str, Any]]:
+        entries: list[dict[str, Any]] = []
+        if self.index_path.is_file():
+            try:
+                for line in self.index_path.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(row, dict) and row.get("path"):
+                        entries.append(row)
+            except OSError:
+                pass
+        # Also pick up orphaned snapshot files (index append race / crash).
+        known = {str(e.get("path")) for e in entries}
+        for path in sorted(self.root.glob("hs_*.json")):
+            rel = path.name
+            if rel in known:
+                continue
+            try:
+                snap = load_snapshot(path)
+            except (OSError, json.JSONDecodeError, HotStartMismatch):
+                continue
+            meta = snap.get("bank_meta") if isinstance(snap.get("bank_meta"), dict) else {}
+            entries.append(
+                {
+                    "path": rel,
+                    "speed_rpm": float(meta.get("speed_rpm", snap.get("speed_rpm", 0.0)) or 0.0),
+                    "load": float(meta.get("load", snap.get("load", 0.0)) or 0.0),
+                    "spark": meta.get("spark"),
+                    "case_id": meta.get("case_id"),
+                }
+            )
+        return entries
+
+    def find_nearest(
+        self,
+        *,
+        speed_rpm: float,
+        load: float,
+        spark: float | None = None,
+        max_distance: float | None = None,
+    ) -> Path | None:
+        cap = self.max_distance if max_distance is None else float(max_distance)
+        best_path: Path | None = None
+        best_d = float("inf")
+        for e in self._entries():
+            path = self.root / str(e["path"])
+            if not path.is_file():
+                continue
+            sp = e.get("spark")
+            try:
+                sp_f = float(sp) if sp is not None else None
+            except (TypeError, ValueError):
+                sp_f = None
+            d = operating_point_distance(
+                speed_a=speed_rpm,
+                load_a=load,
+                speed_b=float(e.get("speed_rpm") or 0.0),
+                load_b=float(e.get("load") or 0.0),
+                spark_a=spark,
+                spark_b=sp_f,
+            )
+            if d < best_d and d <= cap:
+                best_d = d
+                best_path = path
+        return best_path
+
+    def store(
+        self,
+        snap: dict[str, Any],
+        *,
+        speed_rpm: float,
+        load: float,
+        spark: float | None = None,
+        case_id: str | None = None,
+        converged: bool = True,
+    ) -> Path | None:
+        if not converged or not snap:
+            return None
+        import hashlib
+        import time
+
+        tag = case_id or f"{speed_rpm:.0f}_{load:.3f}_{time.time_ns()}"
+        digest = hashlib.sha1(tag.encode("utf-8")).hexdigest()[:12]
+        name = f"hs_{digest}.json"
+        path = self.root / name
+        payload = dict(snap)
+        payload["bank_meta"] = {
+            "speed_rpm": float(speed_rpm),
+            "load": float(load),
+            "spark": float(spark) if spark is not None else None,
+            "case_id": case_id,
+        }
+        try:
+            save_snapshot(path, payload)
+            row = {
+                "path": name,
+                "speed_rpm": float(speed_rpm),
+                "load": float(load),
+                "spark": float(spark) if spark is not None else None,
+                "case_id": case_id,
+            }
+            with self.index_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row) + "\n")
+        except OSError:
+            return None
+        return path
+
+
+def study_hot_start_bank_dir(study_dir: Path) -> Path:
+    return Path(study_dir) / "hot_start_bank"

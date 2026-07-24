@@ -197,6 +197,242 @@ def color_palette(name: str = "deep", *, n_colors: int = 10) -> list[Any]:
     return sns.color_palette(name, n_colors)
 
 
+# ---------------------------------------------------------------------------
+# Discrete (stepped) rainbow contour maps — journal-style filled contours
+# ---------------------------------------------------------------------------
+
+# Dark blue → cyan → green → yellow → orange → dark red (jet-like).
+RAINBOW_JET_COLORS = [
+    "#000083",
+    "#0000ff",
+    "#0080ff",
+    "#00ffff",
+    "#00ff80",
+    "#80ff00",
+    "#ffff00",
+    "#ff8000",
+    "#ff0000",
+    "#800000",
+]
+
+
+def nice_contour_levels(
+    z: np.ndarray | float,
+    *,
+    target_bands: int = 10,
+    zmin: float | None = None,
+    zmax: float | None = None,
+) -> np.ndarray:
+    """Nice round contour boundaries covering the finite range of *z*."""
+    arr = np.asarray(z, dtype=float)
+    finite = arr[np.isfinite(arr)]
+    if zmin is not None and zmax is not None:
+        lo, hi = float(zmin), float(zmax)
+    elif finite.size == 0:
+        return np.asarray([0.0, 1.0], dtype=float)
+    else:
+        lo = float(np.min(finite)) if zmin is None else float(zmin)
+        hi = float(np.max(finite)) if zmax is None else float(zmax)
+    if hi < lo:
+        lo, hi = hi, lo
+    if hi == lo:
+        eps = abs(lo) * 0.05 if lo != 0 else 0.1
+        lo -= eps
+        hi += eps
+    span = hi - lo
+    rough = span / max(int(target_bands), 2)
+    exp = int(np.floor(np.log10(rough))) if rough > 0 else 0
+    mag = 10.0**exp
+    norm = rough / mag
+    if norm <= 1:
+        step = 1 * mag
+    elif norm <= 2:
+        step = 2 * mag
+    elif norm <= 2.5:
+        step = 2.5 * mag
+    elif norm <= 5:
+        step = 5 * mag
+    else:
+        step = 10 * mag
+    start = np.floor(lo / step) * step
+    end = np.ceil(hi / step) * step
+    levels = np.arange(start, end + 0.5 * step, step, dtype=float)
+    if levels.size < 2:
+        levels = np.asarray([start, start + step], dtype=float)
+    return levels
+
+
+def discrete_jet_cmap(n_bands: int):
+    """ListedColormap with *n_bands* uniform jet-style colours (no within-band blend)."""
+    from matplotlib.colors import LinearSegmentedColormap, ListedColormap
+
+    n = max(int(n_bands), 2)
+    base = LinearSegmentedColormap.from_list("rainbow_jet", RAINBOW_JET_COLORS, N=256)
+    colors = base(np.linspace(0.0, 1.0, n))
+    return ListedColormap(colors, name="rainbow_jet_discrete")
+
+
+def discrete_contourf(
+    ax: Any,
+    X: np.ndarray,
+    Y: np.ndarray,
+    Z: np.ndarray,
+    *,
+    cbar_label: str,
+    fig: Any | None = None,
+    target_bands: int = 10,
+    extend: str = "both",
+    linewidths: float = 0.6,
+    label_fontsize: float = 8,
+    levels: np.ndarray | None = None,
+) -> tuple[Any, Any, Any]:
+    """Filled discrete rainbow contour + black isolines + labels + horizontal colour bar.
+
+    Returns ``(filled, lines, colorbar)``.
+    """
+    from matplotlib.colors import BoundaryNorm
+    from matplotlib import ticker
+
+    z = np.ma.masked_invalid(np.asarray(Z, dtype=float))
+    if levels is None:
+        levels = nice_contour_levels(np.ma.filled(z, np.nan), target_bands=target_bands)
+    levels = np.asarray(levels, dtype=float)
+    n_bands = max(int(levels.size) - 1, 2)
+    cmap = discrete_jet_cmap(n_bands)
+    # BoundaryNorm + extend: under/over map to end colours when data falls outside.
+    norm = BoundaryNorm(levels, ncolors=cmap.N, clip=False)
+    ext = extend if extend in ("neither", "both", "min", "max") else "both"
+
+    filled = ax.contourf(
+        X,
+        Y,
+        z,
+        levels=levels,
+        cmap=cmap,
+        norm=norm,
+        extend=ext,
+    )
+    lines = ax.contour(
+        X,
+        Y,
+        z,
+        levels=levels,
+        colors="black",
+        linewidths=linewidths,
+    )
+    # Label a subset of levels when there are many bands.
+    label_levels = levels
+    if levels.size > 12:
+        label_levels = levels[::2]
+    step = float(levels[1] - levels[0]) if levels.size >= 2 else 1.0
+    if step >= 10:
+        fmt = "%.0f"
+    elif step >= 1:
+        fmt = "%.1f"
+    elif step >= 0.1:
+        fmt = "%.2f"
+    else:
+        fmt = ticker.ScalarFormatter(useMathText=False)
+    ax.clabel(lines, levels=label_levels, inline=True, fontsize=label_fontsize, fmt=fmt)
+
+    fig = fig if fig is not None else ax.figure
+    cbar = fig.colorbar(
+        filled,
+        ax=ax,
+        orientation="horizontal",
+        ticks=levels,
+        spacing="uniform",
+        pad=0.12,
+        extend=ext,
+        fraction=0.046,
+    )
+    cbar.set_label(cbar_label)
+    cbar.ax.tick_params(labelsize=9)
+    return filled, lines, cbar
+
+
+def plotly_discrete_contour_kwargs(
+    z: np.ndarray,
+    *,
+    colorbar_title: str,
+    target_bands: int = 10,
+    showlabels: bool = True,
+    colorbar_x: float | None = None,
+    colorbar_len: float = 0.78,
+    orientation: str = "h",
+) -> dict[str, Any]:
+    """Keyword args for ``go.Contour`` matching the discrete jet map style."""
+    levels = nice_contour_levels(z, target_bands=target_bands)
+    n_bands = max(int(levels.size) - 1, 2)
+    # Flat plateaus in the colours scale (Plotly [t, color] stops).
+    colorscale: list[list[Any]] = []
+    idxs = np.linspace(0, len(RAINBOW_JET_COLORS) - 1, n_bands)
+    for i in range(n_bands):
+        t0 = i / n_bands
+        t1 = (i + 1) / n_bands
+        color = RAINBOW_JET_COLORS[int(round(float(idxs[i])))]
+        colorscale.append([t0, color])
+        colorscale.append([min(1.0, t1), color])
+    colorscale[0][0] = 0.0
+    colorscale[-1][0] = 1.0
+
+    start = float(levels[0])
+    end = float(levels[-1])
+    size = float(levels[1] - levels[0]) if levels.size >= 2 else 1.0
+    step = size
+    if step >= 10:
+        labelformat = ".0f"
+    elif step >= 1:
+        labelformat = ".1f"
+    elif step >= 0.1:
+        labelformat = ".2f"
+    else:
+        labelformat = ".3g"
+
+    if orientation == "v":
+        colorbar: dict[str, Any] = {
+            "title": {"text": colorbar_title, "side": "right"},
+            "orientation": "v",
+            "len": colorbar_len,
+            "thickness": 14,
+            "tickmode": "array",
+            "tickvals": levels.tolist(),
+        }
+        if colorbar_x is not None:
+            colorbar["x"] = colorbar_x
+    else:
+        colorbar = {
+            "title": {"text": colorbar_title, "side": "bottom"},
+            "orientation": "h",
+            "x": 0.5 if colorbar_x is None else colorbar_x,
+            "xanchor": "center",
+            "y": -0.18,
+            "yanchor": "top",
+            "len": colorbar_len,
+            "thickness": 16,
+            "tickmode": "array",
+            "tickvals": levels.tolist(),
+        }
+    return {
+        "colorscale": colorscale,
+        "zmin": start,
+        "zmax": end,
+        "autocontour": False,
+        "contours": {
+            "coloring": "fill",
+            "showlines": True,
+            "showlabels": showlabels,
+            "labelfont": {"size": 8, "color": "#111111"},
+            "labelformat": labelformat,
+            "start": start,
+            "end": end,
+            "size": size,
+        },
+        "line": {"width": 0.6, "color": "#111111"},
+        "colorbar": colorbar,
+    }
+
+
 def lineplot(
     *,
     data: pd.DataFrame | None = None,

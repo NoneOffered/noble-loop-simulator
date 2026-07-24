@@ -8,7 +8,7 @@ import {
   type SimState,
   type TreeNode,
 } from '../api/client';
-import { DEFAULT_SWEEP_FORM, type SweepFormState } from './sweepForm';
+import { DEFAULT_SWEEP_FORM, migrateO2Load, type SweepFormState } from './sweepForm';
 
 export type { SweepFormState } from './sweepForm';
 export { DEFAULT_SWEEP_FORM } from './sweepForm';
@@ -85,7 +85,8 @@ interface AppState {
   cancelSimulation: () => Promise<void>;
   runMapPoint: (opts: {
     speed_rpm: number;
-    mdot_o2_g_s: number;
+    m_o2_g_cycle?: number;
+    mdot_o2_g_s?: number;
     out_dir?: string;
   }) => Promise<void>;
   pollJob: () => Promise<void>;
@@ -199,6 +200,12 @@ export const useAppStore = create<AppState>()(
           const prev = get().nWorkers;
           const nextWorkers =
             prev <= 8 ? Math.min(maxWorkers, Math.max(localWorkers, prev)) : Math.min(prev, maxWorkers);
+          const preferredExecutor = get().executor;
+          const latest = status.latest;
+          const adoptRunning =
+            Boolean(status.any_running) &&
+            latest &&
+            (latest.state === 'running' || latest.state === 'queued');
           set({
             project: proj.project,
             path: proj.path,
@@ -209,7 +216,30 @@ export const useAppStore = create<AppState>()(
             maxWorkers,
             nWorkers: nextWorkers,
             loading: false,
+            ...(adoptRunning
+              ? {
+                  activeJobId: latest.id,
+                  job: latest,
+                  messages: latest.logs ?? [],
+                  diagnosticsCollapsed: false,
+                }
+              : {}),
           });
+          if (adoptRunning && get().diagnosticsHeightPx < 160) {
+            get().setDiagnosticsHeight(200);
+          }
+          // Re-assert UI preference if API restarted back to local default.
+          if (
+            preferredExecutor === 'hamilton' &&
+            exec.executor === 'local' &&
+            typeof get().setExecutor === 'function'
+          ) {
+            try {
+              await get().setExecutor('hamilton');
+            } catch {
+              /* VPN / API may refuse; keep showing server value */
+            }
+          }
           get().seedSweepFormFromProject();
           await get().setSelection(get().selectionId);
           await get().refreshSummary();
@@ -319,8 +349,11 @@ export const useAppStore = create<AppState>()(
         const comb = proj.config?.combustion_placeholder as
           | { spark_timing_deg_aTDC?: number }
           | undefined;
-        const o2 = Number(caseObj?.mdot_o2_g_s ?? get().sweepForm.mdotO2);
+        const o2Raw = Number(
+          caseObj?.m_o2_g_cycle ?? caseObj?.mdot_o2_g_s ?? get().sweepForm.mdotO2,
+        );
         const speed = Number(caseObj?.speed_rpm ?? eng?.speed_rpm ?? get().sweepForm.speedRpm);
+        const o2 = o2Raw > 5 ? (o2Raw * 120) / Math.max(speed, 1e-9) : o2Raw;
         const P_Pa = Number(thermo?.intake_pressure_Pa);
         const patch: Partial<import('./sweepForm').SweepFormState> = {
           speedRpm: speed,
@@ -379,7 +412,9 @@ export const useAppStore = create<AppState>()(
         const job = await api.runSingle({
           mode,
           speed_rpm: caseObj?.speed_rpm ?? eng?.speed_rpm,
-          mdot_o2_g_s: caseObj?.mdot_o2_g_s,
+          m_o2_g_cycle: caseObj?.m_o2_g_cycle ?? undefined,
+          mdot_o2_g_s:
+            caseObj?.m_o2_g_cycle == null ? caseObj?.mdot_o2_g_s ?? undefined : undefined,
           out_dir: 'results/ui_run',
         });
         set({
@@ -406,13 +441,16 @@ export const useAppStore = create<AppState>()(
       runMapPoint: async (opts) => {
         if (get().simState === 'Running') return;
         const rpm = opts.speed_rpm;
-        const o2 = opts.mdot_o2_g_s;
-        const tag = `map_${Math.round(rpm)}_${String(o2).replace('.', 'p')}`;
+        const o2Cycle = opts.m_o2_g_cycle;
+        const o2Rate = opts.mdot_o2_g_s;
+        const loadTag = o2Cycle ?? o2Rate ?? 0;
+        const tag = `map_${Math.round(rpm)}_${String(loadTag).replace('.', 'p')}`;
         const out_dir = opts.out_dir ?? `results/sweeps/map_points/${tag}`;
         const job = await api.runSingle({
           mode: 'fired',
           speed_rpm: rpm,
-          mdot_o2_g_s: o2,
+          m_o2_g_cycle: o2Cycle,
+          mdot_o2_g_s: o2Cycle == null ? o2Rate : undefined,
           out_dir,
         });
         set({
@@ -424,11 +462,21 @@ export const useAppStore = create<AppState>()(
       },
 
       pollJob: async () => {
-        const id = get().activeJobId;
+        let id = get().activeJobId;
         if (!id) {
           const status = await api.status();
-          set({ simState: status.state });
-          return;
+          const latest = status.latest;
+          if (
+            status.any_running &&
+            latest &&
+            (latest.state === 'running' || latest.state === 'queued')
+          ) {
+            get().adoptJob(latest);
+            id = latest.id;
+          } else {
+            set({ simState: status.state });
+            return;
+          }
         }
         const job = await api.getJob(id);
         set({ job, messages: job.logs });
@@ -567,6 +615,18 @@ export const useAppStore = create<AppState>()(
         delete (sf as { sweepPanels?: unknown }).sweepPanels;
         delete (sf as { maxCycles?: unknown }).maxCycles;
         delete (sf as { caStep?: unknown }).caStep;
+        // Migrate O₂ load from absolute g/s → g/cycle; rename legacy axis id.
+        if (sf.seriesAxis === ('mdot_o2_g_s' as SweepFormState['seriesAxis'])) {
+          sf.seriesAxis = 'm_o2_g_cycle';
+          sf.seriesMin = DEFAULT_SWEEP_FORM.seriesMin;
+          sf.seriesMax = DEFAULT_SWEEP_FORM.seriesMax;
+        }
+        if (sf.xAxis === ('mdot_o2_g_s' as SweepFormState['xAxis'])) {
+          sf.xAxis = 'm_o2_g_cycle';
+          sf.xMin = DEFAULT_SWEEP_FORM.seriesMin;
+          sf.xMax = DEFAULT_SWEEP_FORM.seriesMax;
+        }
+        sf.mdotO2 = migrateO2Load(sf.mdotO2, sf.speedRpm);
         return {
           ...current,
           ...p,

@@ -10,6 +10,36 @@ With **Durham Access VPN** connected (skips MFA):
 2. In the toolbar, click **Local** so it toggles to **Hamilton**.
 3. **Run Simulation** / sweeps / **optimisation sampling & confirmation** submit to Slurm, poll, and pull `results/` back automatically.
 
+### Multi-day optimisation (split-tunnel VPN)
+
+Optimisation arrays keep running on Slurm even when the laptop loses Hamilton.
+
+**Expected every ~12h:** Durham Access VPN forces re-login → the UI **disconnects** from Hamilton (by design). Slurm is unaffected.
+
+Recovery:
+
+1. Re-login to Access VPN.
+2. Click **Reattach Hamilton job** (Sampling step) — resumes polling / live-merge / fetch.
+3. If the API itself restarted, Reattach still works from `active_array.json`.
+
+Other details:
+
+- SSH keepalives (30s) + short retries for brief blips, then a clean **detach** (job warning, not failure).
+- Default Slurm walls: **3 days** sampling (``shared`` MaxTime), **2 days** map/confirm/robustness (`NPL_HAMILTON_OPT_TIME_LIMIT` to override; must be ≤3d on ``shared``).
+- If a Slurm wall expires mid-array, completed shards are kept; **Submit simulations** again for pending cases.
+
+### Phone progress (ntfy)
+
+In the simulator toolbar click **Phone** / **Phone on** for a guided setup (generate topic, app links, save, test, enable/pause).
+
+Or create `%USERPROFILE%\npl-ntfy.txt` manually:
+
+```
+https://ntfy.sh/YOUR-SECRET-TOPIC
+```
+
+Optional second line: Bearer token. Hamilton jobs embed the topic in remote `job.json` and push start / 10–100% milestones / detach / failures even while the UI is offline.
+
 Optimisation with **HPC=hamilton** (synthetic/mock off):
 
 | Step | Where it runs |

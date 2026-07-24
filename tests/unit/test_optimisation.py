@@ -92,10 +92,42 @@ def test_classify_hpc_vs_constraint() -> None:
     status, *_ = classify_result(outputs={"converged": False})
     assert status == FeasibilityClass.NON_CONVERGENCE
     status, reason, _, _, _ = classify_result(
+        outputs={
+            "converged": False,
+            "kpi_converged": True,
+            "P_peak_bar": 50.0,
+            "I_max": 0.2,
+            "dP_dtheta_max_bar_per_deg": 1.0,
+        },
+        constraints=default_constraints(),
+    )
+    assert status == FeasibilityClass.FEASIBLE
+    assert "KPI" in reason
+    status, reason, _, _, _ = classify_result(
         outputs={"converged": True, "P_peak_bar": 200.0, "I_max": 0.2, "dP_dtheta_max_bar_per_deg": 1.0},
         constraints=default_constraints(),
     )
     assert status == FeasibilityClass.CONSTRAINT_VIOLATION
+
+
+@pytest.mark.unit
+def test_kpi_stability_helper() -> None:
+    from noble_loop.convergence import kpi_stability
+
+    hist = [
+        {"P_im_mean_bar": 1.0 + 0.2 * (i % 2), "P_em_mean_bar": 1.2, "eta_brake_cycle": 0.3}
+        for i in range(10)
+    ]
+    assert kpi_stability(hist, tol=0.01, window=5)["converged"] is False
+    hist_ok = [
+        {
+            "P_im_mean_bar": 1.0 + 1e-4 * i,
+            "P_em_mean_bar": 1.2 + 1e-4 * i,
+            "eta_brake_cycle": 0.30 + 1e-5 * i,
+        }
+        for i in range(10)
+    ]
+    assert kpi_stability(hist_ok, tol=0.01, window=5)["converged"] is True
 
 
 @pytest.mark.unit
@@ -150,6 +182,7 @@ def test_mock_end_to_end_optimisation(tmp_path: Path) -> None:
         speed_rpm_min=2000,
         speed_rpm_max=2000,
         speed_rpm_n=1,
+        load_metric="mdot_o2_g_s",
         load_min=8.0,
         load_max=8.0,
         load_n=1,
@@ -195,6 +228,7 @@ def test_parallel_mock_sampling(tmp_path: Path) -> None:
         speed_rpm_min=2000,
         speed_rpm_max=2000,
         speed_rpm_n=1,
+        load_metric="mdot_o2_g_s",
         load_min=8.0,
         load_max=8.0,
         load_n=1,
@@ -218,6 +252,7 @@ def test_constraint_edit_reclassifies_cached_samples(tmp_path: Path) -> None:
         speed_rpm_min=2000,
         speed_rpm_max=2000,
         speed_rpm_n=1,
+        load_metric="mdot_o2_g_s",
         load_min=8.0,
         load_max=8.0,
         load_n=1,
@@ -259,6 +294,7 @@ def test_nonrectangular_envelope() -> None:
         speed_rpm_min=1000,
         speed_rpm_max=3000,
         speed_rpm_n=3,
+        load_metric="mdot_o2_g_s",
         load_min=2,
         load_max=13,
         load_n=5,

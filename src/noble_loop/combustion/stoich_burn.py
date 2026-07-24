@@ -8,9 +8,16 @@ from __future__ import annotations
 
 
 # Per kg of fuel burned: O2 consumed and products formed [kg]
+# Mass ratios from molecular weights so Σ reactants = Σ products.
+_MW_H2 = 2.016
+_MW_O2 = 31.9988
+_H2_O2 = _MW_O2 / (2.0 * _MW_H2)  # 2 H2 + O2 → 2 H2O  ⇒  m_O2 / m_H2
+# Enforce exact mass closure (avoids MW-table roundoff inventing/destroying mass).
+_H2_H2O = 1.0 + _H2_O2
+
 _STOICH: dict[str, dict[str, float | dict[str, float]]] = {
-    # 2 H2 + O2 → 2 H2O  →  1 kg H2 + 8 kg O2 → 9 kg H2O
-    "H2": {"O2": 8.0, "products": {"H2O": 9.0}},
+    # Exact MW closure: 1 kg H2 + 7.936… kg O2 → 8.936… kg H2O
+    "H2": {"O2": _H2_O2, "products": {"H2O": _H2_H2O}},
     # CH4 + 2 O2 → CO2 + 2 H2O  →  1 + 4 → 2.75 + 2.25
     "CH4": {"O2": 4.0, "products": {"CO2": 2.75, "H2O": 2.25}},
 }

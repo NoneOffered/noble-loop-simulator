@@ -14,7 +14,11 @@ from noble_loop.optimisation.schema import (
     OptimisationStudy,
     SamplingMethod,
 )
-from noble_loop.optimisation.variables import enabled_variables
+from noble_loop.optimisation.variables import (
+    apply_fixed_valve_durations,
+    effective_free_bounds,
+    free_decision_variables,
+)
 
 
 def speed_load_grid(axes: MapAxes) -> list[tuple[float, float]]:
@@ -52,13 +56,13 @@ def operating_points(study: OptimisationStudy) -> list[tuple[float, float]]:
     if study.operating_mode == OperatingMode.SINGLE_POINT:
         if study.selected_points:
             p = study.selected_points[0]
-            return [(float(p["speed_rpm"]), float(p.get("load_value", p.get("mdot_o2_g_s", 0))))]
+            return [(float(p["speed_rpm"]), float(p.get("load_value", p.get("m_o2_g_cycle", p.get("mdot_o2_g_s", 0)))))]
         mid_n = 0.5 * (study.map_axes.speed_rpm_min + study.map_axes.speed_rpm_max)
         mid_l = 0.5 * (study.map_axes.load_min + study.map_axes.load_max)
         return [(mid_n, mid_l)]
     if study.operating_mode == OperatingMode.SELECTED_POINTS:
         return [
-            (float(p["speed_rpm"]), float(p.get("load_value", p.get("mdot_o2_g_s", 0))))
+            (float(p["speed_rpm"]), float(p.get("load_value", p.get("m_o2_g_cycle", p.get("mdot_o2_g_s", 0)))))
             for p in study.selected_points
         ]
     return speed_load_grid(study.map_axes)
@@ -71,13 +75,18 @@ def sample_decision_space(
     method: SamplingMethod,
     seed: int = 42,
 ) -> list[dict[str, float]]:
-    """Sample only enabled continuous variables within [lower, upper]."""
-    enabled = enabled_variables(variables)
+    """Sample only free continuous variables within [lower, upper].
+
+    Valve close events (IVC/EVC) are not sampled independently when the matching
+    open event is enabled — they are filled at fixed baseline duration.
+    """
+    enabled = free_decision_variables(variables)
     if not enabled:
         return [{} for _ in range(max(1, n_samples))]
     dim = len(enabled)
-    lows = np.array([float(v.lower if v.lower is not None else 0.0) for v in enabled])
-    ups = np.array([float(v.upper if v.upper is not None else 1.0) for v in enabled])
+    bounds = [effective_free_bounds(v, variables) for v in enabled]
+    lows = np.array([b[0] for b in bounds])
+    ups = np.array([b[1] for b in bounds])
     n = max(1, int(n_samples))
 
     if method == SamplingMethod.FULL_FACTORIAL:
@@ -106,7 +115,7 @@ def sample_decision_space(
     rows: list[dict[str, float]] = []
     for row in unit:
         d = {enabled[i].key: float(row[i]) for i in range(dim)}
-        rows.append(d)
+        rows.append(apply_fixed_valve_durations(d, variables))
     return rows
 
 
@@ -123,19 +132,26 @@ def adaptive_infill(
     ``uncertainty_scores`` align with ``existing`` when provided (higher ⇒ more
     samples nearby). Falls back to space-filling LHS away from existing points.
     """
-    enabled = enabled_variables(variables)
+    enabled = free_decision_variables(variables)
     if not enabled or n_new <= 0:
         return []
     dim = len(enabled)
-    lows = np.array([float(v.lower if v.lower is not None else 0.0) for v in enabled])
-    ups = np.array([float(v.upper if v.upper is not None else 1.0) for v in enabled])
+    bounds = [effective_free_bounds(v, variables) for v in enabled]
+    lows = np.array([b[0] for b in bounds])
+    ups = np.array([b[1] for b in bounds])
     rng = np.random.default_rng(seed)
     # Candidate pool
     eng = qmc.LatinHypercube(d=dim, seed=seed + 17)
     cand = qmc.scale(eng.random(n=max(n_new * 20, 40)), lows, ups)
     if not existing:
         idx = rng.choice(len(cand), size=min(n_new, len(cand)), replace=False)
-        return [{enabled[i].key: float(cand[j, i]) for i in range(dim)} for j in idx]
+        return [
+            apply_fixed_valve_durations(
+                {enabled[i].key: float(cand[j, i]) for i in range(dim)},
+                variables,
+            )
+            for j in idx
+        ]
 
     exist = np.asarray(
         [[float(e.get(v.key, 0.5 * (lows[i] + ups[i]))) for i, v in enumerate(enabled)] for e in existing],
@@ -164,7 +180,13 @@ def adaptive_infill(
         rank[chosen] = -np.inf
         j = int(np.argmax(rank))
         chosen.append(j)
-    return [{enabled[i].key: float(cand[j, i]) for i in range(dim)} for j in chosen]
+    return [
+        apply_fixed_valve_durations(
+            {enabled[i].key: float(cand[j, i]) for i in range(dim)},
+            variables,
+        )
+        for j in chosen
+    ]
 
 
 def build_sample_plan(study: OptimisationStudy) -> list[dict[str, Any]]:

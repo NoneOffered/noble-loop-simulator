@@ -103,7 +103,10 @@ export function SingleCaseTab() {
   const caseObj = project?.cases.find((c) => c.id === project.active_case_id);
   const eng = project?.config?.engine as { speed_rpm?: number } | undefined;
   const speed = Number(caseObj?.speed_rpm ?? form.speedRpm ?? eng?.speed_rpm ?? 2000);
-  const o2 = Number(caseObj?.mdot_o2_g_s ?? form.mdotO2 ?? 13);
+  const o2Raw = Number(
+    caseObj?.m_o2_g_cycle ?? caseObj?.mdot_o2_g_s ?? form.mdotO2 ?? 0.78,
+  );
+  const o2 = o2Raw > 5 ? (o2Raw * 120) / Math.max(speed, 1e-9) : o2Raw;
   const mode = form.singleMode;
   const busy = simState === 'Running';
 
@@ -118,7 +121,7 @@ export function SingleCaseTab() {
       const job = await api.runSingle({
         mode,
         speed_rpm: speed,
-        mdot_o2_g_s: o2,
+        m_o2_g_cycle: o2,
       });
       useAppStore.setState({
         activeJobId: job.id,
@@ -200,16 +203,16 @@ export function SingleCaseTab() {
         />
         <NumberInput
           id="single-o2"
-          label="O₂ rate [g/s]"
+          label="O₂ dose [g/cycle]"
           value={o2}
-          step={0.5}
-          min={0.1}
+          step={0.05}
+          min={0.05}
           size="sm"
           disableWheel
           onChange={(_e, { value }) => {
             if (value !== '' && value != null) {
               const v = Number(value);
-              void patchCaseField('mdot_o2_g_s', v);
+              void patchCaseField('m_o2_g_cycle', v);
               patchSweepForm({ mdotO2: v });
             }
           }}
@@ -651,11 +654,8 @@ export function DurationMapTab() {
                 y: map.X_H2O_wet,
                 z: map.flame_speed_m_per_s,
                 type: 'contour',
-                colorscale: 'Viridis',
                 colorbar: { title: { text: 'S_L [m/s]' } },
-                contours: { showlines: true },
                 name: 'S_L',
-                line: { width: 0.4, color: 'rgba(0,0,0,0.25)' },
               },
               'S_L [m/s]',
             ),
@@ -680,7 +680,7 @@ export function DurationMapTab() {
               title: axisTitle('Wet mole fraction X_H₂O [–]') as never,
             },
             showlegend: true,
-            margin: { t: 56, r: 88, b: 72, l: 80 },
+            margin: { t: 56, r: 48, b: 120, l: 80 },
           }}
           height={FIG_HEIGHT_MAP}
         />
@@ -695,11 +695,8 @@ export function DurationMapTab() {
                 y: map.X_H2O_wet,
                 z: map.burn_duration_deg,
                 type: 'contour',
-                colorscale: 'Magma',
                 colorbar: { title: { text: 'Δθ_b [degCA]' } },
-                contours: { showlines: true },
                 name: 'Δθ_b',
-                line: { width: 0.4, color: 'rgba(0,0,0,0.25)' },
               },
               'Δθ_b [degCA]',
             ),
@@ -714,7 +711,7 @@ export function DurationMapTab() {
               title: axisTitle('Wet mole fraction X_H₂O [–]') as never,
             },
             showlegend: false,
-            margin: { t: 48, r: 88, b: 72, l: 80 },
+            margin: { t: 48, r: 48, b: 120, l: 80 },
           }}
           height={FIG_HEIGHT_MAP}
         />
@@ -748,13 +745,15 @@ export function SweepPointDetailTab() {
 
   const row = detail.row;
   const speed = Number(row?.speed_rpm ?? 0);
-  const o2 = Number(row?.mdot_o2_g_s ?? 0);
+  const o2 = Number(row?.m_o2_g_cycle ?? row?.mdot_o2_g_s ?? 0);
   const spark = row?.spark_timing_deg_aTDC != null ? Number(row.spark_timing_deg_aTDC) : null;
+  const o2Unit =
+    row?.m_o2_g_cycle != null || (row?.mdot_o2_g_s == null && o2 <= 5) ? 'g/cycle' : 'g/s';
 
   return (
     <div style={{ display: 'grid', gap: '0.75rem' }}>
       <h2 style={{ marginTop: 0, fontSize: '1.1rem' }}>
-        Sweep point detail — {speed} rpm, {o2.toFixed(1)} g/s O₂
+        Sweep point detail — {speed} rpm, {o2.toFixed(o2Unit === 'g/cycle' ? 2 : 1)} {o2Unit} O₂
         {spark != null ? `, spark ${spark.toFixed(1)}° aTDC` : ''}
       </h2>
       <CyclePlotsPanel

@@ -77,14 +77,18 @@ _SECTIONS: dict[str, list[SectionDef]] = {
                     step=100,
                 ),
                 FieldDef(
-                    key="mdot_o2_g_s",
-                    label="O₂ injection rate",
-                    path="case.mdot_o2_g_s",
-                    unit="g/s",
-                    description="Absolute O₂ injector mass flow. H₂ = O₂/8 (stoich).",
-                    min=0.1,
-                    max=50,
-                    step=0.5,
+                    key="m_o2_g_cycle",
+                    label="O₂ dose",
+                    path="case.m_o2_g_cycle",
+                    unit="g/cycle",
+                    description=(
+                        "O₂ mass injected per engine cycle. "
+                        "H₂ = O₂/8 (stoich). ṁ = m × N / 120. "
+                        "Full load = 0.78 g/cycle (≡ 13 g/s at 2000 rpm)."
+                    ),
+                    min=0.05,
+                    max=2.0,
+                    step=0.05,
                 ),
                 FieldDef(
                     key="intake_pressure_Pa",
@@ -1040,6 +1044,11 @@ def validate_model(body: ValidateRequest) -> dict[str, Any]:
         errors.append({"path": "config", "message": str(exc)})
     # Operating sanity
     case = next((c for c in proj.cases if c.id == proj.active_case_id), None)
-    if case is not None and case.mdot_o2_g_s is not None and case.mdot_o2_g_s <= 0:
-        errors.append({"path": "case.mdot_o2_g_s", "message": "O₂ rate must be > 0"})
+    if case is not None:
+        dose = case.m_o2_g_cycle
+        rate = case.mdot_o2_g_s
+        if dose is not None and dose <= 0:
+            errors.append({"path": "case.m_o2_g_cycle", "message": "O₂ dose must be > 0"})
+        if dose is None and rate is not None and rate <= 0:
+            errors.append({"path": "case.mdot_o2_g_s", "message": "O₂ rate must be > 0"})
     return {"valid": len(errors) == 0, "errors": errors}

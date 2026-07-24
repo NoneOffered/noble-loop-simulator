@@ -196,9 +196,10 @@ class ControlVolume:
         total_m = sum(max(0.0, m) for m in new_species.values())
         if total_m <= 0.0:
             raise ValueError(f"{self.name}: species mass sum non-positive")
-        # Renormalise species to match total mass (numerical drift)
-        scale = self.mass_kg / total_m
-        self.Y = {sp: max(0.0, m) * scale / self.mass_kg for sp, m in new_species.items()}
+        # Species masses are conserved; total mass follows Σ m_i (do not rescale
+        # species onto an inconsistent mass slot — that steals/creates ballast).
+        self.mass_kg = total_m
+        self.Y = {sp: max(0.0, m) / self.mass_kg for sp, m in new_species.items()}
 
         self.mass_in_kg += mdot_in * dt
         self.mass_out_kg += mdot_out * dt

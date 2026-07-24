@@ -405,8 +405,8 @@ class CondenserConfig(BaseModel):
     # Scale CD→EM reverse flow (1 = fully bidirectional, 0 = check valve).
     em_to_condenser_reverse_factor: Annotated[float, Field(ge=0, le=1.0)] = 1.0
     water_species: str = "H2O"
-    # Perfect-dryer inventory drain timescale
-    time_constant_s: Annotated[float, Field(gt=0)] = 0.05
+    # Perfect-dryer inventory drain timescale (larger → damps EM–CD chatter).
+    time_constant_s: Annotated[float, Field(gt=0)] = 0.5
     efficiency: Annotated[float, Field(ge=0, le=1.0)] = 1.0
 
 

@@ -15,6 +15,7 @@ from noble_loop.api.executor import (
     get_executor,
     hamilton_defaults_for_kind,
     hamilton_mem_for_cpus,
+    persisted_executor,
     set_executor,
 )
 from noble_loop.api.jobs import run_single_point_job, run_sweep_job
@@ -26,7 +27,8 @@ router = APIRouter()
 class RunSingleRequest(BaseModel):
     mode: Literal["motored", "fired"] = "fired"
     speed_rpm: float | None = None
-    mdot_o2_g_s: float | None = None
+    m_o2_g_cycle: float | None = None
+    mdot_o2_g_s: float | None = None  # legacy absolute [g/s]
     max_cycles: int | None = None
     ca_step_deg: float | None = None
     out_dir: str = "results/ui_run"
@@ -43,8 +45,10 @@ class RunSweepRequest(BaseModel):
     ]
     mode: Literal["motored", "fired"] = "fired"
     speeds_rpm: list[float] | None = None
-    mdot_o2_g_s: float | None = None
-    mdot_o2_g_s_list: list[float] | None = None
+    m_o2_g_cycle: float | None = None
+    mdot_o2_g_s: float | None = None  # legacy absolute [g/s]
+    m_o2_g_cycle_list: list[float] | None = None
+    mdot_o2_g_s_list: list[float] | None = None  # legacy absolute [g/s] grid
     spark_timings_deg_aTDC: list[float] | None = None
     compression_ratios: list[float] | None = None
     speed_rpm: float | None = None
@@ -82,7 +86,8 @@ def get_job_executor() -> dict[str, Any]:
     local = local_cpu_capacity(reserve=1)
     return {
         "executor": get_executor(),
-        "env_default": os.environ.get("NPL_EXECUTOR", "local"),
+        "env_default": os.environ.get("NPL_EXECUTOR") or None,
+        "persisted": persisted_executor(),
         "max_workers": MAX_SWEEP_WORKERS,
         "local_cpus": os.cpu_count() or 1,
         "local_workers": local,
@@ -154,18 +159,23 @@ def run_single(body: RunSingleRequest, request: Request) -> dict[str, Any]:
     jobs = request.app.state.jobs
     if jobs.any_running():
         raise HTTPException(409, "A simulation is already running")
+    from ui.sweep_runner import STANDARD_O2_G_CYCLE
+
     proj = _get_project()
     case = next((c for c in proj.cases if c.id == proj.active_case_id), None)
     speed = body.speed_rpm
-    o2 = body.mdot_o2_g_s
+    o2_cycle = body.m_o2_g_cycle
+    o2_gs = body.mdot_o2_g_s
     if speed is None and case is not None:
         speed = case.speed_rpm
-    if o2 is None and case is not None:
-        o2 = case.mdot_o2_g_s
+    if o2_cycle is None and case is not None:
+        o2_cycle = case.m_o2_g_cycle
+    if o2_gs is None and case is not None and o2_cycle is None:
+        o2_gs = case.mdot_o2_g_s
     if speed is None:
         speed = float(proj.config.engine.speed_rpm)
-    if o2 is None:
-        o2 = 13.0
+    if o2_cycle is None and o2_gs is None:
+        o2_cycle = float(STANDARD_O2_G_CYCLE)
     max_cycles = body.max_cycles
     ca_step = body.ca_step_deg
     if max_cycles is None:
@@ -180,6 +190,11 @@ def run_single(body: RunSingleRequest, request: Request) -> dict[str, Any]:
 
     cfg = proj.config
     executor = get_executor()
+    load_payload: dict[str, float] = (
+        {"m_o2_g_cycle": float(o2_cycle)}
+        if o2_cycle is not None
+        else {"mdot_o2_g_s": float(o2_gs)}  # type: ignore[arg-type]
+    )
 
     def work(job):
         if executor == "hamilton":
@@ -191,7 +206,7 @@ def run_single(body: RunSingleRequest, request: Request) -> dict[str, Any]:
                 "config": cfg.model_dump(mode="json"),
                 "mode": body.mode,
                 "speed_rpm": float(speed),
-                "mdot_o2_g_s": float(o2),
+                **load_payload,
                 "max_cycles": max_cycles,
                 "ca_step_deg": ca_step,
                 "out_dir": "results/ui_run",
@@ -209,10 +224,10 @@ def run_single(body: RunSingleRequest, request: Request) -> dict[str, Any]:
                 cfg=cfg,
                 mode=body.mode,
                 speed_rpm=float(speed),
-                mdot_o2_g_s=float(o2),
                 out_dir=out_dir,
                 max_cycles=max_cycles,
                 ca_step_deg=ca_step,
+                **load_payload,
             )
         proj.last_results_dir = str(out_dir)
         _session["dirty"] = True
@@ -256,9 +271,16 @@ def run_sweep_endpoint(body: RunSweepRequest, request: Request) -> dict[str, Any
     if body.kind == "full_load" and not body.speeds_rpm:
         raise HTTPException(400, "full_load requires speeds_rpm")
     if body.kind == "speed_load_map" and (
-        not body.speeds_rpm or not body.mdot_o2_g_s_list
+        not body.speeds_rpm
+        or not (body.m_o2_g_cycle_list or body.mdot_o2_g_s_list)
     ):
-        raise HTTPException(400, "speed_load_map requires speeds_rpm and mdot_o2_g_s_list")
+        raise HTTPException(
+            400,
+            "speed_load_map requires speeds_rpm and m_o2_g_cycle_list "
+            "(or legacy mdot_o2_g_s_list)",
+        )
+
+    from ui.sweep_runner import STANDARD_O2_G_CYCLE
 
     payload = body.model_dump()
     if body.system_pressure_Pa is None:
@@ -267,8 +289,8 @@ def run_sweep_endpoint(body: RunSweepRequest, request: Request) -> dict[str, Any
         payload["intake_temperature_K"] = float(proj.config.thermo.intake_temperature_K)
     if body.speed_rpm is None:
         payload["speed_rpm"] = float(proj.config.engine.speed_rpm)
-    if body.mdot_o2_g_s is None:
-        payload["mdot_o2_g_s"] = 13.0
+    if body.m_o2_g_cycle is None and body.mdot_o2_g_s is None:
+        payload["m_o2_g_cycle"] = float(STANDARD_O2_G_CYCLE)
     if body.max_cycles is None:
         payload["max_cycles"] = int(proj.config.numerics.max_cycles)
     if body.ca_step_deg is None:
@@ -280,8 +302,11 @@ def run_sweep_endpoint(body: RunSweepRequest, request: Request) -> dict[str, Any
     n_points = None
     if body.kind == "full_load" and body.speeds_rpm:
         n_points = len(body.speeds_rpm)
-    elif body.kind == "speed_load_map" and body.speeds_rpm and body.mdot_o2_g_s_list:
-        n_points = len(body.speeds_rpm) * len(body.mdot_o2_g_s_list)
+    elif body.kind == "speed_load_map" and body.speeds_rpm and (
+        body.m_o2_g_cycle_list or body.mdot_o2_g_s_list
+    ):
+        loads = body.m_o2_g_cycle_list or body.mdot_o2_g_s_list or []
+        n_points = len(body.speeds_rpm) * len(loads)
     elif body.kind == "spark_timing" and body.spark_timings_deg_aTDC:
         n_points = len(body.spark_timings_deg_aTDC)
     elif body.kind == "valve_timing" and body.values_deg:

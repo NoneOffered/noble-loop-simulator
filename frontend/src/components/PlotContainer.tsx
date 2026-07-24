@@ -17,6 +17,8 @@ interface Props {
   styleTraces?: boolean;
   /** When false, do not force non-empty x/y axis titles (e.g. Sankey). Default true. */
   requireAxisTitles?: boolean;
+  /** Plotly resize handler — disable for dense map grids to cut listener churn. */
+  useResizeHandler?: boolean;
 }
 
 export function PlotContainer({
@@ -27,6 +29,7 @@ export function PlotContainer({
   height = FIG_HEIGHT_SINGLE,
   styleTraces = true,
   requireAxisTitles = true,
+  useResizeHandler = true,
 }: Props) {
   const hasAnnotations = Boolean(layout?.annotations?.length);
   const merged = publicationLayout(
@@ -75,7 +78,7 @@ export function PlotContainer({
         layout={merged}
         config={PLOTLY_CONFIG}
         style={{ width: '100%', height }}
-        useResizeHandler
+        useResizeHandler={useResizeHandler}
       />
     </div>
   );

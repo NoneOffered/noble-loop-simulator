@@ -33,6 +33,10 @@ def run_quality_checks(study: OptimisationStudy) -> dict[str, Any]:
     feasible = [s for s in samples if s.status == FeasibilityClass.FEASIBLE]
     nonconv = [s for s in samples if s.status == FeasibilityClass.NON_CONVERGENCE]
     hpc = [s for s in samples if s.status == FeasibilityClass.HPC_FAILURE]
+    include_nc = bool(getattr(study, "include_nonconverged_in_fit", False))
+    usable = list(feasible)
+    if include_nc:
+        usable.extend(nonconv)
     missing = 0
     nan_count = 0
     for s in samples:
@@ -52,15 +56,36 @@ def run_quality_checks(study: OptimisationStudy) -> dict[str, Any]:
         issues.append({"code": "missing_outputs", "message": f"{missing} cases lack outputs"})
     if nan_count:
         issues.append({"code": "nan_inf", "message": f"{nan_count} non-finite output values"})
-    if len(feasible) < max(5, n // 5):
+    if len(usable) < max(5, n // 5):
         issues.append(
             {
                 "code": "insufficient_feasible",
-                "message": f"only {len(feasible)}/{n} feasible — additional sampling recommended",
+                "message": (
+                    f"only {len(usable)}/{n} usable for fit "
+                    f"(feasible={len(feasible)}"
+                    + (f", nonconverged_included={len(nonconv)}" if include_nc else "")
+                    + ") — additional sampling recommended"
+                ),
             }
         )
     if nonconv:
-        issues.append({"code": "non_converged", "message": f"{len(nonconv)} non-converged (excluded from fit)"})
+        if include_nc:
+            issues.append(
+                {
+                    "code": "non_converged_included",
+                    "message": (
+                        f"{len(nonconv)} non-converged included in fit "
+                        "(include_nonconverged_in_fit=True)"
+                    ),
+                }
+            )
+        else:
+            issues.append(
+                {
+                    "code": "non_converged",
+                    "message": f"{len(nonconv)} non-converged (excluded from fit)",
+                }
+            )
     if hpc:
         issues.append({"code": "hpc_failures", "message": f"{len(hpc)} HPC failures (not physical infeasibility)"})
 
@@ -69,6 +94,8 @@ def run_quality_checks(study: OptimisationStudy) -> dict[str, Any]:
         "ok": ok,
         "n": n,
         "n_feasible": len(feasible),
+        "n_usable_for_fit": len(usable),
+        "include_nonconverged_in_fit": include_nc,
         "issues": issues,
         "additional_sampling_recommended": any(
             i["code"] == "insufficient_feasible" for i in issues

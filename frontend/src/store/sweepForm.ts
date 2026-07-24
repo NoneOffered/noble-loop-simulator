@@ -45,7 +45,15 @@ function gridDefaults(id: SweepAxisId) {
 }
 
 const x0 = gridDefaults('compression_ratio');
-const s0 = gridDefaults('mdot_o2_g_s');
+const s0 = gridDefaults('m_o2_g_cycle');
+
+/** Migrate persisted O₂ load: values > 5 were the old absolute g/s scale. */
+export function migrateO2Load(value: number, speedRpm = 2000): number {
+  const v = Number(value);
+  if (!Number.isFinite(v)) return 0.78;
+  if (v > 5) return (v * 120) / Math.max(speedRpm, 1e-9);
+  return v;
+}
 
 export const DEFAULT_SWEEP_FORM: SweepFormState = {
   xAxis: 'compression_ratio',
@@ -53,13 +61,13 @@ export const DEFAULT_SWEEP_FORM: SweepFormState = {
   xMax: x0.max,
   xPoints: x0.points,
   seriesEnabled: false,
-  seriesAxis: 'mdot_o2_g_s',
+  seriesAxis: 'm_o2_g_cycle',
   seriesMin: s0.min,
   seriesMax: s0.max,
   seriesPoints: s0.points,
   valveAxis: 'ivc',
   speedRpm: 2000,
-  mdotO2: 13,
+  mdotO2: 0.78,
   sparkDeg: -10,
   compressionRatio: 10,
   systemPressureBar: 1.01325,

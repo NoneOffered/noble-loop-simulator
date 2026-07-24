@@ -100,11 +100,12 @@ condenser:
   Tw_K: 293.0
   h_W_m2K: 500.0
   water_species: H2O
-  time_constant_s: 0.1
+  time_constant_s: 0.5
   efficiency: 1.0
 
-# Load = O2 mass % in O2+Ar (standard 20%). Absolute rates below = full load @ speed_rpm;
-# UI scales them with (%O2/20)*(rpm/rpm_cfg). H2 = O2/8 by mass (stoich_injection).
+# Load = O₂ mass per engine cycle [g/cycle] (full load STANDARD_O2_G_CYCLE = 0.78
+# ≡ 13 g/s at 2000 rpm). Injector rates below are reference values; the UI sets
+# ṁ = m_O2 [g/cycle] × N [rpm] / 120 with H2 = O2/8 by mass (stoich_injection).
 injections:
   - id: h2_intake_manifold
     enabled: true

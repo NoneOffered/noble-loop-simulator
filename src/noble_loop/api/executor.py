@@ -3,17 +3,54 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Literal
 
 ExecutorName = Literal["local", "hamilton"]
 
-_executor: ExecutorName = (
-    "hamilton" if os.environ.get("NPL_EXECUTOR", "").lower() == "hamilton" else "local"
-)
+# Persist UI preference across API restarts (env NPL_EXECUTOR still wins at boot
+# when set; otherwise last PUT /api/jobs/executor is restored from this file).
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_EXECUTOR_STATE_FILE = _REPO_ROOT / "results" / ".npl_executor"
+
+
+def _read_persisted_executor() -> ExecutorName | None:
+    try:
+        raw = _EXECUTOR_STATE_FILE.read_text(encoding="utf-8").strip().lower()
+    except OSError:
+        return None
+    if raw in ("local", "hamilton"):
+        return raw  # type: ignore[return-value]
+    return None
+
+
+def _write_persisted_executor(name: ExecutorName) -> None:
+    try:
+        _EXECUTOR_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _EXECUTOR_STATE_FILE.write_text(name + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _initial_executor() -> ExecutorName:
+    env = (os.environ.get("NPL_EXECUTOR") or "").strip().lower()
+    if env in ("local", "hamilton"):
+        return env  # type: ignore[return-value]
+    persisted = _read_persisted_executor()
+    if persisted is not None:
+        return persisted
+    return "local"
+
+
+_executor: ExecutorName = _initial_executor()
 
 
 def get_executor() -> ExecutorName:
     return _executor
+
+
+def persisted_executor() -> ExecutorName | None:
+    return _read_persisted_executor()
 
 
 def set_executor(name: str) -> ExecutorName:
@@ -22,6 +59,7 @@ def set_executor(name: str) -> ExecutorName:
     if key not in ("local", "hamilton"):
         raise ValueError("executor must be 'local' or 'hamilton'")
     _executor = key  # type: ignore[assignment]
+    _write_persisted_executor(_executor)
     return _executor
 
 
@@ -35,8 +73,34 @@ DEFAULT_HAMILTON_PARALLEL = 16
 STARTABLE_HAMILTON_PARALLEL = 16
 # Concurrent 1-core array tasks when idle probe is unavailable.
 DEFAULT_ARRAY_THROTTLE = 32
+# Slurm MaxArraySize is often 1001 (max index 1000). Cap array width so large
+# studies shard many cases per task instead of submitting 0-(N-1) with N huge.
+DEFAULT_SLURM_MAX_ARRAY_SIZE = 1000
 # Leave headroom under the ~246 GB node limit when requesting --mem.
 HAMILTON_MEM_CEILING_GB = 240
+
+
+def clamp_slurm_array_tasks(
+    n_work_items: int,
+    *,
+    max_array_size: int | None = None,
+    default_max: int = DEFAULT_SLURM_MAX_ARRAY_SIZE,
+) -> tuple[int, str | None]:
+    """Return ``(n_array_tasks, note)`` with ``n_array_tasks <= MaxArraySize``.
+
+    Each array task then processes ``ceil(n_work / n_tasks)`` cases via the
+    existing stride shard ``pending[task::n_tasks]``.
+    """
+    n = max(1, int(n_work_items))
+    limit = int(max_array_size) if max_array_size and int(max_array_size) > 1 else int(default_max)
+    limit = max(1, limit)
+    if n <= limit:
+        return n, None
+    return (
+        limit,
+        f"capped Slurm array at {limit} tasks for {n} work items "
+        f"(MaxArraySize; ~{(n + limit - 1) // limit} cases/task)",
+    )
 
 
 def hamilton_mem_for_cpus(cpus: int, *, per_cpu_gb: int = 2, floor_gb: int = 16) -> str:
@@ -84,6 +148,11 @@ def hamilton_defaults_for_kind(kind: str, n_points: int | None = None) -> dict:
 
     Optimisation kinds use 1-core array tasks (mem per task); sweeps still use
     a modest multi-core allocation with an in-process pool.
+
+    Optimisation walls default to multi-day so large studies can finish in one
+    array. Hamilton ``shared`` MaxTime is **3 days** — walls must not exceed that
+    or Slurm holds the job with ``PartitionTimeLimit``. Override with
+    ``NPL_HAMILTON_OPT_TIME_LIMIT`` (Slurm ``-t`` syntax, e.g. ``3-0:0``).
     """
     if kind == "single":
         return {"cpus": 2, "mem": "8G", "time_limit": "1:0:0", "partition": "shared"}
@@ -96,10 +165,18 @@ def hamilton_defaults_for_kind(kind: str, n_points: int | None = None) -> dict:
         "optimisation_smooth_confirm",
         "optimisation_robustness",
     ):
+        env_wall = (os.environ.get("NPL_HAMILTON_OPT_TIME_LIMIT") or "").strip()
+        if env_wall:
+            wall = env_wall
+        elif "map" in kind or "confirm" in kind or "robust" in kind:
+            wall = "2-0:0"  # 2 days
+        else:
+            # shared partition MaxTime=3-00:00:00 (5d requests sit PENDING forever)
+            wall = "3-0:0"
         return {
             "cpus": 1,
             "mem": "8G",
-            "time_limit": "12:0:0" if ("map" in kind or "confirm" in kind or "robust" in kind) else "24:0:0",
+            "time_limit": wall,
             "partition": "shared",
         }
     soft = DEFAULT_HAMILTON_PARALLEL

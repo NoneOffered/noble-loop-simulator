@@ -188,7 +188,7 @@ export function ParameterSweepTab() {
         x_axis: xAxis,
         x_values,
         speed_rpm: speedRpm,
-        mdot_o2_g_s: mdotO2,
+        m_o2_g_cycle: mdotO2,
         spark_timing_deg_aTDC: sparkDeg,
         compression_ratio: compressionRatio,
         system_pressure_Pa: systemPressureBar * 1e5,
@@ -277,7 +277,7 @@ export function ParameterSweepTab() {
               next.xPoints = points;
             });
             if (seriesAxis === id) {
-              const alt = SWEEP_AXIS_DEFS.find((d) => d.id !== id)?.id ?? 'mdot_o2_g_s';
+              const alt = SWEEP_AXIS_DEFS.find((d) => d.id !== id)?.id ?? 'm_o2_g_cycle';
               next.seriesAxis = alt;
               applyAxisDefaults(alt, ({ min, max, points }) => {
                 next.seriesMin = min;
@@ -393,14 +393,14 @@ export function ParameterSweepTab() {
               />
             );
           }
-          if (d.id === 'mdot_o2_g_s') {
+          if (d.id === 'm_o2_g_cycle') {
             return (
               <NumberInput
                 key={d.id}
                 id="sw-fix-o2"
-                label="O₂ rate [g/s]"
+                label="O₂ dose [g/cycle]"
                 value={mdotO2}
-                step={0.5}
+                step={0.05}
                 size="sm"
                 disableWheel
                 onChange={(_e, { value }) => {

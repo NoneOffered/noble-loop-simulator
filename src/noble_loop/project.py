@@ -41,9 +41,12 @@ class SimulationCase(BaseModel):
     kind: Literal["single", "full_load", "speed_load_map", "spark_timing"] = "single"
     mode: Literal["motored", "fired"] = "fired"
     speed_rpm: float | None = None
+    # Prefer per-cycle O₂ dose [g/cycle]; legacy absolute rate [g/s] still accepted.
+    m_o2_g_cycle: float | None = None
     mdot_o2_g_s: float | None = None
     # Sweep grids (optional)
     speeds_rpm: list[float] | None = None
+    m_o2_g_cycle_list: list[float] | None = None
     mdot_o2_g_s_list: list[float] | None = None
     spark_timings_deg_aTDC: list[float] | None = None
     max_cycles: int | None = None
@@ -82,6 +85,8 @@ def project_from_yaml(
     name: str | None = None,
 ) -> ProjectDocument:
     """Create a project document from a conventional engine YAML."""
+    from ui.sweep_runner import STANDARD_O2_G_CYCLE
+
     cfg = load_config(yaml_path)
     project_name = name or cfg.meta.name or Path(yaml_path).stem
     case = SimulationCase(
@@ -90,7 +95,7 @@ def project_from_yaml(
         kind="single",
         mode="fired",
         speed_rpm=float(cfg.engine.speed_rpm),
-        mdot_o2_g_s=13.0,
+        m_o2_g_cycle=float(STANDARD_O2_G_CYCLE),
         max_cycles=int(cfg.numerics.max_cycles),
         ca_step_deg=float(cfg.numerics.ca_step_deg),
     )

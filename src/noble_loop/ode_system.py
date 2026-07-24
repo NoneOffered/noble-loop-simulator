@@ -118,6 +118,29 @@ def strip_water_y(Y: np.ndarray, sp: tuple[str, ...], water: str = "H2O") -> np.
     return Yd
 
 
+def dry_recycle_stream_enthalpy(
+    mdot_wet: float,
+    h_wet: float,
+    mdot_dry: float,
+    h_strip: float,
+) -> float:
+    """Specific enthalpy of the dry CD→IM gas after perfect-dryer knockout.
+
+    Energy split of the wet orifice stream:
+    ``ṁ_wet·h_wet = ṁ_dry·h_dry + ṁ_strip·h_strip`` with
+    ``ṁ_strip = ṁ_wet − ṁ_dry``. Using wet ``h`` on dry ``ṁ`` understates
+    inflow by ~y_H2O·|h_H2O| (~MJ/kg) and collapses IM temperature to the floor.
+    """
+    m_w = float(mdot_wet)
+    m_d = float(mdot_dry)
+    if m_d <= 1e-15:
+        return float(h_wet)
+    m_s = m_w - m_d
+    if m_s <= 1e-15:
+        return float(h_wet)
+    return (m_w * float(h_wet) - m_s * float(h_strip)) / m_d
+
+
 def soft_bidirectional_mdot(A_eff: float, a: FastState, b: FastState) -> float:
     """Mass flow a→b (positive). Smooth in ΔP to remove sign-flicker at closing."""
     if A_eff <= 0.0:
@@ -282,10 +305,14 @@ class GasExchangeODE:
         # (mdot condenser→IM, unused for open ambient) 
         self.last_boundary = (0.0, 0.0)
         self.last_condensate_mdot = 0.0
+        # Condensate mass removed over the last advance() call [kg] (RK4-consistent).
+        self.last_condensate_kg_step = 0.0
         self.last_recycle_mdot = 0.0
         self.last_em_condenser_mdot = 0.0
         self._theta0 = 0.0
         self._t0 = 0.0
+        # Substep size for condensate inventory ceiling (set by advance / march).
+        self._dt_limit_s: float | None = None
         self._fast: dict[str, FastState] = {}
 
     @property
@@ -480,13 +507,14 @@ class GasExchangeODE:
 
         _, _, im_Y, im_fast = self._fast_from_y(y, self._idx_im, "im", self.im.volume_m3)
         _, _, em_Y, em_fast = self._fast_from_y(y, self._idx_em, "em", self.em.volume_m3)
-        im_m = float(max(y[self._idx_im * self.stride], 1e-12))
-        em_m = float(max(y[self._idx_em * self.stride], 1e-12))
+        # Prefer Σ species for mass (matches pack/unpack); fall back to mass slot.
+        im_m = float(max(np.sum(np.maximum(y[self._idx_im * self.stride + 2 : self._idx_im * self.stride + 2 + n_indep], 0.0)), 1e-12))
+        em_m = float(max(np.sum(np.maximum(y[self._idx_em * self.stride + 2 : self._idx_em * self.stride + 2 + n_indep], 0.0)), 1e-12))
         im_U = float(y[self._idx_im * self.stride + 1])
         em_U = float(y[self._idx_em * self.stride + 1])
 
         _, _, cd_Y, cd_fast = self._fast_from_y(y, self._idx_cd, "cd", self.condenser.volume_m3)
-        cd_m = float(max(y[self._idx_cd * self.stride], 1e-12))
+        cd_m = float(max(np.sum(np.maximum(y[self._idx_cd * self.stride + 2 : self._idx_cd * self.stride + 2 + n_indep], 0.0)), 1e-12))
         cd_U = float(y[self._idx_cd * self.stride + 1])
 
         cyl_fluxes: list[tuple[object, float, float, FastState, np.ndarray]] = []
@@ -556,30 +584,66 @@ class GasExchangeODE:
         self.last_em_condenser_mdot = mdot_em_cd
         self.last_boundary = (mdot_cd_im, 0.0)
 
-        # Perfect dryer on CD→IM: orifice ṁ is wet; split into dry gas + liquid strip.
-        #   ṁ_gas = ṁ · (1 − y_H2O)  with Y_out = Y_dry → IM
-        #   ṁ_strip = ṁ · y_H2O      via condensate_mdot(mdot_out=ṁ)
+        # Perfect dryer on CD→IM: only when condensate is active (η>0).
+        # Split wet orifice ṁ into dry gas + liquid strip:
+        #   ṁ_gas = ṁ · (1 − η·y_H2O) with water depleted in Y_out → IM
+        #   ṁ_strip = η · ṁ · y_H2O via condensate_mdot(mdot_out=ṁ)
+        # Dry-gas enthalpy must match the strip:
+        #   ṁ_wet·h_wet = ṁ_dry·h_dry + ṁ_strip·h_H2O(g)
+        # If η=0 / no condenser model, pass wet gas unchanged (no phantom strip).
         # IM→CD reverse keeps wet CD composition (no strip on reverse).
         water = (
             self.condenser_model.water_species
             if self.condenser_model is not None
             else "H2O"
         )
+        eta_dry = 0.0
+        if self.condenser_model is not None:
+            eta_dry = max(0.0, min(1.0, float(self.condenser_model.efficiency)))
         mdot_recycle_gas = float(mdot_cd_im)
         Y_dry = None
-        if mdot_cd_im > 0.0:
-            Y_dry = strip_water_y(cd_Y, self.sp, water=water)
+        h_recycle: float | None = None
+        if mdot_cd_im > 0.0 and eta_dry > 0.0:
             try:
                 y_w = float(cd_Y[self.sp.index(water)])
             except ValueError:
                 y_w = 0.0
             y_w = min(max(y_w, 0.0), 0.999999)
-            mdot_recycle_gas = float(mdot_cd_im) * (1.0 - y_w)
+            # Gas mass after knocking out η·y_w of the wet stream as liquid.
+            mdot_recycle_gas = float(mdot_cd_im) * (1.0 - eta_dry * y_w)
+            if eta_dry >= 1.0 - 1e-15:
+                Y_dry = strip_water_y(cd_Y, self.sp, water=water)
+            else:
+                # Partial dryer: remove only the stripped water fraction, renorm.
+                Y_partial = np.asarray(cd_Y, dtype=float).copy()
+                try:
+                    wi = self.sp.index(water)
+                    y_gas_w = y_w * (1.0 - eta_dry)
+                    # Rescale so gas stream fractions sum to 1 with reduced water.
+                    Y_partial[wi] = 0.0
+                    dry_sum = float(Y_partial.sum())
+                    gas_frac = 1.0 - eta_dry * y_w
+                    if gas_frac > 1e-15 and dry_sum > 1e-15:
+                        Y_partial *= (gas_frac - y_gas_w) / dry_sum
+                        Y_partial[wi] = y_gas_w
+                        Y_partial /= max(float(Y_partial.sum()), 1e-15)
+                    Y_dry = Y_partial
+                except ValueError:
+                    Y_dry = strip_water_y(cd_Y, self.sp, water=water)
+            h_strip = float(cd_fast.h)
+            if self.condenser_model is not None:
+                h_strip = float(
+                    self.condenser_model.enthalpy_removed_J_per_kg(float(cd_fast.T))
+                )
+            h_recycle = dry_recycle_stream_enthalpy(
+                float(mdot_cd_im), float(cd_fast.h), float(mdot_recycle_gas), h_strip
+            )
 
         dm_im, dU_im, dY_im = _rates_im(
             im_m, im_U, im_fast, im_Y, mdot_recycle_gas, cd_fast, cyl_fluxes, n_indep,
             wall_Q=_wall_Q_from_fast(self.im, im_fast),
             amb_Y_in=Y_dry,
+            amb_h_in=h_recycle,
         )
         dm_em, dU_em, dY_em = _rates_em(
             em_m, em_U, em_fast, em_Y, mdot_em_cd, cd_fast, cyl_fluxes, n_indep,
@@ -591,6 +655,7 @@ class GasExchangeODE:
             mdot_recycle_gas, im_fast, n_indep,
             wall_Q=_wall_Q_from_fast(self.condenser, cd_fast),
             Y_out_recycle=Y_dry,
+            h_out_recycle=h_recycle,
         )
         mdot_c = 0.0
         if self.condenser_model is not None:
@@ -598,7 +663,9 @@ class GasExchangeODE:
             # Condenser helpers still take dict Y (infrequent vs species_unpack).
             cd_Y_d = species_arr_to_dict(cd_Y, self.sp)
             em_Y_d = species_arr_to_dict(em_Y, self.sp) if mdot_in_cd > 0.0 else None
-            mdot_c, h_rm = self.condenser_model.condensate_mdot(
+            dt_lim = self._dt_limit_s
+            max_rate = float(getattr(self.condenser_model, "max_rate_1_per_s", 50.0))
+            mdot_req, h_rm = self.condenser_model.condensate_mdot(
                 mass=cd_m,
                 Y=cd_Y_d,
                 T=cd_fast.T,
@@ -606,12 +673,22 @@ class GasExchangeODE:
                 mdot_in=mdot_in_cd,
                 Y_in=em_Y_d,
                 mdot_out=max(float(mdot_cd_im), 0.0),
+                dt_s=dt_lim,
             )
-            dm_cd, dU_cd, dY_cd = fold_condensation(
-                dm_cd, dU_cd, dY_cd, cd_m, cd_Y, mdot_c, h_rm, self.sp,
+            dm_cd, dU_cd, dY_cd, mdot_c = fold_condensation(
+                dm_cd,
+                dU_cd,
+                dY_cd,
+                cd_m,
+                cd_Y,
+                mdot_req,
+                h_rm,
+                self.sp,
                 water=self.condenser_model.water_species,
+                dt_s=dt_lim,
+                max_rate_1_per_s=max_rate,
             )
-        self.last_condensate_mdot = mdot_c
+        self.last_condensate_mdot = float(mdot_c)
 
         # Intake H₂/O₂: top up against dry recycle O₂ so stream Y_O₂ hits target
         topup_Y = Y_dry if Y_dry is not None else cd_Y
@@ -648,6 +725,12 @@ class GasExchangeODE:
         dydt[o_cd] = dm_cd
         dydt[o_cd + 1] = dU_cd
         dydt[o_cd + 2 : o_cd + 2 + n_indep] = dY_cd
+        # Enforce mass-slot consistency with species rates (molecule conservation).
+        for o in (o_im, o_em, o_cd):
+            dydt[o] = float(np.sum(dydt[o + 2 : o + 2 + n_indep]))
+        for i, cyl in enumerate(self.cylinders):
+            o = i * self.stride
+            dydt[o] = float(np.sum(dydt[o + 2 : o + 2 + n_indep]))
         return dydt
 
     def advance(self, t0: float, t1: float, theta0_deg: float, numerics: OdeNumerics) -> None:
@@ -663,26 +746,38 @@ class GasExchangeODE:
         dt = t1 - t0
         method = (numerics.method or "fixed_rk4").strip()
         method_l = method.lower()
+        self.last_condensate_kg_step = 0.0
 
         if method_l in ("fixed_rk4", "rk4", "fixed_euler", "euler"):
             y_end = self._march_fixed(y0, t0, t1, method_l, max(1, int(numerics.fixed_substeps)))
         else:
             # SciPy adaptive (RK23 / RK45 / …). Prefer RK23 + looser rtol.
             max_step = numerics.max_step_s if numerics.max_step_s is not None else dt
-            sol = solve_ivp(
-                self.rhs,
-                (t0, t1),
-                y0,
-                method=method,
-                rtol=numerics.rtol,
-                atol=numerics.atol,
-                max_step=max_step,
-                first_step=min(max_step, dt) if dt > 0.0 else None,
-                dense_output=False,
-            )
+            # Condensate inventory ceiling: use max_step as the largest explicit bump.
+            prev_dt = self._dt_limit_s
+            self._dt_limit_s = float(max(max_step, 1e-12))
+            m_c0 = float(self.last_condensate_mdot)
+            try:
+                sol = solve_ivp(
+                    self.rhs,
+                    (t0, t1),
+                    y0,
+                    method=method,
+                    rtol=numerics.rtol,
+                    atol=numerics.atol,
+                    max_step=max_step,
+                    first_step=min(max_step, dt) if dt > 0.0 else None,
+                    dense_output=False,
+                )
+            finally:
+                self._dt_limit_s = prev_dt
             if not sol.success:
                 raise RuntimeError(f"ODE integration failed: {sol.message}")
             y_end = sol.y[:, -1]
+            y_end = self._project_species_mass(y_end)
+            # Trapezoid fallback for adaptive methods (no stage weights available).
+            m_c1 = float(self.last_condensate_mdot)
+            self.last_condensate_kg_step = 0.5 * (m_c0 + m_c1) * float(dt)
 
         # Unpack conserved state; rebuild FastState from new (m,U,Y) + prior cp/R
         # without a second full Cantera pass (properties stay frozen-cp this sample).
@@ -714,6 +809,17 @@ class GasExchangeODE:
         # last_mdot / injection / condensate come from the final integrator RHS
         # (RK4 stage k4 or last Euler eval) — no extra logging RHS.
 
+    def _project_species_mass(self, y: np.ndarray) -> np.ndarray:
+        """Clip species masses ≥ 0 and set total mass = Σ m_i (no ballast theft)."""
+        out = np.asarray(y, dtype=float).copy()
+        n = self.n_cyl + self.n_extra
+        for i in range(n):
+            o = i * self.stride
+            m_sp = np.maximum(out[o + 2 : o + 2 + self.n_sp_indep], 0.0)
+            out[o + 2 : o + 2 + self.n_sp_indep] = m_sp
+            out[o] = float(max(float(m_sp.sum()), 1e-12))
+        return out
+
     def _march_fixed(
         self,
         y0: np.ndarray,
@@ -725,21 +831,39 @@ class GasExchangeODE:
         """Classic RK4 or forward Euler over [t0, t1] with n_sub equal steps."""
         dt = t1 - t0
         if dt <= 0.0:
+            self.last_condensate_kg_step = 0.0
             return np.asarray(y0, dtype=float).copy()
         h = dt / float(n_sub)
         y = np.asarray(y0, dtype=float).copy()
         t = t0
         use_euler = method in ("fixed_euler", "euler")
-        for _ in range(n_sub):
-            if use_euler:
-                y = y + h * self.rhs(t, y)
-            else:
-                k1 = self.rhs(t, y)
-                k2 = self.rhs(t + 0.5 * h, y + 0.5 * h * k1)
-                k3 = self.rhs(t + 0.5 * h, y + 0.5 * h * k2)
-                k4 = self.rhs(t + h, y + h * k3)
-                y = y + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
-            t += h
+        prev_dt = self._dt_limit_s
+        self._dt_limit_s = float(h)
+        cond_kg = 0.0
+        try:
+            for _ in range(n_sub):
+                if use_euler:
+                    k1 = self.rhs(t, y)
+                    cond_kg += h * float(self.last_condensate_mdot)
+                    y = y + h * k1
+                else:
+                    k1 = self.rhs(t, y)
+                    c1 = float(self.last_condensate_mdot)
+                    k2 = self.rhs(t + 0.5 * h, y + 0.5 * h * k1)
+                    c2 = float(self.last_condensate_mdot)
+                    k3 = self.rhs(t + 0.5 * h, y + 0.5 * h * k2)
+                    c3 = float(self.last_condensate_mdot)
+                    k4 = self.rhs(t + h, y + h * k3)
+                    c4 = float(self.last_condensate_mdot)
+                    y = y + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+                    cond_kg += (h / 6.0) * (c1 + 2.0 * c2 + 2.0 * c3 + c4)
+                y = self._project_species_mass(y)
+                t += h
+        finally:
+            self._dt_limit_s = prev_dt
+        self.last_condensate_kg_step = float(cond_kg)
+        if dt > 0.0:
+            self.last_condensate_mdot = float(cond_kg) / float(dt)
         return y
 
 
@@ -897,11 +1021,26 @@ def _accumulate_inflow(
     return m_acc + mdot, h_acc + mdot * h, Y_acc
 
 
-def _rates_im(im_m, im_U, im_fast, im_Y, mdot_amb, amb_fast, cyl_fluxes, n_indep, wall_Q, amb_Y_in=None):
+def _rates_im(
+    im_m,
+    im_U,
+    im_fast,
+    im_Y,
+    mdot_amb,
+    amb_fast,
+    cyl_fluxes,
+    n_indep,
+    wall_Q,
+    amb_Y_in=None,
+    amb_h_in: float | None = None,
+):
     """IM rates with mass-weighted mix of all simultaneous inflows.
 
     Last-writer-wins for ``Y_in`` (recycle overwriting cylinder reverse) attributed
     reverse mass the recycle composition and converted H₂/O₂ into AR ballast.
+
+    ``amb_h_in`` / ``amb_Y_in`` override the ambient/recycle stream properties when
+    the perfect dryer sends dry gas (must not use wet ``amb_fast.h`` with dry ṁ).
     """
     del im_U
     mdot_in = 0.0
@@ -920,8 +1059,9 @@ def _rates_im(im_m, im_U, im_fast, im_Y, mdot_amb, amb_fast, cyl_fluxes, n_indep
     if mdot_amb > 0.0:
         mdot_in += mdot_amb
         Y_amb = amb_Y_in if amb_Y_in is not None else amb_fast.Y
+        h_amb = float(amb_fast.h if amb_h_in is None else amb_h_in)
         m_acc, h_acc, Y_acc = _accumulate_inflow(
-            m_acc, h_acc, Y_acc, mdot_amb, amb_fast.h, Y_amb
+            m_acc, h_acc, Y_acc, mdot_amb, h_amb, Y_amb
         )
     elif mdot_amb < 0.0:
         mdot_out += -mdot_amb
@@ -973,42 +1113,61 @@ def _rates_em(em_m, em_U, em_fast, em_Y, mdot_em_down, down_fast, cyl_fluxes, n_
 def _rates_condenser(
     cd_m, cd_U, cd_fast, cd_Y, mdot_em_cd, em_fast, em_Y, mdot_cd_amb, amb_fast, n_indep, wall_Q,
     Y_out_recycle=None,
+    h_out_recycle: float | None = None,
 ):
     """Condenser CV: EM ↔ condenser ↔ IM recycle (before liquid knockout).
 
-    ``Y_out_recycle`` if set is the composition of CD→IM gas (dried for perfect dryer).
+    ``Y_out_recycle`` / ``h_out_recycle`` are the *CD→IM recycle gas* stream
+    (dried for the perfect dryer). CD→EM reverse must use wet ``cd_Y`` so
+    species fluxes stay antisymmetric with the EM inflow (otherwise AR is
+    destroyed and H₂O is invented on reverse flow).
     """
-    del cd_U
+    del cd_U, cd_m
     mdot_in = 0.0
     mdot_out = 0.0
     h_acc = 0.0
     m_acc = 0.0
     Y_acc: np.ndarray | None = None
-    Y_out = Y_out_recycle if Y_out_recycle is not None else cd_Y
+    # Species outflow accumulator (allows different Y on EM vs IM ports).
+    ds_out = np.zeros(n_indep, dtype=float)
+    dU = 0.0
+
     if mdot_em_cd > 0.0:
         mdot_in += mdot_em_cd
         m_acc, h_acc, Y_acc = _accumulate_inflow(
             m_acc, h_acc, Y_acc, mdot_em_cd, em_fast.h, em_Y
         )
     elif mdot_em_cd < 0.0:
-        mdot_out += -mdot_em_cd
+        m_rev = -mdot_em_cd
+        mdot_out += m_rev
+        # Wet CD composition toward EM (match EM's down_fast.Y = cd_Y).
+        ds_out += m_rev * cd_Y[:n_indep]
+        dU -= m_rev * cd_fast.h
+
     if mdot_cd_amb > 0.0:
         mdot_out += mdot_cd_amb
+        Y_rec = Y_out_recycle if Y_out_recycle is not None else cd_Y
+        h_rec = float(cd_fast.h if h_out_recycle is None else h_out_recycle)
+        ds_out += mdot_cd_amb * Y_rec[:n_indep]
+        dU -= mdot_cd_amb * h_rec
     elif mdot_cd_amb < 0.0:
         m_rev = -mdot_cd_amb
         mdot_in += m_rev
         m_acc, h_acc, Y_acc = _accumulate_inflow(
             m_acc, h_acc, Y_acc, m_rev, amb_fast.h, amb_fast.Y
         )
+
     if m_acc > 0.0 and Y_acc is not None:
         h_in = h_acc / m_acc
         Y_in = Y_acc / m_acc
     else:
         h_in = cd_fast.h
         Y_in = cd_Y
-    return _fixed_v_out(
-        cd_m, cd_fast, cd_Y, mdot_in, mdot_out, h_in, Y_in, Y_out, wall_Q, n_indep
-    )
+
+    dm = mdot_in - mdot_out
+    dU += mdot_in * h_in + wall_Q
+    ds = mdot_in * Y_in[:n_indep] - ds_out
+    return dm, dU, ds
 
 
 def _fixed_v(mass, fst, Y, mdot_in, mdot_out, h_in, Y_in, wall_Q, n_indep):

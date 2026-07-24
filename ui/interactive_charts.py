@@ -13,7 +13,13 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-from noble_loop.plotting import CHART_BY_FILENAME, chart_caption, plotly_frame_size, system_total_mass_from_convergence_df
+from noble_loop.plotting import (
+    CHART_BY_FILENAME,
+    chart_caption,
+    plotly_discrete_contour_kwargs,
+    plotly_frame_size,
+    system_total_mass_from_convergence_df,
+)
 
 _FILENAME_TO_ID: dict[str, str] = dict(CHART_BY_FILENAME)
 _COLORS = [
@@ -1081,10 +1087,14 @@ def fig_wiebe_duration_on_flame_speed_map(
             x=m.X_O2_dry,
             y=m.X_H2O_wet,
             z=z_sl,
-            colorscale="Viridis",
-            colorbar={"title": "S_L [m/s]", "x": 0.45, "len": 0.9},
-            contours={"showlines": True},
             hovertemplate="X_O2=%{x:.3f}<br>X_H2O=%{y:.3f}<br>S_L=%{z:.3f} m/s<extra></extra>",
+            **plotly_discrete_contour_kwargs(
+                z_sl,
+                colorbar_title="S_L [m/s]",
+                colorbar_x=0.45,
+                colorbar_len=0.9,
+                orientation="v",
+            ),
         ),
         row=1,
         col=1,
@@ -1094,10 +1104,14 @@ def fig_wiebe_duration_on_flame_speed_map(
             x=m.X_O2_dry,
             y=m.X_H2O_wet,
             z=z_dur,
-            colorscale="Magma",
-            colorbar={"title": "Δθ_b [degCA]", "x": 1.0, "len": 0.9},
-            contours={"showlines": True},
             hovertemplate="X_O2=%{x:.3f}<br>X_H2O=%{y:.3f}<br>Δθ_b=%{z:.2f}°<extra></extra>",
+            **plotly_discrete_contour_kwargs(
+                z_dur,
+                colorbar_title="Δθ_b [degCA]",
+                colorbar_x=1.0,
+                colorbar_len=0.9,
+                orientation="v",
+            ),
         ),
         row=1,
         col=2,
@@ -1126,7 +1140,7 @@ def fig_wiebe_duration_on_flame_speed_map(
     fig.update_yaxes(title_text="Wet X_H₂O", row=1, col=2)
     fig.update_layout(
         title_text="Wiebe burn duration on laminar flame-speed map axes",
-        height=420,
+        height=480,
     )
     return fig
 
@@ -2313,10 +2327,8 @@ def fig_load_map(
                 x=pivot.columns,
                 y=Y,
                 z=Z,
-                colorscale="Viridis",
-                colorbar={"title": zlabel},
-                contours={"showlines": False},
                 hovertemplate="N=%{x:.0f}<br>" + y_title + "=%{y:.3g}<br>" + zlabel + "=%{z:.3g}<extra></extra>",
+                **plotly_discrete_contour_kwargs(Z, colorbar_title=zlabel),
             )
         )
     else:
@@ -2334,10 +2346,8 @@ def fig_load_map(
                 x=xi,
                 y=yi,
                 z=Zi,
-                colorscale="Viridis",
-                colorbar={"title": zlabel},
-                contours={"showlines": False},
                 hovertemplate="N=%{x:.0f}<br>" + y_title + "=%{y:.3g}<br>" + zlabel + "=%{z:.3g}<extra></extra>",
+                **plotly_discrete_contour_kwargs(Zi, colorbar_title=zlabel),
             )
         )
 
@@ -2355,7 +2365,7 @@ def fig_load_map(
             hovertemplate="N=%{x:.0f}<br>" + y_title + "=%{y:.3g}<extra></extra>",
         )
     )
-    fig.update_layout(xaxis_title="Speed [rpm]", yaxis_title=y_title)
+    fig.update_layout(xaxis_title="Speed [rpm]", yaxis_title=y_title, margin={"b": 110}, height=520)
     return fig
 
 def fig_wiebe_mfb(

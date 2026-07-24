@@ -86,13 +86,39 @@ def test_topup_credits_recycle_h2_for_stoich() -> None:
 
 
 @pytest.mark.unit
-def test_mdots_from_load_is_absolute_o2_g_s(cfg) -> None:
-    a = mdots_from_load(cfg, 13.0, speed_rpm=2000.0)
+def test_mdots_from_load_is_o2_g_cycle(cfg) -> None:
+    """0.78 g/cycle at 2000 rpm ≡ former full-load 13 g/s."""
+    a = mdots_from_load(cfg, 0.78, speed_rpm=2000.0)
     mh, mo = mdots_from_o2_mdot_g_s(13.0)
     assert a[0] == pytest.approx(mh, rel=1e-12)
     assert a[1] == pytest.approx(mo, rel=1e-12)
     assert mo == pytest.approx(0.013, rel=1e-12)
     assert mh == pytest.approx(mo / STOICH_O2_PER_H2_MASS, rel=1e-12)
+
+
+@pytest.mark.unit
+def test_m_o2_g_cycle_mdot_scales_with_rpm(cfg) -> None:
+    """Fixed g/cycle dose → ṁ ∝ rpm."""
+    from ui.sweep_runner import mdots_from_o2_g_cycle
+
+    mh1, mo1 = mdots_from_o2_g_cycle(0.78, 2000.0)
+    mh2, mo2 = mdots_from_o2_g_cycle(0.78, 4000.0)
+    assert mo2 == pytest.approx(2.0 * mo1, rel=1e-12)
+    assert mh2 == pytest.approx(2.0 * mh1, rel=1e-12)
+
+
+@pytest.mark.unit
+def test_legacy_mdot_o2_g_s_is_absolute_rate(cfg) -> None:
+    """Legacy absolute g/s does not scale with rpm."""
+    out_slow = apply_operating_point(cfg, speed_rpm=1000.0, mdot_o2_g_s=10.0)
+    out_fast = apply_operating_point(cfg, speed_rpm=4000.0, mdot_o2_g_s=10.0)
+    mh, mo = mdots_from_o2_mdot_g_s(10.0)
+    for out in (out_slow, out_fast):
+        o2_inj = next(i for i in out.injections if "o2" in i.id.lower())
+        h2_inj = next(i for i in out.injections if "h2" in i.id.lower())
+        assert o2_inj.mdot_kg_s == pytest.approx(mo, rel=1e-12)
+        assert h2_inj.mdot_kg_s == pytest.approx(mh, rel=1e-12)
+        assert out.fixed_injection_mdot is True
 
 
 @pytest.mark.unit

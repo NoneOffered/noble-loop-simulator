@@ -71,6 +71,8 @@ class DecisionVariable(BaseModel):
     max_neighbour_delta: float | None = None
     config_path: str = ""
     notes: str = ""
+    # Hidden from the Variables UI (still stored for fixed cam duration metadata).
+    ui_hidden: bool = False
 
 
 class ObjectiveDef(BaseModel):
@@ -105,11 +107,16 @@ class MapAxes(BaseModel):
     speed_rpm_min: float = 1000.0
     speed_rpm_max: float = 4000.0
     speed_rpm_n: int = 5
-    load_metric: Literal["mdot_o2_g_s", "brake_torque_Nm", "BMEP_bar_mean", "IMEP_bar_mean", "brake_power_est_kW"] = (
-        "mdot_o2_g_s"
-    )
-    load_min: float = 2.0
-    load_max: float = 13.0
+    load_metric: Literal[
+        "m_o2_g_cycle",
+        "mdot_o2_g_s",
+        "brake_torque_Nm",
+        "BMEP_bar_mean",
+        "IMEP_bar_mean",
+        "brake_power_est_kW",
+    ] = "m_o2_g_cycle"
+    load_min: float = 0.39
+    load_max: float = 0.78
     load_n: int = 5
     # Optional non-rectangular envelope: list of {speed_rpm, load_max}
     load_envelope: list[dict[str, float]] = Field(default_factory=list)
@@ -263,6 +270,9 @@ class OptimisationStudy(BaseModel):
     pareto_front: list[dict[str, Any]] = Field(default_factory=list)
     disclaimer: str = DISCLAIMER
     notes: str = ""
+    # When True, samples tagged numerical_non_convergence with outputs are
+    # included in surrogate fit / map search (status stays NC for audit).
+    include_nonconverged_in_fit: bool = False
 
     def touch(self) -> None:
         self.modified_at = datetime.now(timezone.utc).isoformat()

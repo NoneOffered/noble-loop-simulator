@@ -30,6 +30,7 @@ def main() -> int:
 
     array_task = os.environ.get("SLURM_ARRAY_TASK_ID")
     array_count = os.environ.get("SLURM_ARRAY_TASK_COUNT")
+    payload: dict = {}
 
     def write_status(state: str, **extra: object) -> None:
         path = status_path
@@ -45,6 +46,7 @@ def main() -> int:
     try:
         payload = json.loads(payload_path.read_text(encoding="utf-8"))
         write_status("running", kind=payload.get("kind"), array_task=array_task)
+        _ntfy_start(payload, array_task=array_task, array_count=array_count)
 
         from noble_loop.api.jobs import JobRecord, run_single_point_job, run_sweep_job
         from noble_loop.config import SimulatorConfig
@@ -82,15 +84,20 @@ def main() -> int:
             out_dir = Path(payload["out_dir"])
             if not out_dir.is_absolute():
                 out_dir = ROOT / out_dir
+            load_kw: dict[str, float] = {}
+            if payload.get("m_o2_g_cycle") is not None:
+                load_kw["m_o2_g_cycle"] = float(payload["m_o2_g_cycle"])
+            elif payload.get("mdot_o2_g_s") is not None:
+                load_kw["mdot_o2_g_s"] = float(payload["mdot_o2_g_s"])
             result = run_single_point_job(
                 job,
                 cfg=cfg,
                 mode=str(payload.get("mode", "fired")),
                 speed_rpm=float(payload["speed_rpm"]),
-                mdot_o2_g_s=float(payload["mdot_o2_g_s"]),
                 out_dir=out_dir,
                 max_cycles=payload.get("max_cycles"),
                 ca_step_deg=payload.get("ca_step_deg"),
+                **load_kw,
             )
         else:
             cfg = SimulatorConfig.model_validate(payload["config"])
@@ -112,8 +119,16 @@ def main() -> int:
         if array_task is None:
             result_path.write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
             write_status("complete", kind=kind)
+            _ntfy_done(payload, kind=kind, job_dir=job_dir, array_task=None, array_count=None)
         else:
             write_status("complete", kind=kind, array_task=array_task)
+            _ntfy_done(
+                payload,
+                kind=kind,
+                job_dir=job_dir,
+                array_task=int(array_task),
+                array_count=int(array_count) if array_count is not None else None,
+            )
         print("UI_JOB_COMPLETE", flush=True)
         return 0
     except Exception as exc:  # noqa: BLE001
@@ -122,8 +137,90 @@ def main() -> int:
         (job_dir / err_name).write_text(
             f"{exc}\n\n{traceback.format_exc()}", encoding="utf-8"
         )
+        try:
+            from noble_loop.notify.ntfy import notify_event
+
+            notify_event(
+                f"{payload.get('kind', 'job')} failed"
+                + (f" task={array_task}" if array_task is not None else "")
+                + f": {exc}",
+                title="Noble Loop · failed",
+                priority=5,
+                tags="x",
+                payload=payload,
+            )
+        except Exception:  # noqa: BLE001
+            pass
         print(f"UI_JOB_FAILED: {exc}", file=sys.stderr, flush=True)
         return 1
+
+
+def _ntfy_start(payload: dict, *, array_task: str | None, array_count: str | None) -> None:
+    """One start ping per array (task 0) or single job."""
+    if array_task is not None and str(array_task) not in {"0", "00", "000"}:
+        # only the first array task announces start
+        try:
+            if int(array_task) != 0:
+                return
+        except ValueError:
+            return
+    try:
+        from noble_loop.notify.ntfy import notify_event
+
+        kind = str(payload.get("kind") or "job")
+        study = str(payload.get("study_id") or "")
+        n = payload.get("n_array_tasks") or array_count or "?"
+        notify_event(
+            f"Started {kind}"
+            + (f" study={study}" if study else "")
+            + (f" ({n} Slurm tasks)" if array_task is not None else ""),
+            title="Noble Loop · started",
+            priority=3,
+            tags="rocket",
+            payload=payload,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _ntfy_done(
+    payload: dict,
+    *,
+    kind: str,
+    job_dir: Path,
+    array_task: int | None,
+    array_count: int | None,
+) -> None:
+    try:
+        from noble_loop.notify.ntfy import (
+            config_from_job_payload,
+            maybe_notify_array_milestone,
+            notify_event,
+        )
+
+        cfg = config_from_job_payload(payload)
+        if cfg is None:
+            return
+        study_id = str(payload.get("study_id") or "")
+        if array_task is not None:
+            n_tasks = int(array_count or payload.get("n_array_tasks") or 1)
+            maybe_notify_array_milestone(
+                job_dir,
+                n_tasks=n_tasks,
+                kind=kind,
+                study_id=study_id,
+                config=cfg,
+            )
+        else:
+            notify_event(
+                f"Finished {kind}" + (f" study={study_id}" if study_id else ""),
+                title="Noble Loop · complete",
+                priority=4,
+                tags="white_check_mark",
+                config=cfg,
+            )
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _run_optimisation(

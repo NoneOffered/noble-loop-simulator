@@ -27,7 +27,14 @@ from noble_loop.combustion.hydrogen_defaults import (
     REFERENCE_SOC_DEG_ATDC,
 )
 from noble_loop.combustion.hydrogen_duration import scale_hydrogen_duration
-from noble_loop.plotting import apply_theme, figure_size, stamp_figure
+from noble_loop.plotting import (
+    apply_theme,
+    discrete_contourf,
+    discrete_jet_cmap,
+    figure_size,
+    nice_contour_levels,
+    stamp_figure,
+)
 
 
 @dataclass(frozen=True)
@@ -157,10 +164,16 @@ def plot_wiebe_duration_maps(
     # --- Duration contour (mirrors flame-speed contour style) ---
     fig, ax = plt.subplots(figsize=figure_size(width=8.0))
     if np.isfinite(m.duration_with_turbulence_deg[m.valid]).any():
-        levels = 12
-        cs = ax.contourf(O2, W, dur, levels=levels, cmap="magma")
-        fig.colorbar(cs, ax=ax, label="Wiebe burn duration [degCA]")
-        ax.contour(O2, W, dur, levels=levels, colors="k", linewidths=0.3, alpha=0.35)
+        discrete_contourf(
+            ax,
+            O2,
+            W,
+            dur,
+            cbar_label="Wiebe burn duration [degCA]",
+            fig=fig,
+            target_bands=10,
+            extend="both",
+        )
     if fail.any():
         ax.scatter(
             O2[fail],
@@ -183,18 +196,33 @@ def plot_wiebe_duration_maps(
     fig.savefig(contour_path, dpi=150)
     plt.close(fig)
 
-    # --- Duration heatmap ---
+    # --- Duration heatmap (discrete jet bands on imshow) ---
     fig, ax = plt.subplots(figsize=figure_size(width=8.5))
-    cmap = plt.get_cmap("magma").copy()
+    from matplotlib.colors import BoundaryNorm
+
+    levels = nice_contour_levels(np.ma.filled(dur, np.nan), target_bands=10)
+    cmap = discrete_jet_cmap(max(len(levels) - 1, 2))
     cmap.set_bad(color="#d0d0d0")
+    norm = BoundaryNorm(levels, ncolors=cmap.N, clip=False)
     im = ax.imshow(
         dur,
         origin="lower",
         aspect="auto",
         cmap=cmap,
+        norm=norm,
         extent=[m.X_O2_dry[0], m.X_O2_dry[-1], m.X_H2O_wet[0], m.X_H2O_wet[-1]],
     )
-    fig.colorbar(im, ax=ax, label="Wiebe burn duration [degCA]")
+    cbar = fig.colorbar(
+        im,
+        ax=ax,
+        orientation="horizontal",
+        ticks=levels,
+        spacing="uniform",
+        pad=0.12,
+        extend="both",
+        fraction=0.046,
+    )
+    cbar.set_label("Wiebe burn duration [degCA]")
     if fail.any():
         ax.scatter(O2[fail], W[fail], marker="x", c="red", s=45, linewidths=1.3)
     ax.set_xlabel("Dry X_O2")
@@ -208,13 +236,22 @@ def plot_wiebe_duration_maps(
     # --- Side-by-side: S_L | Δθ_b (same axes) ---
     sl = _masked(m.flame_speed_m_per_s, m.valid)
     fig, axes = plt.subplots(1, 2, figsize=figure_size(width=11.0, ncols=2))
-    cs0 = axes[0].contourf(O2, W, sl, levels=12, cmap="viridis")
-    fig.colorbar(cs0, ax=axes[0], label="S_L [m/s]")
+    discrete_contourf(
+        axes[0], O2, W, sl, cbar_label="S_L [m/s]", fig=fig, target_bands=10, extend="both"
+    )
     axes[0].set_xlabel("Dry X_O2")
     axes[0].set_ylabel("Wet X_H2O")
     axes[0].set_title("Laminar flame speed")
-    cs1 = axes[1].contourf(O2, W, dur, levels=12, cmap="magma")
-    fig.colorbar(cs1, ax=axes[1], label="dtheta_b [degCA]")
+    discrete_contourf(
+        axes[1],
+        O2,
+        W,
+        dur,
+        cbar_label="dtheta_b [degCA]",
+        fig=fig,
+        target_bands=10,
+        extend="both",
+    )
     axes[1].set_xlabel("Dry X_O2")
     axes[1].set_ylabel("Wet X_H2O")
     axes[1].set_title("Wiebe burn duration")
@@ -228,14 +265,16 @@ def plot_wiebe_duration_maps(
 
     # --- Overlay: S_L fill + Δθ_b contour lines ---
     fig, ax = plt.subplots(figsize=figure_size(width=8.5))
-    cs = ax.contourf(O2, W, sl, levels=12, cmap="viridis")
-    fig.colorbar(cs, ax=ax, label="S_L [m/s]")
+    discrete_contourf(
+        ax, O2, W, sl, cbar_label="S_L [m/s]", fig=fig, target_bands=10, extend="both"
+    )
     if np.isfinite(m.duration_with_turbulence_deg[m.valid]).any():
+        dur_levels = nice_contour_levels(np.ma.filled(dur, np.nan), target_bands=8)
         cc = ax.contour(
             O2,
             W,
             dur,
-            levels=8,
+            levels=dur_levels,
             colors="white",
             linewidths=1.1,
         )

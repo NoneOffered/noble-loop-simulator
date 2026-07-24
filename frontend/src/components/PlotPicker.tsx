@@ -9,15 +9,23 @@ export function PlotPicker({
   options,
   selected,
   onChange,
+  maxSelected,
 }: {
   title: string;
   options: { id: string; label: string; disabled?: boolean }[];
   selected: string[];
   onChange: (next: string[]) => void;
+  /** Cap concurrent charts (Plotly memory). Omit for unlimited. */
+  maxSelected?: number;
 }) {
   const toggle = (id: string, checked: boolean) => {
     if (checked) {
-      if (!selected.includes(id)) onChange([...selected, id]);
+      if (selected.includes(id)) return;
+      if (maxSelected != null && selected.length >= maxSelected) {
+        onChange([...selected.slice(1), id]);
+        return;
+      }
+      onChange([...selected, id]);
     } else {
       if (selected.length <= 1) return;
       onChange(selected.filter((x) => x !== id));

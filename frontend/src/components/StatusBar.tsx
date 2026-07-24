@@ -17,6 +17,7 @@ export function StatusBar() {
     .find(
       (m) =>
         m.source === 'optimisation' ||
+        m.source === 'hamilton' ||
         m.source === 'sweep' ||
         m.source === 'engine' ||
         /^worker-\d+$/.test(m.source),

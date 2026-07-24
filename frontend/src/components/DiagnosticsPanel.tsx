@@ -21,6 +21,8 @@ export function DiagnosticsPanel() {
       m.source === 'engine' ||
       m.source === 'sweep' ||
       m.source === 'optimisation' ||
+      m.source === 'hamilton' ||
+      m.source === 'job' ||
       WORKER_RE.test(m.source),
   );
   const workerSources = useMemo(() => {
@@ -42,6 +44,7 @@ export function DiagnosticsPanel() {
         .find(
           (m) =>
             m.source === 'optimisation' ||
+            m.source === 'hamilton' ||
             m.source === 'sweep' ||
             m.source === 'engine' ||
             WORKER_RE.test(m.source),

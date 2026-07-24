@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,7 +27,7 @@ from noble_loop.optimisation.schema import (
     StudyStage,
     StudyStatus,
 )
-from noble_loop.optimisation.variables import apply_preset, default_variables
+from noble_loop.optimisation.variables import apply_preset, default_variables, normalize_valve_variables
 from noble_loop.optimisation.confirmation import confirm_candidate, confirmation_coverage
 
 
@@ -48,8 +49,68 @@ def save_study(study: OptimisationStudy, repo_root: Path | None = None) -> Path:
     if not study.output_dir:
         study.output_dir = str(d)
     path = d / "study.json"
-    path.write_text(json.dumps(study.model_dump(mode="json"), indent=2), encoding="utf-8")
+    # Compact JSON — 10k-sample studies are huge with indent=2.
+    path.write_text(json.dumps(study.model_dump(mode="json"), separators=(",", ":")), encoding="utf-8")
     return path
+
+
+_SLIM_OUTPUT_KEYS = frozenset(
+    {
+        "converged",
+        "kpi_converged",
+        "cycles_run",
+        "max_cycles_limit",
+        "eta_brake_thermal",
+        "eta_indicated_thermal",
+        "P_peak_bar",
+        "dP_dtheta_max_bar_per_deg",
+        "I_max",
+        "BSFC_g_per_kWh",
+        "brake_torque_Nm",
+        "brake_power_est_kW",
+        "IMEP_bar_mean",
+        "BMEP_bar_mean",
+        "warning",
+    }
+)
+
+
+def study_client_dict(
+    study: OptimisationStudy,
+    *,
+    view: str = "full",
+) -> dict[str, Any]:
+    """Serialize study for the UI.
+
+    ``view``:
+    - ``full`` — complete dump (Details / rare)
+    - ``lean`` — slim sample outputs (sampling table + most stages)
+    - ``maps`` — drop samples entirely (map review only needs ``map_cells``)
+    """
+    data = study.model_dump(mode="json")
+    view_l = (view or "full").strip().lower()
+    if view_l == "maps":
+        data["samples"] = []
+        data["_view"] = "maps"
+        return data
+    if view_l == "lean":
+        slim: list[dict[str, Any]] = []
+        for raw in data.get("samples") or []:
+            outs = raw.get("outputs") or {}
+            if isinstance(outs, dict) and outs:
+                raw = {
+                    **raw,
+                    "outputs": {k: outs[k] for k in _SLIM_OUTPUT_KEYS if k in outs},
+                }
+            # Drop bulky unused fields from list view
+            raw.pop("constraint_values", None)
+            raw.pop("constraint_margins", None)
+            slim.append(raw)
+        data["samples"] = slim
+        data["_view"] = "lean"
+        return data
+    data["_view"] = "full"
+    return data
 
 
 def load_study(study_id: str, repo_root: Path | None = None) -> OptimisationStudy:
@@ -60,7 +121,9 @@ def load_study(study_id: str, repo_root: Path | None = None) -> OptimisationStud
     # Migrate v1 → v2 (new fields have defaults)
     if int(data.get("format_version") or 1) < 2:
         data["format_version"] = 2
-    return OptimisationStudy.model_validate(data)
+    study = OptimisationStudy.model_validate(data)
+    study.variables = normalize_valve_variables(study.variables)
+    return study
 
 
 def list_studies(repo_root: Path | None = None) -> list[dict[str, Any]]:
@@ -177,12 +240,13 @@ def reset_sample(
     clear_cache: bool = True,
     repo_root: Path | None = None,
 ) -> SampleCase:
-    """Reset one sample to PENDING so it can be re-run."""
+    """Reset one sample to PENDING so it can be re-run (overwrites prior outputs)."""
     case = next((s for s in study.samples if s.case_id == case_id), None)
     if case is None:
         raise KeyError(case_id)
     if clear_cache and case.input_hash:
         ResultCache(study_dir(study.study_id, repo_root)).delete(case.input_hash)
+    _clear_case_artifacts(study.study_id, case.case_id, repo_root=repo_root)
     case.cached = False
     case.status = FeasibilityClass.PENDING
     case.status_reason = ""
@@ -201,6 +265,63 @@ def reset_sample(
     study.touch()
     save_study(study, repo_root)
     return case
+
+
+def reset_samples_by_status(
+    study: OptimisationStudy,
+    statuses: list[str] | set[str],
+    *,
+    clear_cache: bool = True,
+    repo_root: Path | None = None,
+) -> list[str]:
+    """Reset matching samples to PENDING and wipe their prior results/cache.
+
+    Same ``case_id`` rows are overwritten on the next evaluate — no duplicates.
+    Returns the list of reset ``case_id``s.
+    """
+    want = {str(s).strip().lower() for s in statuses if str(s).strip()}
+    if not want:
+        return []
+    cache = ResultCache(study_dir(study.study_id, repo_root)) if clear_cache else None
+    reset_ids: list[str] = []
+    for case in study.samples:
+        if case.excluded:
+            continue
+        if str(case.status.value).lower() not in want:
+            continue
+        if cache is not None and case.input_hash:
+            cache.delete(case.input_hash)
+        _clear_case_artifacts(study.study_id, case.case_id, repo_root=repo_root)
+        case.cached = False
+        case.status = FeasibilityClass.PENDING
+        case.status_reason = ""
+        case.error = ""
+        case.outputs = {}
+        case.constraint_values = {}
+        case.constraint_margins = {}
+        case.limiting_constraint = None
+        case.finished_at = None
+        case.job_id = None
+        case.hamilton_slurm_id = None
+        reset_ids.append(case.case_id)
+    if reset_ids:
+        study.stage = StudyStage.SAMPLING
+        study.status = StudyStatus.SAMPLING
+        study.touch()
+        save_study(study, repo_root)
+    return reset_ids
+
+
+def _clear_case_artifacts(
+    study_id: str,
+    case_id: str,
+    *,
+    repo_root: Path | None = None,
+) -> None:
+    """Remove on-disk crank-angle / case outputs so a re-run cannot show stale traces."""
+    out = sample_case_dir(study_id, case_id, repo_root)
+    if out.is_dir():
+        shutil.rmtree(out, ignore_errors=True)
 
 
 def apply_shard_payloads(
@@ -311,7 +432,7 @@ def create_study(
 ) -> OptimisationStudy:
     study_id = uuid.uuid4().hex[:12]
     model_version = str(getattr(cfg.meta, "version", "") or "0")
-    variables = apply_preset(default_variables(cfg), preset)
+    variables = normalize_valve_variables(apply_preset(default_variables(cfg), preset))
     study = OptimisationStudy(
         study_id=study_id,
         name=name,
@@ -338,9 +459,31 @@ def update_study(study: OptimisationStudy, patch: dict[str, Any], repo_root: Pat
             continue
         data[k] = v
     updated = OptimisationStudy.model_validate(data)
+    updated.variables = normalize_valve_variables(updated.variables)
     if "constraints" in patch:
         # Re-score existing engine outputs against the new limits (no re-sim).
         reclassify_samples(updated, repo_root=repo_root)
+    # Objectives / NC-include change → existing map_cells are for a different problem.
+    if any(
+        k in patch
+        for k in (
+            "objectives",
+            "multi_objective_mode",
+            "include_nonconverged_in_fit",
+        )
+    ):
+        updated.map_cells = []
+        updated.optimisation_runs = []
+        updated.pareto_front = []
+        updated.gradient_violations = []
+    # Keep min_converged hard constraint aligned with the fit toggle.
+    if "include_nonconverged_in_fit" in patch:
+        want_require = not bool(updated.include_nonconverged_in_fit)
+        for c in updated.constraints:
+            if c.key == "min_converged":
+                c.enabled = want_require
+        if "constraints" not in patch:
+            reclassify_samples(updated, repo_root=repo_root)
     save_study(updated, repo_root)
     return updated
 
@@ -389,7 +532,7 @@ def prepare_sampling(study: OptimisationStudy, *, cfg: SimulatorConfig, repo_roo
     now = datetime.now(timezone.utc).isoformat()
     for i, item in enumerate(plan):
         decision = dict(item["decision"])
-        case_id, h, errs = prepare_case(
+        case_id, h, errs, locked = prepare_case(
             index=i,
             cfg=cfg,
             model_version=study.model_version,
@@ -410,7 +553,7 @@ def prepare_sampling(study: OptimisationStudy, *, cfg: SimulatorConfig, repo_roo
             input_hash=h,
             speed_rpm=float(item["speed_rpm"]),
             load_value=float(item["load_value"]),
-            decision=decision,
+            decision=locked,
             model_version=study.model_version,
             created_at=now,
             status=FeasibilityClass.INVALID_INPUT if errs else FeasibilityClass.PENDING,
@@ -456,7 +599,7 @@ def evaluate_pending_samples(
 
     ``case_ids`` restricts evaluation to those case ids (after pending filter).
     """
-    from concurrent.futures import ProcessPoolExecutor, as_completed
+    from concurrent.futures import CancelledError, ProcessPoolExecutor, as_completed
 
     from ui.sweep_runner import effective_sweep_workers
 
@@ -484,7 +627,15 @@ def evaluate_pending_samples(
             save_study(study, repo_root)
         return study
 
-    cache = ResultCache(study_dir(study.study_id, repo_root))
+    from noble_loop.hot_start import study_hot_start_bank_dir
+
+    sdir = study_dir(study.study_id, repo_root)
+    cache = ResultCache(sdir)
+    bank_dir = str(study_hot_start_bank_dir(sdir))
+    load_metric = (
+        study.map_axes.load_metric if study.map_axes is not None else "m_o2_g_cycle"
+    )
+    from noble_loop.optimisation.evaluator import load_kwargs_for_metric
 
     def _apply_result(case: SampleCase, outputs: dict[str, Any] | None, error: str | None) -> None:
         if error or outputs is None:
@@ -518,7 +669,7 @@ def evaluate_pending_samples(
             f"[{done}/{total}]",
             str(case.case_id),
             f"N={case.speed_rpm:.0f} rpm",
-            f"O₂={case.load_value:.2f} g/s",
+            f"O₂={case.load_value:.2f} g/cycle",
             f"spark={spark_s}",
             str(case.status.value),
         ]
@@ -557,10 +708,12 @@ def evaluate_pending_samples(
                 outputs = evaluator.evaluate(
                     cfg=cfg,
                     speed_rpm=case.speed_rpm,
-                    mdot_o2_g_s=case.load_value,
                     decision=case.decision,
                     max_cycles=max_cycles,
                     ca_step_deg=ca_step_deg,
+                    hot_start_bank_dir=bank_dir,
+                    case_id=case.case_id,
+                    **load_kwargs_for_metric(load_metric, case.load_value),
                 )
                 _apply_result(case, outputs, None)
             except Exception as exc:  # noqa: BLE001
@@ -582,6 +735,9 @@ def evaluate_pending_samples(
                 dict(case.decision),
                 max_cycles,
                 ca_step_deg,
+                bank_dir,
+                str(case.case_id),
+                str(load_metric),
             )
             for i, case in enumerate(pending)
         ]
@@ -606,28 +762,45 @@ def evaluate_pending_samples(
                 + (f" … {pending[-1].case_id}" if n > 1 else ""),
             )
             done = 0
+            draining = False
             with ProcessPoolExecutor(max_workers=workers) as pool:
                 futures = {pool.submit(evaluate_sample_job, p): int(p[0]) for p in payloads}
                 for fut in as_completed(futures):
-                    if cancel_check and cancel_check():
-                        for f in futures:
-                            f.cancel()
-                        study.status = StudyStatus.CANCELLED
-                        # Keep any cases already written
-                        by_id = {s.case_id: s for s in pending}
-                        study.samples = [by_id.get(s.case_id, s) for s in study.samples]
-                        save_study(study, repo_root)
-                        return study
-                    idx, outputs, err, wtag = fut.result()
+                    if not draining and cancel_check and cancel_check():
+                        # Stop queueing: cancel not-started futures, then drain
+                        # in-flight workers one-by-one so finished cases are saved.
+                        skipped = sum(1 for f in futures if f.cancel())
+                        draining = True
+                        _emit(
+                            done / max(n, 1),
+                            f"Cancel requested — draining in-flight workers "
+                            f"(skipped {skipped} queued)",
+                            "optimisation",
+                        )
+                    try:
+                        idx, outputs, err, wtag = fut.result()
+                    except CancelledError:
+                        continue
+                    except Exception:
+                        if draining:
+                            continue
+                        raise
                     _apply_result(pending[idx], outputs, err)
                     done += 1
+                    suffix = " (draining)" if draining else ""
                     _emit(
                         done / max(n, 1),
-                        _progress_line(done, n, pending[idx], workers=workers),
+                        _progress_line(done, n, pending[idx], workers=workers) + suffix,
                         wtag,
                     )
                     if persist:
                         save_study(study, repo_root)
+            if draining:
+                study.status = StudyStatus.CANCELLED
+                by_id = {s.case_id: s for s in pending}
+                study.samples = [by_id.get(s.case_id, s) for s in study.samples]
+                save_study(study, repo_root)
+                return study
 
     by_id = {s.case_id: s for s in pending}
     study.samples = [by_id.get(s.case_id, s) for s in study.samples]
@@ -670,6 +843,7 @@ def optimise_map(
 
     from ui.sweep_runner import effective_sweep_workers
 
+    from noble_loop.hot_start import study_hot_start_bank_dir
     from noble_loop.optimisation.confirmation import confirm_candidate, confirm_cell_job
 
     def _emit(frac: float, msg: str, source: str = "optimisation") -> None:
@@ -694,6 +868,10 @@ def optimise_map(
     )
     confirm_jobs: list[tuple[Any, ...]] = []
     n_ops = max(len(ops), 1)
+    bank_dir = str(study_hot_start_bank_dir(study_dir(study.study_id, repo_root)))
+    load_metric = (
+        study.map_axes.load_metric if study.map_axes is not None else "m_o2_g_cycle"
+    )
 
     _emit(0.02, f"Fitting surrogates + searching {len(ops)} map cells…")
     for i, (speed_rpm, load_value) in enumerate(ops):
@@ -722,6 +900,9 @@ def optimise_map(
                     predicted_objective=best.get("predicted_objective"),
                     objective_metric=obj_metric,
                     confirmation_tol=study.stopping.confirmation_tol,
+                    hot_start_bank_dir=bank_dir,
+                    case_id=f"confirm_{speed_rpm:.0f}_{load_value:.3f}",
+                    load_metric=load_metric,
                 )
                 _apply_confirm_to_cell(cell, result, run)
                 _emit(
@@ -744,6 +925,9 @@ def optimise_map(
                         float(study.stopping.confirmation_tol),
                         None,
                         None,
+                        bank_dir,
+                        f"confirm_{speed_rpm:.0f}_{load_value:.3f}",
+                        str(load_metric),
                     )
                 )
         _emit(0.05 + 0.05 * (i + 1) / n_ops, f"Surrogate search [{i + 1}/{len(ops)}]")
@@ -875,6 +1059,7 @@ def confirm_smoothed_maps(
 
     from ui.sweep_runner import effective_sweep_workers
 
+    from noble_loop.hot_start import study_hot_start_bank_dir
     from noble_loop.optimisation.confirmation import confirm_cell_job
 
     def _emit(frac: float, msg: str, source: str = "optimisation") -> None:
@@ -893,6 +1078,10 @@ def confirm_smoothed_maps(
     if shard is not None:
         task_id, n_shards = int(shard[0]), max(1, int(shard[1]))
         cells = cells[task_id::n_shards]
+    bank_dir = str(study_hot_start_bank_dir(study_dir(study.study_id, repo_root)))
+    load_metric = (
+        study.map_axes.load_metric if study.map_axes is not None else "m_o2_g_cycle"
+    )
     jobs: list[tuple[Any, ...]] = []
     for i, cell in enumerate(cells):
         decision = cell.decision_smoothed or cell.decision_raw
@@ -912,6 +1101,9 @@ def confirm_smoothed_maps(
                 float(study.stopping.confirmation_tol),
                 None,
                 None,
+                bank_dir,
+                f"smooth_{cell.speed_rpm:.0f}_{cell.load_value:.3f}",
+                str(load_metric),
             )
         )
 
@@ -1023,7 +1215,7 @@ def add_adaptive_samples(
     start_i = len(study.samples)
     for j, dec in enumerate(new_decs):
         n_rpm, load = ops[j % max(len(ops), 1)] if ops else (2000.0, 8.0)
-        case_id, h, errs = prepare_case(
+        case_id, h, errs, locked = prepare_case(
             index=start_i + j,
             cfg=cfg,
             model_version=study.model_version,
@@ -1039,7 +1231,7 @@ def add_adaptive_samples(
                 input_hash=h,
                 speed_rpm=n_rpm,
                 load_value=load,
-                decision=dec,
+                decision=locked,
                 model_version=study.model_version,
                 created_at=now,
                 status=FeasibilityClass.INVALID_INPUT if errs else FeasibilityClass.PENDING,
@@ -1102,3 +1294,118 @@ def export_current(study: OptimisationStudy, repo_root: Path | None = None, *, d
     study.stage = StudyStage.EXPORT
     save_study(study, repo_root)
     return paths
+
+
+def sample_case_dir(study_id: str, case_id: str, repo_root: Path | None = None) -> Path:
+    """Directory for on-demand crank-angle archives of one sample."""
+    return study_dir(study_id, repo_root) / "cases" / case_id
+
+
+def _rel_out_dir(path: Path, repo_root: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(Path(repo_root).resolve())).replace("\\", "/")
+    except ValueError:
+        return str(path)
+
+
+def get_sample(study: OptimisationStudy, case_id: str) -> SampleCase:
+    case = next((s for s in study.samples if s.case_id == case_id), None)
+    if case is None:
+        raise KeyError(case_id)
+    return case
+
+
+def sample_cycle_status(
+    study: OptimisationStudy,
+    case_id: str,
+    *,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Return sample detail + whether a cached ``cycle.csv`` exists (no re-sim)."""
+    root = Path(repo_root) if repo_root else Path.cwd()
+    case = get_sample(study, case_id)
+    out = sample_case_dir(study.study_id, case_id, root)
+    available = (out / "cycle.csv").is_file()
+    return {
+        "case": case.model_dump(mode="json"),
+        "out_dir": _rel_out_dir(out, root),
+        "available": available,
+        "from_cache": available,
+    }
+
+
+def ensure_sample_cycle_traces(
+    study: OptimisationStudy,
+    case_id: str,
+    *,
+    repo_root: Path | None = None,
+    force: bool = False,
+    max_cycles: int | None = None,
+    ca_step_deg: float | None = None,
+    progress: Any | None = None,
+) -> dict[str, Any]:
+    """Ensure crank-angle archives exist for one sample (re-sim if needed).
+
+    Sampling only stores KPI scalars. Viewing P-theta etc. re-runs the engine once
+    for this case and writes ``cycle.csv`` under ``cases/<case_id>/``.
+    """
+    from noble_loop.diagnostics import export_sweep_point_ca
+    from noble_loop.optimisation.case_builder import apply_decision_to_config
+    from ui.sweep_runner import run_operating_point
+
+    root = Path(repo_root) if repo_root else Path.cwd()
+    case = get_sample(study, case_id)
+    out = sample_case_dir(study.study_id, case_id, root)
+    cycle_csv = out / "cycle.csv"
+    if cycle_csv.is_file() and not force:
+        return {
+            "case": case.model_dump(mode="json"),
+            "out_dir": _rel_out_dir(out, root),
+            "available": True,
+            "from_cache": True,
+            "message": "Using cached crank-angle traces.",
+        }
+
+    if progress is not None:
+        progress(f"Re-simulating {case_id} for crank-angle traces…")
+
+    cfg = SimulatorConfig.model_validate(study.baseline_config)
+    decision = dict(case.decision)
+    spark = decision.get("spark_timing_deg_aTDC")
+    p_bar = decision.get("system_pressure_bar")
+    from noble_loop.optimisation.evaluator import load_kwargs_for_metric
+
+    load_metric = (
+        study.map_axes.load_metric if study.map_axes is not None else "m_o2_g_cycle"
+    )
+    load_kw = load_kwargs_for_metric(load_metric, float(case.load_value))
+    point_cfg = apply_decision_to_config(
+        cfg,
+        decision,
+        speed_rpm=float(case.speed_rpm),
+        max_cycles=max_cycles,
+        ca_step_deg=ca_step_deg,
+        **load_kw,
+    )
+    _row, result = run_operating_point(
+        point_cfg,
+        mode="fired",
+        speed_rpm=float(case.speed_rpm),
+        system_pressure_Pa=float(p_bar) * 1e5 if p_bar is not None else None,
+        spark_timing_deg_aTDC=float(spark) if spark is not None else None,
+        max_cycles=max_cycles,
+        ca_step_deg=ca_step_deg,
+        progress=progress,
+        log_engine_cycles=False,
+        **load_kw,
+    )
+    export_sweep_point_ca(result, out)
+    if progress is not None:
+        progress(f"Wrote crank-angle archive → {_rel_out_dir(out, root)}")
+    return {
+        "case": case.model_dump(mode="json"),
+        "out_dir": _rel_out_dir(out, root),
+        "available": True,
+        "from_cache": False,
+        "message": "Crank-angle traces simulated and cached for this case.",
+    }

@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 from noble_loop.optimisation.schema import DecisionVariable
-from noble_loop.optimisation.variables import phase1_supported_keys
+from noble_loop.optimisation.variables import (
+    VALVE_PHASE_PAIRS,
+    apply_fixed_valve_durations,
+    phase1_supported_keys,
+    valve_pair_duration_deg,
+)
 
 
 def validate_bounds(
@@ -26,8 +31,13 @@ def validate_bounds(
     return errs
 
 
-def validate_valve_events(decision: dict[str, float], baseline: dict[str, float] | None = None) -> list[str]:
-    """Enforce basic valve-event ordering on a 720° cycle."""
+def validate_valve_events(
+    decision: dict[str, float],
+    baseline: dict[str, float] | None = None,
+    *,
+    variables: list[DecisionVariable] | None = None,
+) -> list[str]:
+    """Enforce valve-event ordering and fixed open durations when both ends are set."""
     base = dict(baseline or {})
     base.update(decision)
     errs: list[str] = []
@@ -40,17 +50,28 @@ def validate_valve_events(decision: dict[str, float], baseline: dict[str, float]
     ivo, ivc = g("ivo_deg"), g("ivc_deg")
     evo, evc = g("evo_deg"), g("evc_deg")
     if ivo is not None and ivc is not None:
-        # IVO typically ~340, IVC ~580 → open duration positive wrapping 720
-        duration = (ivc - ivo) % 720.0
+        duration = ivc - ivo
         if duration < 60.0 or duration > 320.0:
             errs.append(f"intake open duration {duration:.1f}° outside [60, 320]")
     if evo is not None and evc is not None:
-        duration = (evc - evo) % 720.0
+        duration = evc - evo
         if duration < 60.0 or duration > 320.0:
             errs.append(f"exhaust open duration {duration:.1f}° outside [60, 320]")
-    if evo is not None and ivo is not None and evo >= ivo and (ivo - evo) % 720 < 10:
-        # soft check — overlap extreme; keep advisory only via empty for Phase 1 hard
-        pass
+
+    if variables is not None:
+        for open_k, close_k in VALVE_PHASE_PAIRS:
+            o, c = g(open_k), g(close_k)
+            if o is None or c is None:
+                continue
+            want = valve_pair_duration_deg(variables, open_k, close_k)
+            if want is None:
+                continue
+            got = float(c) - float(o)
+            if abs(got - float(want)) > 1e-3:
+                errs.append(
+                    f"{close_k} must stay {want:.3f}° after {open_k} "
+                    f"(got {got:.3f}°; fixed cam duration)"
+                )
     return errs
 
 
@@ -75,4 +96,7 @@ def validate_decision(
     *,
     baseline: dict[str, float] | None = None,
 ) -> list[str]:
-    return validate_bounds(decision, variables) + validate_valve_events(decision, baseline)
+    locked = apply_fixed_valve_durations(decision, variables)
+    return validate_bounds(locked, variables) + validate_valve_events(
+        locked, baseline, variables=variables
+    )

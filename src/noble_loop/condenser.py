@@ -114,7 +114,7 @@ class CondenserModel:
     """
 
     water_species: str = "H2O"
-    time_constant_s: float = 0.05
+    time_constant_s: float = 0.5
     efficiency: float = 1.0
     wall_temperature_K: float = 320.0
     max_rate_1_per_s: float = 50.0
@@ -140,12 +140,18 @@ class CondenserModel:
         mdot_in: float = 0.0,
         Y_in: dict[str, float] | None = None,
         mdot_out: float = 0.0,
+        dt_s: float | None = None,
     ) -> tuple[float, float]:
         """Return (mdot_liquid_kg_s, h_removed_J_per_kg).
 
         Perfect dryer: drain CV water on timescale ``τ``, and also strip any
         water that would leave with a recycle outflow (``mdot_out · y_H2O``)
         so wet gas cannot bypass the knockout into the intake manifold.
+
+        Rate is hard-capped so one integration step cannot remove more H₂O than
+        exists in the CV (``min(m_H2O·max_rate, m_H2O/dt)`` when ``dt_s`` is
+        given). That preserves molecule/mass conservation: condensate is only
+        water that is actually present.
 
         ``mdot_in`` / ``Y_in`` / ``P`` kept for call-site compatibility.
         """
@@ -165,6 +171,9 @@ class CondenserModel:
         # Inventory drain + prevent wet recycle bypass
         mdot = eta * (m_h2o / tau + mdot_out * y_w)
         mdot = min(mdot, m_h2o * float(self.max_rate_1_per_s))
+        if dt_s is not None and float(dt_s) > 0.0:
+            # Explicit-step ceiling: cannot empty more than the inventory in dt.
+            mdot = min(mdot, m_h2o / float(dt_s))
 
         if mdot <= 1e-12:
             return 0.0, 0.0
@@ -181,18 +190,45 @@ def fold_condensation(
     h_remove: float,
     sp: tuple[str, ...],
     water: str = "H2O",
-) -> tuple[float, float, np.ndarray]:
+    *,
+    dt_s: float | None = None,
+    max_rate_1_per_s: float = 50.0,
+) -> tuple[float, float, np.ndarray, float]:
     """Apply pure-H2O condensate drain to CV rates (outflow of condensed water).
 
     ``ds`` are per-species *mass* rates (all tracked species). ``h_remove`` must
     be the vapour specific enthalpy in the same reference as the CV internal
     energy (typically Cantera H₂O(g) at the bulk gas T).
+
+    ``mdot_c`` is clamped to the H₂O actually present so the drain cannot drive
+    water negative and steal mass from other species on the next pack/unpack.
+
+    Returns ``(dm, dU, ds, mdot_applied)``.
     """
-    del mass, Y
     if mdot_c <= 0.0:
-        return dm, dU, ds
+        return dm, dU, ds, 0.0
+
+    if isinstance(Y, dict):
+        y_w = max(0.0, float(Y.get(water, 0.0)))
+    else:
+        Y_arr = np.asarray(Y, dtype=float)
+        try:
+            wi = sp.index(water)
+            y_w = max(0.0, float(Y_arr[wi])) if wi < Y_arr.shape[0] else 0.0
+        except ValueError:
+            y_w = 0.0
+    m_h2o = max(0.0, float(mass) * y_w)
+    if m_h2o <= 1e-15:
+        return dm, dU, ds, 0.0
+
+    mdot_c = min(float(mdot_c), m_h2o * float(max_rate_1_per_s))
+    if dt_s is not None and float(dt_s) > 0.0:
+        mdot_c = min(mdot_c, m_h2o / float(dt_s))
+    if mdot_c <= 1e-12:
+        return dm, dU, ds, 0.0
+
     ds2 = np.asarray(ds, dtype=float).copy()
     water_idx = next((i for i, name in enumerate(sp) if name == water), -1)
     if water_idx >= 0:
         ds2[water_idx] -= mdot_c
-    return dm - mdot_c, dU - mdot_c * h_remove, ds2
+    return dm - mdot_c, dU - mdot_c * h_remove, ds2, float(mdot_c)

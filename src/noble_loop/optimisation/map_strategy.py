@@ -7,7 +7,10 @@ from typing import Any
 import numpy as np
 
 from noble_loop.optimisation.schema import DecisionVariable, MapCell
-from noble_loop.optimisation.variables import enabled_variables
+from noble_loop.optimisation.variables import (
+    apply_fixed_valve_durations,
+    free_decision_variables,
+)
 
 
 def _grid_index(cells: list[MapCell]) -> tuple[np.ndarray, np.ndarray, dict[tuple[int, int], int]]:
@@ -28,7 +31,7 @@ def neighbour_gradient_violations(
     use: str = "raw",
 ) -> list[dict[str, Any]]:
     """Report adjacent-cell deltas that exceed max_neighbour_delta."""
-    enabled = enabled_variables(variables)
+    enabled = free_decision_variables(variables)
     speeds, loads, index = _grid_index(cells)
     violations: list[dict[str, Any]] = []
     for v in enabled:
@@ -77,7 +80,7 @@ def smooth_map_cells(
     """
     if not cells:
         return cells
-    enabled = enabled_variables(variables)
+    enabled = free_decision_variables(variables)
     keys = [v.key for v in enabled]
     speeds, loads, index = _grid_index(cells)
     # Working arrays
@@ -139,6 +142,7 @@ def smooth_map_cells(
             for key in keys
             if not np.isnan(fields[key][si, li])
         }
+        smoothed = apply_fixed_valve_durations(smoothed, variables)
         # Never overwrite raw
         out.append(
             c.model_copy(

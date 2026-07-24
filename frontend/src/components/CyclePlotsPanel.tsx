@@ -90,7 +90,30 @@ function renderPlot(
   const yAxis =
     def.id === 'tau_ignition'
       ? { ...baseAxis(def.yTitle), type: 'log' as const, title: axisTitle(def.yTitle) as never }
-      : { ...baseAxis(def.yTitle), title: axisTitle(def.yTitle) as never };
+      : def.id === 'I_knock'
+        ? {
+            ...baseAxis(def.yTitle),
+            title: axisTitle(def.yTitle) as never,
+            rangemode: 'tozero' as const,
+            // Never pin ymax at 1 — Livengood–Wu I routinely exceeds the knock threshold.
+            autorange: true as const,
+          }
+        : { ...baseAxis(def.yTitle), title: axisTitle(def.yTitle) as never };
+
+  const knockShapes =
+    def.id === 'I_knock'
+      ? [
+          {
+            type: 'line' as const,
+            xref: 'paper' as const,
+            x0: 0,
+            x1: 1,
+            y0: 1,
+            y1: 1,
+            line: { color: '#6b7280', width: 1.2, dash: 'dash' as const },
+          },
+        ]
+      : [];
 
   return (
     <PlotContainer
@@ -106,6 +129,24 @@ function renderPlot(
           ...crankAngleAxis(plot.period_deg),
         },
         yaxis: yAxis,
+        shapes: [...(extras.shapes ?? []), ...knockShapes],
+        annotations: [
+          ...(extras.annotations ?? []),
+          ...(def.id === 'I_knock'
+            ? [
+                {
+                  xref: 'paper' as const,
+                  x: 1.01,
+                  y: 1,
+                  yref: 'y' as const,
+                  text: 'I = 1',
+                  showarrow: false,
+                  font: { size: 10, color: '#6b7280' },
+                  xanchor: 'left' as const,
+                },
+              ]
+            : []),
+        ],
         showlegend: traces.length > 1,
       }}
     />

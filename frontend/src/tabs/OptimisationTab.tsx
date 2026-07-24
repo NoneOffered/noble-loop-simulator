@@ -11,20 +11,28 @@ import {
   TextArea,
   TextInput,
   Toggle,
+  Checkbox,
   Tag,
 } from '@carbon/react';
 import { api, type JobRecord } from '../api/client';
 import { useAppStore } from '../store/appStore';
 import { PlotContainer } from '../components/PlotContainer';
 import { PlotPicker } from '../components/PlotPicker';
+import { SampleCaseDetailModal } from '../components/SampleCaseDetailModal';
+import { SampleTableModal } from '../components/SampleTableModal';
 import { jobEtaLabel } from '../lib/jobEta';
+import { FIG_HEIGHT_MAP } from '../charts/publicationStyle';
 import {
   OPT_MAP_QUANTITIES,
+  LOAD_METRIC_DEFS,
+  MAP_Y_AXIS_OPTIONS,
   buildOptimisedMapQuantities,
   buildSamplingMapQuantities,
   limitingConstraintMap,
+  loadMetricDef,
   optimisationHeatmap,
   samplesAsMapCells,
+  type MapYAxisId,
 } from '../charts/optimisationMaps';
 
 const STAGES = [
@@ -60,15 +68,15 @@ const STAGES = [
     label: '4. Constraints',
     title: 'Engineering constraints',
     summary:
-      'Hard (and advisory) limits such as peak pressure, knock integral, and convergence. Infeasible cases are excluded from the surrogate fit. Editing limits reclassifies completed samples immediately (no engine re-run). Use Clear run cache to discard the sample plan if you need a fresh Prepare + Submit.',
-    doNext: 'Enable the limits you need, edit values (commit on blur), then continue to sampling.',
+      'Hard (and advisory) limits such as peak pressure and knock. Editing limits reclassifies completed samples immediately (no engine re-run). Non-convergence can optionally be kept in the surrogate fit. Use Clear run cache only if you need a fresh Prepare + Submit.',
+    doNext: 'Adjust limits if needed, then continue — completed samples are not re-run.',
     next: 'sampling',
   },
   {
     id: 'sampling',
     label: '5. Sampling',
     title: 'Sampling & simulations',
-      summary:
+    summary:
       'Build a set of decision samples and run the engine at each. With HPC=hamilton, each case is a 1-core Slurm array task (any free node; concurrency from partition idle / Workers). With Local, they use a process pool on this machine. Leave synthetic off for real physics.',
     doNext: 'Prepare the sample plan, then Submit simulations. When enough cases finish, continue to surrogates.',
     next: 'surrogate',
@@ -78,8 +86,8 @@ const STAGES = [
     label: '6. Surrogates',
     title: 'Surrogate models',
     summary:
-      'Fast approximate models of engine responses (efficiency, constraints, …) fitted to the completed samples so the map search does not need a full sim at every trial. Fitting stays on this machine (cheap).',
-    doNext: 'Choose a surrogate type and Fit. Check quality metrics, then continue to optimisation.',
+      'Fit response surfaces on completed samples (no new engine runs). Change objectives anytime, then re-fit — map search uses existing KPIs.',
+    doNext: 'Choose a surrogate type and Fit. Check quality metrics, then continue to map search.',
     next: 'optimisation',
   },
   {
@@ -87,8 +95,8 @@ const STAGES = [
     label: '7. Optimise',
     title: 'Map optimisation',
     summary:
-      'At each map cell, search the decision space on the surrogates, then re-run the full engine on the best candidate to confirm feasibility. Confirmation uses the same Hamilton 1-core job-array model as sampling.',
-    doNext: 'Run map optimisation + confirmation. When it finishes you will move to map review.',
+      'Search each speed–load cell on the surrogates. Surrogate-only search does not re-run sampling. Optional full-model confirmation simulates the chosen candidate at each cell.',
+    doNext: 'Run surrogate map search (cheap). Confirm with the full model only when you want verification.',
     next: 'map_review',
   },
   {
@@ -112,9 +120,47 @@ const STAGES = [
 ] as const;
 
 type StageId = (typeof STAGES)[number]['id'];
+type StudyView = 'full' | 'lean' | 'maps';
+
+/** Lean keeps slim samples; maps drops samples (map review only needs map_cells). */
+function studyViewForStage(s: StageId): StudyView {
+  return s === 'map_review' || s === 'confirmation' ? 'maps' : 'lean';
+}
+
+function applyClientView(
+  study: Record<string, unknown>,
+  view: StudyView,
+): Record<string, unknown> {
+  if (view === 'maps') {
+    return { ...study, samples: [], _view: 'maps' };
+  }
+  return study;
+}
 
 const DISCLAIMER =
   'These maps are numerically optimised predictions from the specified engine model — not an experimentally validated calibration.';
+
+const SAMPLE_STATUS_TAGS: {
+  id: string;
+  label: string;
+  type: 'green' | 'red' | 'magenta' | 'purple' | 'warm-gray' | 'cool-gray' | 'blue' | 'cyan';
+}[] = [
+  { id: 'feasible', label: 'Feasible', type: 'green' },
+  { id: 'engineering_constraint_violation', label: 'Constraint', type: 'red' },
+  { id: 'numerical_non_convergence', label: 'Non-conv.', type: 'magenta' },
+  { id: 'incomplete_result', label: 'Incomplete', type: 'purple' },
+  { id: 'pending', label: 'Pending', type: 'cool-gray' },
+  { id: 'hpc_infrastructure_failure', label: 'HPC fail', type: 'warm-gray' },
+  { id: 'invalid_input', label: 'Invalid', type: 'warm-gray' },
+];
+
+/** Statuses that can be reset + re-queued (pending is already handled by Submit). */
+const RERUN_STATUS_OPTIONS = SAMPLE_STATUS_TAGS.filter((t) => t.id !== 'pending');
+
+const DEFAULT_RERUN_STATUSES = new Set([
+  'incomplete_result',
+  'numerical_non_convergence',
+]);
 
 function num(v: unknown, fallback = 0): number {
   const n = Number(v);
@@ -130,9 +176,11 @@ const DECISION_SHORT_LABELS: Record<string, string> = {
   system_pressure_bar: 'P_sys',
 };
 
+const VALVE_CLOSE_KEYS = new Set(['ivc_deg', 'evc_deg']);
+
 function enabledDecisionColumns(variables: Record<string, unknown>[]) {
   return variables
-    .filter((v) => Boolean(v.enabled))
+    .filter((v) => Boolean(v.enabled) && !v.ui_hidden && !VALVE_CLOSE_KEYS.has(String(v.key)))
     .map((v) => {
       const key = String(v.key);
       return {
@@ -195,6 +243,7 @@ export function OptimisationTab() {
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [canReattach, setCanReattach] = useState(false);
   const [plan, setPlan] = useState<Record<string, unknown> | null>(null);
   const [quality, setQuality] = useState<Record<string, unknown> | null>(null);
   const [useMock, setUseMock] = useState(false);
@@ -210,10 +259,19 @@ export function OptimisationTab() {
   const [decisionField, setDecisionField] = useState<
     'decision_raw' | 'decision_smoothed' | 'decision_confirmed'
   >('decision_raw');
+  const [mapAsContour, setMapAsContour] = useState(false);
+  const [mapYAxis, setMapYAxis] = useState<MapYAxisId>('load_value');
   const [selectedCell, setSelectedCell] = useState<Record<string, unknown> | null>(null);
+  const [selectedSample, setSelectedSample] = useState<Record<string, unknown> | null>(null);
+  const [sampleTableOpen, setSampleTableOpen] = useState(false);
+  const [rerunStatuses, setRerunStatuses] = useState<Set<string>>(
+    () => new Set(DEFAULT_RERUN_STATUSES),
+  );
 
   const studyId = study ? String(study.study_id ?? '') : '';
   const studyIdRef = useRef(studyId);
+  const stageRef = useRef<StageId>(stage);
+  const studyViewRef = useRef<StudyView | null>(null);
   const latestStudyRef = useRef<Record<string, unknown> | null>(null);
   const dirtyKeysRef = useRef<Set<string>>(new Set());
   const patchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -222,6 +280,10 @@ export function OptimisationTab() {
   useEffect(() => {
     studyIdRef.current = studyId;
   }, [studyId]);
+
+  useEffect(() => {
+    stageRef.current = stage;
+  }, [stage]);
 
   useEffect(() => {
     latestStudyRef.current = study;
@@ -247,13 +309,39 @@ export function OptimisationTab() {
     study: Record<string, unknown>;
     header: Record<string, unknown>;
   }) => {
-    latestStudyRef.current = res.study;
-    dirtyKeysRef.current.clear();
-    setStudy(res.study);
-    setHeader(res.header);
     const st = String(res.header.stage || res.study.stage || 'setup') as StageId;
+    const view = STAGES.some((s) => s.id === st)
+      ? studyViewForStage(st)
+      : studyViewForStage(stageRef.current);
+    const slim = applyClientView(res.study, view);
+    latestStudyRef.current = slim;
+    dirtyKeysRef.current.clear();
+    setStudy(slim);
+    setHeader(res.header);
     if (STAGES.some((s) => s.id === st)) setStage(st);
   };
+
+  const fetchStudy = useCallback(async (id: string, view?: StudyView) => {
+    const v = view ?? studyViewForStage(stageRef.current);
+    const res = await api.optGetStudy(id, { view: v });
+    return {
+      ...res,
+      study: applyClientView(res.study, v),
+    };
+  }, []);
+
+  const refreshHamiltonAttach = useCallback(async (id: string) => {
+    if (!id || executor !== 'hamilton') {
+      setCanReattach(false);
+      return;
+    }
+    try {
+      const info = await api.optHamiltonArray(id);
+      setCanReattach(Boolean(info.can_reattach));
+    } catch {
+      setCanReattach(false);
+    }
+  }, [executor]);
 
   const loadStudy = async (id: string) => {
     if (!id) return;
@@ -262,8 +350,15 @@ export function OptimisationTab() {
     setErr(null);
     setStatusMsg('Loading study…');
     try {
-      const res = await api.optGetStudy(id);
+      const lean = await fetchStudy(id, 'lean');
+      const st = String(lean.header.stage || lean.study.stage || 'setup') as StageId;
+      const view =
+        STAGES.some((s) => s.id === st) ? studyViewForStage(st) : ('lean' as StudyView);
+      const res = view === 'lean' ? lean : await fetchStudy(id, view);
+      studyViewRef.current = view;
+      setSampleTableOpen(false);
       applyStudy(res);
+      await refreshHamiltonAttach(id);
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -316,6 +411,8 @@ export function OptimisationTab() {
         setQuality(null);
         setExportPaths(null);
         setSelectedCell(null);
+        setSelectedSample(null);
+        setSampleTableOpen(false);
         setStage('setup');
       }
       await refreshLists();
@@ -348,9 +445,10 @@ export function OptimisationTab() {
       try {
         const res = await api.optPatchStudy(id, payload);
         if (studyIdRef.current !== id) return;
+        const view = studyViewForStage(stageRef.current);
         if (dirtyKeysRef.current.size > 0) {
           // Newer local edits landed while the request was in flight — keep them.
-          const merged = { ...res.study };
+          const merged = applyClientView({ ...res.study }, view);
           const latest = latestStudyRef.current;
           if (latest) {
             for (const k of dirtyKeysRef.current) {
@@ -362,13 +460,14 @@ export function OptimisationTab() {
           setHeader(res.header);
           return;
         }
-        latestStudyRef.current = res.study;
-        setStudy(res.study);
+        const slim = applyClientView(res.study, view);
+        latestStudyRef.current = slim;
+        setStudy(slim);
         setHeader(res.header);
       } catch (e) {
         setErr(e instanceof Error ? e.message : String(e));
         try {
-          const res = await api.optGetStudy(id);
+          const res = await fetchStudy(id);
           if (studyIdRef.current === id && dirtyKeysRef.current.size === 0) {
             applyStudy(res);
           }
@@ -418,7 +517,7 @@ export function OptimisationTab() {
       if (sid && Date.now() - lastStudyPoll > 2000) {
         lastStudyPoll = Date.now();
         try {
-          const fresh = await api.optGetStudy(sid);
+          const fresh = await fetchStudy(sid, 'lean');
           setStudy(fresh.study);
           if (fresh.header) setHeader(fresh.header);
         } catch {
@@ -450,7 +549,7 @@ export function OptimisationTab() {
       if (res.message) setStatusMsg(res.message);
       if (res.job) {
         await waitJob(res.job);
-        const fresh = await api.optGetStudy(studyId);
+        const fresh = await fetchStudy(studyId);
         setStudy(fresh.study);
         if (fresh.header) setHeader(fresh.header);
         setStatusMsg(`Finished re-run of ${caseId}`);
@@ -488,10 +587,10 @@ export function OptimisationTab() {
           speed_rpm_min: 2000,
           speed_rpm_max: 2000,
           speed_rpm_n: 1,
-          load_min: 8,
-          load_max: 8,
+          load_min: 0.48,
+          load_max: 0.48,
           load_n: 1,
-          load_metric: 'mdot_o2_g_s',
+          load_metric: 'm_o2_g_cycle',
           load_envelope: [],
         },
       });
@@ -513,7 +612,7 @@ export function OptimisationTab() {
         n_workers: nWorkers,
       });
       await waitJob(job);
-      const final = await api.optGetStudy(sid);
+      const final = await fetchStudy(sid, 'lean');
       applyStudy(final);
       setStage('sampling');
       await refreshLists();
@@ -563,10 +662,10 @@ export function OptimisationTab() {
           speed_rpm_min: 2000,
           speed_rpm_max: 2000,
           speed_rpm_n: 1,
-          load_min: 8,
-          load_max: 8,
+          load_min: 0.48,
+          load_max: 0.48,
           load_n: 1,
-          load_metric: 'mdot_o2_g_s',
+          load_metric: 'm_o2_g_cycle',
           load_envelope: [],
         },
       });
@@ -592,7 +691,7 @@ export function OptimisationTab() {
       setStatusMsg('Optimising + confirming (mock)…');
       const job2 = await api.optOptimise(sid, { use_mock: true, confirm: true });
       await waitJob(job2);
-      const final = await api.optGetStudy(sid);
+      const final = await fetchStudy(sid, 'maps');
       applyStudy(final);
       setStage('map_review');
       await refreshLists();
@@ -623,7 +722,90 @@ export function OptimisationTab() {
   const constraints = (study?.constraints as Record<string, unknown>[]) ?? [];
   const surrogateMetrics = (study?.surrogate_metrics as Record<string, unknown>[]) ?? [];
   const decisionCols = enabledDecisionColumns(variables);
-  const sampleMapCells = useMemo(() => samplesAsMapCells(samples), [samples]);
+  const studyLoadMetric = String(
+    ((study?.map_axes as Record<string, unknown> | undefined)?.load_metric as string) ??
+      'm_o2_g_cycle',
+  );
+  const loadMetricMeta = loadMetricDef(studyLoadMetric);
+  const mapYAxisSelectLabel = (id: MapYAxisId) => {
+    if (id === 'load_value') return `Study load · ${loadMetricMeta.short}`;
+    return MAP_Y_AXIS_OPTIONS.find((o) => o.id === id)?.label ?? id;
+  };
+  const sampleStatusCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const s of samples) {
+      const st = String(s.status || 'pending');
+      counts.set(st, (counts.get(st) ?? 0) + 1);
+    }
+    return counts;
+  }, [samples]);
+  const rerunSelectedCount = useMemo(() => {
+    let n = 0;
+    for (const s of samples) {
+      if (s.excluded) continue;
+      if (rerunStatuses.has(String(s.status || ''))) n += 1;
+    }
+    return n;
+  }, [samples, rerunStatuses]);
+  const selectAllRerunStatuses = () => {
+    setRerunStatuses(new Set(RERUN_STATUS_OPTIONS.map((t) => t.id)));
+  };
+  const clearRerunStatuses = () => {
+    setRerunStatuses(new Set());
+  };
+  const runSelectedStatuses = async () => {
+    if (!studyId || rerunStatuses.size === 0 || rerunSelectedCount === 0) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      const statuses = [...rerunStatuses];
+      const res = await api.optRerunByStatus(studyId, {
+        statuses,
+        use_mock: useMock,
+        n_workers: nWorkers,
+        run_now: true,
+      });
+      setStudy(res.study);
+      setHeader(res.header);
+      if (res.message) setStatusMsg(res.message);
+      if (res.job) {
+        const finished = await waitJob(res.job);
+        const fresh = await fetchStudy(studyId, 'lean');
+        setStudy(fresh.study);
+        setHeader(fresh.header);
+        await refreshHamiltonAttach(studyId);
+        if (
+          finished.state === 'warning' &&
+          Boolean(
+            (finished.result as { detached?: boolean } | null | undefined)?.detached,
+          )
+        ) {
+          setStatusMsg(
+            'UI detached from Hamilton (VPN re-login). Slurm still running — re-login VPN, then Reattach.',
+          );
+        } else {
+          setStatusMsg(
+            `Overwrote and re-ran ${res.reset_case_ids.length} case(s) (${statuses.join(', ')}).`,
+          );
+        }
+      } else {
+        setStatusMsg(
+          `Cleared ${res.reset_case_ids.length} case(s) to pending for overwrite (${statuses.join(', ')}).`,
+        );
+      }
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const sampleMapCells = useMemo(
+    () =>
+      samplesAsMapCells(samples, {
+        includeNonconverged: Boolean(study?.include_nonconverged_in_fit),
+      }),
+    [samples, study?.include_nonconverged_in_fit],
+  );
   const sampleQtyDefs = useMemo(() => buildSamplingMapQuantities(variables), [variables]);
   const mapQtyDefs = useMemo(
     () => buildOptimisedMapQuantities(variables, objectives),
@@ -651,6 +833,35 @@ export function OptimisationTab() {
   const goNext = () => {
     if (stageMeta.next) setStage(stageMeta.next);
   };
+
+  // Drop samples in map review / restore them when leaving (UI memory).
+  useEffect(() => {
+    if (!studyId) {
+      studyViewRef.current = null;
+      return;
+    }
+    const view = studyViewForStage(stage);
+    const prev = studyViewRef.current;
+    studyViewRef.current = view;
+    if (prev == null || prev === view) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        await flushPatchesNow();
+        if (cancelled) return;
+        const res = await fetchStudy(studyId, view);
+        if (cancelled || studyIdRef.current !== studyId) return;
+        latestStudyRef.current = res.study;
+        setStudy(res.study);
+        if (res.header) setHeader(res.header);
+      } catch {
+        /* keep current */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [stage, studyId, fetchStudy]);
 
   return (
     <div className="npl-opt">
@@ -733,6 +944,16 @@ export function OptimisationTab() {
           subtitle={statusMsg}
           lowContrast
           onClose={() => setStatusMsg(null)}
+        />
+      ) : null}
+
+      {canReattach && executor === 'hamilton' && studyId ? (
+        <InlineNotification
+          kind="warning"
+          title="Hamilton detached (expected)"
+          subtitle="Access VPN re-login ~every 12h disconnects the UI from Hamilton. Slurm keeps running. After you re-login to VPN, click Reattach Hamilton job on the Sampling step."
+          lowContrast
+          hideCloseButton
         />
       ) : null}
 
@@ -866,10 +1087,34 @@ export function OptimisationTab() {
                       })
                     }
                   />
+                  <Select
+                    id="opt-load-metric"
+                    labelText="Load / Y-axis metric"
+                    helperText="Defines the map grid Y quantity (O₂ g/cycle, torque, BMEP, …)."
+                    value={studyLoadMetric}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      const def = loadMetricDef(next);
+                      const axes = (study.map_axes as Record<string, unknown>) ?? {};
+                      patch({
+                        map_axes: {
+                          ...axes,
+                          load_metric: next,
+                          // Sensible defaults when switching metric family.
+                          load_min: def.defaultMin,
+                          load_max: def.defaultMax,
+                        },
+                      });
+                    }}
+                  >
+                    {LOAD_METRIC_DEFS.map((d) => (
+                      <SelectItem key={d.id} value={d.id} text={d.label} />
+                    ))}
+                  </Select>
                   <NumberInput
                     id="opt-lmin"
-                    label="Load min [O₂ g/s]"
-                    value={num((study.map_axes as Record<string, number>)?.load_min, 2)}
+                    label={`${loadMetricMeta.short} min`}
+                    value={num((study.map_axes as Record<string, number>)?.load_min, loadMetricMeta.defaultMin)}
                     onChange={(e, state) =>
                       patch({
                         map_axes: {
@@ -881,8 +1126,8 @@ export function OptimisationTab() {
                   />
                   <NumberInput
                     id="opt-lmax"
-                    label="Load max [O₂ g/s]"
-                    value={num((study.map_axes as Record<string, number>)?.load_max, 13)}
+                    label={`${loadMetricMeta.short} max`}
+                    value={num((study.map_axes as Record<string, number>)?.load_max, loadMetricMeta.defaultMax)}
                     onChange={(e, state) =>
                       patch({
                         map_axes: {
@@ -947,8 +1192,8 @@ export function OptimisationTab() {
                   ))}
                 </Select>
                 <p className="npl-opt__field-note">
-                  {String(catalogue?.fixed_note ?? '')} Mixture ratios may appear listed but stay
-                  disabled until that control path is wired.
+                  {String(catalogue?.fixed_note ?? '')} Only valve openings (IVO/EVO) appear here;
+                  closing angles use a fixed duration from the baseline engine config.
                 </p>
                 <table className="npl-data-table">
                   <thead>
@@ -963,8 +1208,27 @@ export function OptimisationTab() {
                     </tr>
                   </thead>
                   <tbody>
-                    {variables.map((v, i) => (
-                      <tr key={String(v.key)}>
+                    {variables
+                      .map((v, i) => ({ v, i }))
+                      .filter(
+                        ({ v }) =>
+                          !v.ui_hidden && !VALVE_CLOSE_KEYS.has(String(v.key)),
+                      )
+                      .map(({ v, i }) => {
+                      const key = String(v.key);
+                      const pairs =
+                        (catalogue?.valve_phase_pairs as
+                          | { open: string; close: string; duration_deg?: number }[]
+                          | undefined) ?? [];
+                      const pair = pairs.find((p) => p.open === key);
+                      const durNote =
+                        pair?.duration_deg != null
+                          ? `Fixed ${pair.close.replace('_deg', '').toUpperCase()} = open + ${Number(pair.duration_deg).toFixed(1)}°`
+                          : v.notes
+                            ? String(v.notes)
+                            : null;
+                      return (
+                      <tr key={key}>
                         <td>
                           <Toggle
                             id={`var-en-${i}`}
@@ -980,14 +1244,19 @@ export function OptimisationTab() {
                             }}
                           />
                         </td>
-                        <td>{String(v.label)}</td>
+                        <td>
+                          {String(v.label)}
+                          {durNote ? (
+                            <div className="npl-opt__field-note">{durNote}</div>
+                          ) : null}
+                        </td>
                         <td>
                           <input
                             className="npl-opt__cell-input"
                             type="number"
                             step="any"
                             disabled={!v.enabled}
-                            key={`${studyId}-${String(v.key)}-lower`}
+                            key={`${studyId}-${key}-lower`}
                             defaultValue={v.lower == null ? '' : num(v.lower)}
                             onBlur={(e) => {
                               const raw = e.target.value;
@@ -1008,7 +1277,7 @@ export function OptimisationTab() {
                             type="number"
                             step="any"
                             disabled={!v.enabled}
-                            key={`${studyId}-${String(v.key)}-upper`}
+                            key={`${studyId}-${key}-upper`}
                             defaultValue={v.upper == null ? '' : num(v.upper)}
                             onBlur={(e) => {
                               const raw = e.target.value;
@@ -1029,7 +1298,7 @@ export function OptimisationTab() {
                             type="number"
                             step="any"
                             disabled={!v.enabled}
-                            key={`${studyId}-${String(v.key)}-default`}
+                            key={`${studyId}-${key}-default`}
                             defaultValue={v.default == null ? '' : num(v.default)}
                             onBlur={(e) => {
                               const raw = e.target.value;
@@ -1051,7 +1320,7 @@ export function OptimisationTab() {
                             step="any"
                             disabled={!v.enabled}
                             title="Max change between adjacent map cells"
-                            key={`${studyId}-${String(v.key)}-delta`}
+                            key={`${studyId}-${key}-delta`}
                             defaultValue={
                               v.max_neighbour_delta == null ? '' : num(v.max_neighbour_delta)
                             }
@@ -1061,7 +1330,9 @@ export function OptimisationTab() {
                               if (raw !== '' && !Number.isFinite(val as number)) return;
                               if (
                                 val ===
-                                (v.max_neighbour_delta == null ? null : num(v.max_neighbour_delta))
+                                (v.max_neighbour_delta == null
+                                  ? null
+                                  : num(v.max_neighbour_delta))
                               )
                                 return;
                               const next = variables.map((x, j) =>
@@ -1074,7 +1345,8 @@ export function OptimisationTab() {
                         </td>
                         <td>{String(v.units)}</td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
                 <div className="npl-opt__footer-actions">
@@ -1101,7 +1373,8 @@ export function OptimisationTab() {
                 </Select>
                 <p className="npl-opt__field-note">
                   Constraint violations are never folded into a soft weighted objective — they stay
-                  hard/advisory filters.
+                  hard/advisory filters. Changing objectives does <strong>not</strong> re-run
+                  sampling; clear stored maps, re-fit surrogates, then re-search maps.
                 </p>
                 <table className="npl-data-table">
                   <thead>
@@ -1196,9 +1469,22 @@ export function OptimisationTab() {
                 <StageGuide stageId="constraints" />
                 <p className="npl-opt__field-note">
                   Edit limit and safety margin, then click outside the field to save. Hard =
-                  must satisfy; advisory = reported but may not block.
+                  must satisfy; advisory = reported but may not block. Edits reclassify completed
+                  samples immediately — no engine re-run.
                 </p>
-                <table className="npl-data-table">
+                <Toggle
+                  id="opt-include-nc"
+                  labelText="Include numerical non-convergence in surrogate / map fit"
+                  toggled={Boolean(study.include_nonconverged_in_fit)}
+                  onToggle={(checked) => {
+                    patch({ include_nonconverged_in_fit: checked });
+                    void flushPatchesNow();
+                  }}
+                />
+                <p className="npl-opt__field-note">
+                  Off (default): only feasible samples train surrogates. On: keep NC cases that still
+                  have KPIs (turns off the min_converged hard constraint).
+                </p>                <table className="npl-data-table">
                   <thead>
                     <tr>
                       <th>On</th>
@@ -1357,9 +1643,14 @@ export function OptimisationTab() {
                   <li>
                     Submit simulations — runs pending cases
                     {executor === 'hamilton'
-                      ? ' on Hamilton (1-core Slurm array tasks on any free nodes; Workers caps concurrency)'
+                      ? ' on Hamilton (1-core Slurm array; multi-day wall). Access VPN re-login ~every 12h disconnects the UI (expected) — Slurm keeps running; re-login VPN then Reattach Hamilton job.'
                       : ' in parallel on this machine (uses available CPUs up to the Workers maximum)'}
                     .
+                  </li>
+                  <li>
+                    Overwrite &amp; re-run — tick Incomplete / Non-conv. (or Select all), then
+                    Overwrite &amp; run selected. Those rows are cleared and re-simulated in place;
+                    feasible and other unchecked cases stay put.
                   </li>
                   <li>Optional: add adaptive infill if coverage is thin.</li>
                   <li>
@@ -1367,110 +1658,221 @@ export function OptimisationTab() {
                     start fresh (Prepare sample plan again, then Submit).
                   </li>
                 </ol>
-                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', marginTop: '0.75rem' }}>
-                  <Button
-                    size="sm"
-                    kind="tertiary"
-                    disabled={busy}
-                    onClick={() => {
-                      void (async () => {
-                        setBusy(true);
-                        try {
-                          const res = await api.optPrepareSampling(studyId);
-                          setStudy(res.study);
-                          setHeader(res.header);
-                          setPlan(res.plan);
-                        } catch (e) {
-                          setErr(e instanceof Error ? e.message : String(e));
-                        } finally {
-                          setBusy(false);
-                        }
-                      })();
-                    }}
-                  >
-                    1. Prepare sample plan
-                  </Button>
-                  <Button
-                    size="sm"
-                    kind="primary"
-                    disabled={busy}
-                    onClick={() => {
-                      void (async () => {
-                        setBusy(true);
-                        try {
-                          const job = await api.optRunSampling(studyId, {
-                            use_mock: useMock,
-                            n_workers: nWorkers,
-                          });
-                          await waitJob(job);
-                          const res = await api.optGetStudy(studyId);
-                          setStudy(res.study);
-                          setHeader(res.header);
-                        } catch (e) {
-                          setErr(e instanceof Error ? e.message : String(e));
-                        } finally {
-                          setBusy(false);
-                        }
-                      })();
-                    }}
-                  >
-                    2. Submit simulations
-                  </Button>
-                  <Button
-                    size="sm"
-                    kind="tertiary"
-                    disabled={busy}
-                    onClick={() => {
-                      void (async () => {
-                        setBusy(true);
-                        try {
-                          const res = await api.optAdaptiveSample(studyId, 8);
-                          setStudy(res.study);
-                          setHeader(res.header);
-                        } catch (e) {
-                          setErr(e instanceof Error ? e.message : String(e));
-                        } finally {
-                          setBusy(false);
-                        }
-                      })();
-                    }}
-                  >
-                    Add adaptive infill (8)
-                  </Button>
-                  <Button
-                    size="sm"
-                    kind="danger--tertiary"
-                    disabled={busy || !studyId}
-                    title="Delete cached results and discard the sample case list"
-                    onClick={() => {
-                      void (async () => {
-                        if (
-                          !window.confirm(
-                            'Clear this study’s run cache and discard the sample case list?\n\n' +
-                              'The table will be empty. Use “Prepare sample plan” to rebuild cases, then Submit.',
-                          )
-                        ) {
-                          return;
-                        }
-                        setBusy(true);
-                        try {
-                          const res = await api.optClearCache(studyId, {
-                            resetSamples: true,
-                            clearPlan: true,
-                          });
-                          setStudy(res.study);
-                          setHeader(res.header);
-                          setPlan(res.plan);
-                        } catch (e) {
-                          setErr(e instanceof Error ? e.message : String(e));
-                        } finally {
-                          setBusy(false);
-                        }
-                      })();
-                    }}
-                  >
-                    Clear run cache
-                  </Button>
+                <div className="npl-opt__samp-actions">
+                  <div className="npl-opt__samp-primary">
+                    <Button
+                      size="sm"
+                      kind="tertiary"
+                      disabled={busy}
+                      onClick={() => {
+                        void (async () => {
+                          setBusy(true);
+                          try {
+                            const res = await api.optPrepareSampling(studyId);
+                            setStudy(res.study);
+                            setHeader(res.header);
+                            setPlan(res.plan);
+                          } catch (e) {
+                            setErr(e instanceof Error ? e.message : String(e));
+                          } finally {
+                            setBusy(false);
+                          }
+                        })();
+                      }}
+                    >
+                      1. Prepare sample plan
+                    </Button>
+                    <Button
+                      size="sm"
+                      kind="primary"
+                      disabled={busy}
+                      onClick={() => {
+                        void (async () => {
+                          setBusy(true);
+                          try {
+                            const submitted = await api.optRunSampling(studyId, {
+                              use_mock: useMock,
+                              n_workers: nWorkers,
+                            });
+                            const finished = await waitJob(submitted);
+                            const res = await fetchStudy(studyId, 'lean');
+                            setStudy(res.study);
+                            setHeader(res.header);
+                            await refreshHamiltonAttach(studyId);
+                            if (
+                              finished.state === 'warning' &&
+                              Boolean(
+                                (finished.result as { detached?: boolean } | null | undefined)
+                                  ?.detached,
+                              )
+                            ) {
+                              setStatusMsg(
+                                'UI detached from Hamilton (VPN re-login). Slurm still running — re-login VPN, then Reattach.',
+                              );
+                            }
+                          } catch (e) {
+                            setErr(e instanceof Error ? e.message : String(e));
+                          } finally {
+                            setBusy(false);
+                          }
+                        })();
+                      }}
+                    >
+                      2. Submit simulations
+                    </Button>
+                    {executor === 'hamilton' ? (
+                      <Button
+                        size="sm"
+                        kind="tertiary"
+                        disabled={busy}
+                        title="Expected after Access VPN ~12h re-login: UI disconnects while Slurm keeps running. Re-login VPN, then click here to resume polling."
+                        onClick={() => {
+                          void (async () => {
+                            setBusy(true);
+                            try {
+                              const submitted = await api.optReattachHamilton(studyId);
+                              const finished = await waitJob(submitted);
+                              const res = await fetchStudy(studyId, 'lean');
+                              setStudy(res.study);
+                              setHeader(res.header);
+                              await refreshHamiltonAttach(studyId);
+                              const detached = Boolean(
+                                (finished.result as { detached?: boolean } | null | undefined)
+                                  ?.detached,
+                              );
+                              if (finished.state === 'warning' && detached) {
+                                setStatusMsg(
+                                  'Still detached — re-login Access VPN, then Reattach again.',
+                                );
+                              } else {
+                                setStatusMsg('Reattached and synced study from Hamilton');
+                                setCanReattach(false);
+                              }
+                            } catch (e) {
+                              setErr(e instanceof Error ? e.message : String(e));
+                            } finally {
+                              setBusy(false);
+                            }
+                          })();
+                        }}
+                      >
+                        Reattach Hamilton job
+                      </Button>
+                    ) : null}
+                    <Button
+                      size="sm"
+                      kind="tertiary"
+                      disabled={busy}
+                      onClick={() => {
+                        void (async () => {
+                          setBusy(true);
+                          try {
+                            const res = await api.optAdaptiveSample(studyId, 8);
+                            setStudy(res.study);
+                            setHeader(res.header);
+                          } catch (e) {
+                            setErr(e instanceof Error ? e.message : String(e));
+                          } finally {
+                            setBusy(false);
+                          }
+                        })();
+                      }}
+                    >
+                      Add adaptive infill (8)
+                    </Button>
+                    <Button
+                      size="sm"
+                      kind="danger--tertiary"
+                      disabled={busy || !studyId}
+                      title="Delete cached results and discard the sample case list"
+                      onClick={() => {
+                        void (async () => {
+                          if (
+                            !window.confirm(
+                              'Clear this study’s run cache and discard the sample case list?\n\n' +
+                                'The table will be empty. Use “Prepare sample plan” to rebuild cases, then Submit.',
+                            )
+                          ) {
+                            return;
+                          }
+                          setBusy(true);
+                          try {
+                            const res = await api.optClearCache(studyId, {
+                              resetSamples: true,
+                              clearPlan: true,
+                            });
+                            setStudy(res.study);
+                            setHeader(res.header);
+                            setPlan(res.plan);
+                          } catch (e) {
+                            setErr(e instanceof Error ? e.message : String(e));
+                          } finally {
+                            setBusy(false);
+                          }
+                        })();
+                      }}
+                    >
+                      Clear run cache
+                    </Button>
+                  </div>
+                  <aside className="npl-opt__rerun-panel" aria-label="Overwrite and re-run by status">
+                    <div className="npl-opt__rerun-panel-head">
+                      <span className="npl-opt__rerun-panel-title">Overwrite &amp; re-run</span>
+                      <div className="npl-opt__rerun-panel-head-actions">
+                        <Button
+                          size="sm"
+                          kind="ghost"
+                          disabled={busy}
+                          onClick={selectAllRerunStatuses}
+                        >
+                          Select all
+                        </Button>
+                        <Button
+                          size="sm"
+                          kind="ghost"
+                          disabled={busy || rerunStatuses.size === 0}
+                          onClick={clearRerunStatuses}
+                        >
+                          Clear
+                        </Button>
+                      </div>
+                    </div>
+                    <p className="npl-opt__rerun-panel-note">
+                      Same case rows — clears cache/outputs, then re-simulates. Feasible and other
+                      unchecked statuses are left alone.
+                    </p>
+                    <div className="npl-opt__rerun-checks">
+                      {RERUN_STATUS_OPTIONS.map((tag) => {
+                        const count = sampleStatusCounts.get(tag.id) ?? 0;
+                        return (
+                          <Checkbox
+                            key={tag.id}
+                            id={`opt-rerun-status-${tag.id}`}
+                            labelText={`${tag.label} (${count})`}
+                            checked={rerunStatuses.has(tag.id)}
+                            disabled={busy || count === 0}
+                            onChange={(_e, { checked }) => {
+                              setRerunStatuses((prev) => {
+                                const next = new Set(prev);
+                                if (checked) next.add(tag.id);
+                                else next.delete(tag.id);
+                                return next;
+                              });
+                            }}
+                          />
+                        );
+                      })}
+                    </div>
+                    <Button
+                      size="sm"
+                      kind="tertiary"
+                      disabled={busy || rerunSelectedCount === 0}
+                      title="Wipe prior results for the ticked statuses and re-run those cases in place"
+                      onClick={() => void runSelectedStatuses()}
+                    >
+                      Overwrite &amp; run selected ({rerunSelectedCount})
+                    </Button>
+                  </aside>
                 </div>
                 {job &&
                 job.kind.includes('optimisation_sampling') &&
@@ -1485,11 +1887,14 @@ export function OptimisationTab() {
                             .find(
                               (m) =>
                                 m.source === 'optimisation' ||
+                                m.source === 'hamilton' ||
                                 /^worker-\d+$/.test(m.source),
                             )?.text ?? '';
                         const eta = jobEtaLabel(job, latest);
                         const base =
-                          latest || `${job.kind} · ${(job.progress * 100).toFixed(0)}%`;
+                          latest ||
+                          job.message ||
+                          `${job.kind} · ${(job.progress * 100).toFixed(0)}%`;
                         return eta ? `${base} · ${eta}` : base;
                       })()}
                       value={Math.round((job.progress ?? 0) * 100)}
@@ -1509,11 +1914,29 @@ export function OptimisationTab() {
                 {sampleMapCells.length > 0 ? (
                   <div style={{ marginTop: '0.75rem' }}>
                     <PlotPicker
-                      title="Sampling map colour axes (pick any)"
+                      title="Sampling map colour axes (max 2 — Plotly memory)"
                       options={sampleQtyDefs.map((q) => ({ id: q.key, label: q.label }))}
                       selected={sampleMapQtys}
                       onChange={setSampleMapQtys}
+                      maxSelected={2}
                     />
+                    <Checkbox
+                      id="opt-sample-map-contour"
+                      labelText="Show as contour plots"
+                      checked={mapAsContour}
+                      onChange={(_e, { checked }) => setMapAsContour(Boolean(checked))}
+                    />
+                    <Select
+                      id="opt-sample-map-yaxis"
+                      labelText="Map Y-axis"
+                      helperText="Study load uses the grid metric. Torque / BMEP remap from sample KPIs; contours fill only inside the run-point hull."
+                      value={mapYAxis}
+                      onChange={(e) => setMapYAxis(e.target.value as MapYAxisId)}
+                    >
+                      {MAP_Y_AXIS_OPTIONS.map((o) => (
+                        <SelectItem key={o.id} value={o.id} text={mapYAxisSelectLabel(o.id)} />
+                      ))}
+                    </Select>
                     <p className="npl-opt__field-note">
                       Each selected quantity is a separate speed–load map. Coloured if any sample
                       at that cell is feasible; grey otherwise. Enabled decisions (spark, IVC,
@@ -1527,6 +1950,9 @@ export function OptimisationTab() {
                         scale: def.scale ?? 1,
                         decisionField: 'decision_raw',
                         title: def.label,
+                        style: mapAsContour ? 'contour' : 'heatmap',
+                        yAxis: mapYAxis,
+                        studyLoadMetric,
                       });
                       return (
                         <PlotContainer
@@ -1536,71 +1962,39 @@ export function OptimisationTab() {
                           data={hm.data}
                           layout={hm.layout}
                           styleTraces={false}
+                          useResizeHandler={false}
+                          height={FIG_HEIGHT_MAP}
                         />
                       );
                     })}
                   </div>
                 ) : null}
-                <div className="npl-opt__scroll">
-                  <table className="npl-data-table">
-                    <thead>
-                      <tr>
-                        <th>Case</th>
-                        <th>N [rpm]</th>
-                        <th>Load</th>
-                        {decisionCols.map((col) => (
-                          <th key={col.key}>{col.label}</th>
-                        ))}
-                        <th>Status</th>
-                        <th>η_b</th>
-                        <th>P_peak</th>
-                        <th>Limiting</th>
-                        <th>Cached</th>
-                        <th />
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {samples.map((s) => {
-                        const outs = (s.outputs as Record<string, number> | undefined) ?? {};
-                        const dec = (s.decision as Record<string, number> | undefined) ?? {};
-                        const cid = String(s.case_id);
-                        return (
-                          <tr key={cid}>
-                            <td>
-                              <code>{cid.slice(0, 18)}</code>
-                            </td>
-                            <td>{num(s.speed_rpm).toFixed(0)}</td>
-                            <td>{num(s.load_value).toFixed(2)}</td>
-                            {decisionCols.map((col) => (
-                              <td key={col.key}>{formatDecisionValue(col.key, dec[col.key])}</td>
-                            ))}
-                            <td>{String(s.status)}</td>
-                            <td>
-                              {outs.eta_brake_thermal != null
-                                ? `${(num(outs.eta_brake_thermal) * 100).toFixed(1)}%`
-                                : '—'}
-                            </td>
-                            <td>
-                              {outs.P_peak_bar != null ? num(outs.P_peak_bar).toFixed(1) : '—'}
-                            </td>
-                            <td>{String(s.limiting_constraint ?? '—')}</td>
-                            <td>{s.cached ? 'yes' : ''}</td>
-                            <td>
-                              <Button
-                                size="sm"
-                                kind="ghost"
-                                disabled={busy || !studyId}
-                                title="Cancel stuck Slurm task if running, reset, and re-run this case"
-                                onClick={() => void rerunSample(cid)}
-                              >
-                                Re-run
-                              </Button>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
+                <div className="npl-opt__sample-summary">
+                  <div className="npl-opt__sample-filter-tags">
+                    {SAMPLE_STATUS_TAGS.map((tag) => {
+                      const count = sampleStatusCounts.get(tag.id) ?? 0;
+                      if (count === 0) return null;
+                      return (
+                        <Tag key={tag.id} type={tag.type} size="sm">
+                          {tag.label} · {count}
+                        </Tag>
+                      );
+                    })}
+                  </div>
+                  <div className="npl-opt__sample-filter-meta">
+                    {samples.length.toLocaleString()} samples in memory
+                    {samples.length > 0
+                      ? ' — open the table to search, filter, and inspect rows.'
+                      : '.'}
+                  </div>
+                  <Button
+                    size="sm"
+                    kind="tertiary"
+                    disabled={samples.length === 0}
+                    onClick={() => setSampleTableOpen(true)}
+                  >
+                    Browse samples…
+                  </Button>
                 </div>
                 <div className="npl-opt__footer-actions">
                   <Button
@@ -1636,8 +2030,19 @@ export function OptimisationTab() {
                 </Select>
                 <p className="npl-opt__field-note">
                   Metrics use a validation split. Install optional deps with{' '}
-                  <code>pip install noble-loop[optimisation]</code> for GPR/RF.
+                  <code>pip install noble-loop[optimisation]</code> for GPR/RF. Fitting uses existing
+                  samples only — change objectives or the non-convergence toggle, then Fit again
+                  (no new engine runs).
                 </p>
+                <Toggle
+                  id="opt-include-nc-surr"
+                  labelText="Include numerical non-convergence in fit"
+                  toggled={Boolean(study.include_nonconverged_in_fit)}
+                  onToggle={(checked) => {
+                    patch({ include_nonconverged_in_fit: checked });
+                    void flushPatchesNow();
+                  }}
+                />
                 <Button
                   size="sm"
                   kind="primary"
@@ -1646,8 +2051,13 @@ export function OptimisationTab() {
                     void (async () => {
                       setBusy(true);
                       try {
+                        await flushPatchesNow();
                         const res = await api.optFitSurrogate(studyId);
-                        setStudy(res.study);
+                        const slim = applyClientView(
+                          res.study,
+                          studyViewForStage(stageRef.current),
+                        );
+                        setStudy(slim);
                         setHeader(res.header);
                         setQuality(res.quality);
                       } catch (e) {
@@ -1717,40 +2127,76 @@ export function OptimisationTab() {
                   onToggle={setUseMock}
                 />
                 <p className="npl-opt__hint" style={{ fontSize: '0.85rem', color: 'var(--npl-muted)' }}>
-                  Surrogate search is cheap; full-model confirmation of each map cell runs in parallel
+                  Surrogate search is cheap and does not re-run sampling. Full-model confirmation of
+                  each map cell runs in parallel
                   {executor === 'hamilton'
                     ? ' on Hamilton (same 1-core job-array model as sampling — any free nodes).'
                     : ' locally (uses available CPUs up to the Workers maximum).'}{' '}
-                  Watch per-worker lines under Diagnostics → Messages.
+                  After changing objectives, re-fit surrogates first, then search maps again.
                 </p>
-                <Button
-                  size="sm"
-                  kind="primary"
-                  disabled={busy}
-                  onClick={() => {
-                    void (async () => {
-                      setBusy(true);
-                      try {
-                        const jobRec = await api.optOptimise(studyId, {
-                          use_mock: useMock,
-                          confirm: true,
-                          n_workers: nWorkers,
-                        });
-                        await waitJob(jobRec);
-                        const res = await api.optGetStudy(studyId);
-                        setStudy(res.study);
-                        setHeader(res.header);
-                        setStage('map_review');
-                      } catch (e) {
-                        setErr(e instanceof Error ? e.message : String(e));
-                      } finally {
-                        setBusy(false);
-                      }
-                    })();
-                  }}
-                >
-                  Run map optimisation + confirmation
-                </Button>
+                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <Button
+                    size="sm"
+                    kind="primary"
+                    disabled={busy}
+                    onClick={() => {
+                      void (async () => {
+                        setBusy(true);
+                        try {
+                          await flushPatchesNow();
+                          const jobRec = await api.optOptimise(studyId, {
+                            use_mock: useMock,
+                            confirm: false,
+                            n_workers: nWorkers,
+                          });
+                          await waitJob(jobRec);
+                          const res = await fetchStudy(studyId, 'maps');
+                          setStudy(res.study);
+                          setHeader(res.header);
+                          setStage('map_review');
+                          setStatusMsg(
+                            'Surrogate map search done — no full-model confirmation. Use “Search maps + full-model confirm” when you want engine verification.',
+                          );
+                        } catch (e) {
+                          setErr(e instanceof Error ? e.message : String(e));
+                        } finally {
+                          setBusy(false);
+                        }
+                      })();
+                    }}
+                  >
+                    Search maps (surrogate only)
+                  </Button>
+                  <Button
+                    size="sm"
+                    kind="tertiary"
+                    disabled={busy}
+                    onClick={() => {
+                      void (async () => {
+                        setBusy(true);
+                        try {
+                          await flushPatchesNow();
+                          const jobRec = await api.optOptimise(studyId, {
+                            use_mock: useMock,
+                            confirm: true,
+                            n_workers: nWorkers,
+                          });
+                          await waitJob(jobRec);
+                          const res = await fetchStudy(studyId, 'maps');
+                          setStudy(res.study);
+                          setHeader(res.header);
+                          setStage('map_review');
+                        } catch (e) {
+                          setErr(e instanceof Error ? e.message : String(e));
+                        } finally {
+                          setBusy(false);
+                        }
+                      })();
+                    }}
+                  >
+                    Search maps + full-model confirm
+                  </Button>
+                </div>
                 {busy ||
                 (job &&
                   (job.kind.includes('optimisation_map') ||
@@ -1766,11 +2212,13 @@ export function OptimisationTab() {
                             .find(
                               (m) =>
                                 m.source === 'optimisation' ||
+                                m.source === 'hamilton' ||
                                 /^worker-\d+$/.test(m.source),
                             )?.text ?? '';
                         const eta = job ? jobEtaLabel(job, latest) : null;
                         const base =
                           latest ||
+                          job?.message ||
                           (job
                             ? `${job.kind} · ${(job.progress * 100).toFixed(0)}%`
                             : 'Starting…');
@@ -1814,12 +2262,57 @@ export function OptimisationTab() {
                   </Select>
                 </div>
                 <PlotPicker
-                  title="Map colour axes (pick any — decisions, objectives, …)"
+                  title="Map colour axes (max 2 — Plotly memory)"
                   options={mapQtyDefs.map((q) => ({ id: q.key, label: q.label }))}
                   selected={mapQtys}
                   onChange={setMapQtys}
+                  maxSelected={2}
                 />
+                <Checkbox
+                  id="opt-map-contour"
+                  labelText="Show as contour plots"
+                  checked={mapAsContour}
+                  onChange={(_e, { checked }) => setMapAsContour(Boolean(checked))}
+                />
+                <Select
+                  id="opt-map-yaxis"
+                  labelText="Map Y-axis"
+                  helperText="Study load uses the optimisation grid. Torque / BMEP remap from cell KPIs; contours fill only inside the run-point hull."
+                  value={mapYAxis}
+                  onChange={(e) => setMapYAxis(e.target.value as MapYAxisId)}
+                >
+                  {MAP_Y_AXIS_OPTIONS.map((o) => (
+                    <SelectItem key={o.id} value={o.id} text={mapYAxisSelectLabel(o.id)} />
+                  ))}
+                </Select>
                 <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <Button
+                    size="sm"
+                    kind="tertiary"
+                    disabled={busy || !mapCells.length}
+                    onClick={() => {
+                      void (async () => {
+                        setBusy(true);
+                        try {
+                          const res = await api.optSmoothMaps(studyId, {
+                            confirm_after: false,
+                            use_mock: useMock,
+                            n_workers: nWorkers,
+                          });
+                          setStudy(
+                            applyClientView(res.study, studyViewForStage(stageRef.current)),
+                          );
+                          if (res.header) setHeader(res.header);
+                        } catch (e) {
+                          setErr(e instanceof Error ? e.message : String(e));
+                        } finally {
+                          setBusy(false);
+                        }
+                      })();
+                    }}
+                  >
+                    Smooth maps (no re-sim)
+                  </Button>
                   <Button
                     size="sm"
                     kind="tertiary"
@@ -1833,9 +2326,11 @@ export function OptimisationTab() {
                             use_mock: useMock,
                             n_workers: nWorkers,
                           });
-                          setStudy(res.study);
+                          setStudy(
+                            applyClientView(res.study, studyViewForStage(stageRef.current)),
+                          );
                           if (res.job) await waitJob(res.job);
-                          const fresh = await api.optGetStudy(studyId);
+                          const fresh = await fetchStudy(studyId, 'maps');
                           setStudy(fresh.study);
                           setHeader(fresh.header);
                         } catch (e) {
@@ -1858,6 +2353,9 @@ export function OptimisationTab() {
                         scale: def.scale ?? 1,
                         decisionField,
                         title: def.label,
+                        style: mapAsContour ? 'contour' : 'heatmap',
+                        yAxis: mapYAxis,
+                        studyLoadMetric,
                       });
                       return (
                         <PlotContainer
@@ -1867,6 +2365,8 @@ export function OptimisationTab() {
                           data={hm.data}
                           layout={hm.layout}
                           styleTraces={false}
+                          useResizeHandler={false}
+                          height={FIG_HEIGHT_MAP}
                         />
                       );
                     })}
@@ -1876,7 +2376,10 @@ export function OptimisationTab() {
                       (when viewing the confirmed decision layer).
                     </p>
                     {(() => {
-                      const lim = limitingConstraintMap(mapCells);
+                      const lim = limitingConstraintMap(mapCells, {
+                        yAxis: mapYAxis,
+                        studyLoadMetric,
+                      });
                       return (
                         <PlotContainer
                           title="Limiting constraint"
@@ -1884,6 +2387,7 @@ export function OptimisationTab() {
                           data={lim.data}
                           layout={lim.layout}
                           styleTraces={false}
+                          useResizeHandler={false}
                         />
                       );
                     })()}
@@ -1894,7 +2398,7 @@ export function OptimisationTab() {
                     <thead>
                       <tr>
                         <th>N [rpm]</th>
-                        <th>Load</th>
+                        <th>{loadMetricMeta.short}</th>
                         {decisionCols.map((col) => (
                           <th key={col.key}>{col.label}</th>
                         ))}
@@ -1955,7 +2459,7 @@ export function OptimisationTab() {
                     <ul style={{ margin: '0.35rem 0 0', paddingLeft: '1.2rem' }}>
                       <li>
                         N={num(selectedCell.speed_rpm).toFixed(0)} rpm, load=
-                        {num(selectedCell.load_value).toFixed(2)} O₂ g/s
+                        {num(selectedCell.load_value).toFixed(2)} O₂ g/cycle
                       </li>
                       <li>Status: {String(selectedCell.status)}</li>
                       <li>
@@ -2039,11 +2543,13 @@ export function OptimisationTab() {
                         });
                         if (res.job) {
                           await waitJob(res.job);
-                          const got = await api.optGetStudy(studyId);
+                          const got = await fetchStudy(studyId, 'maps');
                           setStudy(got.study);
                           setHeader(got.header);
                         } else if (res.study) {
-                          setStudy(res.study);
+                          setStudy(
+                            applyClientView(res.study, studyViewForStage(stageRef.current)),
+                          );
                           if (res.header) setHeader(res.header);
                         }
                       } catch (e) {
@@ -2135,6 +2641,30 @@ export function OptimisationTab() {
           </div>
         </div>
       )}
+      <SampleTableModal
+        open={sampleTableOpen}
+        onClose={() => setSampleTableOpen(false)}
+        samples={samples}
+        decisionCols={decisionCols}
+        loadMetricShort={loadMetricMeta.short}
+        statusTags={SAMPLE_STATUS_TAGS}
+        busy={busy}
+        studyId={studyId}
+        onOpenDetails={(s) => setSelectedSample(s)}
+        onRerun={(cid) => void rerunSample(cid)}
+        formatDecisionValue={formatDecisionValue}
+        num={num}
+      />
+      <SampleCaseDetailModal
+        open={selectedSample != null}
+        studyId={studyId}
+        sample={selectedSample}
+        decisionLabels={Object.fromEntries(
+          variables.map((v) => [String(v.key), String(v.label ?? v.key)]),
+        )}
+        onClose={() => setSelectedSample(null)}
+        waitJob={waitJob}
+      />
     </div>
   );
 }

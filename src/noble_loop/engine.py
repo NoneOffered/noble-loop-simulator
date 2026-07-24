@@ -53,11 +53,12 @@ from noble_loop.valve_timing_map import (
 )
 from noble_loop.valve_timing_opt import ValveTimingOptimizer
 
-# Mass O2 / mass H2 for 2 H2 + O2 → 2 H2O
-_O2_PER_H2_MASS = 8.0
+# Mass O2 / mass H2 for 2 H2 + O2 → 2 H2O (exact MW: 31.9988 / (2·2.016))
+_O2_PER_H2_MASS = 31.9988 / (2.0 * 2.016)
+# Product mass closes exactly: m_H2O = m_H2 + m_O2
+_H2O_PER_H2_MASS = 1.0 + _O2_PER_H2_MASS
 
-
-STOICH_O2_PER_H2_MASS = 8.0
+STOICH_O2_PER_H2_MASS = _O2_PER_H2_MASS
 
 
 def _charge_metrics_at_angle(
@@ -1521,15 +1522,21 @@ class Engine:
                         h2_inj1 += mj
                     elif float(inj.Y.get("O2", 0.0)) > 0.5:
                         o2_inj1 += mj
-                m_cond = 0.5 * (m_c0 + m_c1)
+                # Prefer RK4-accumulated condensate mass from this CA step.
+                if hasattr(ode, "last_condensate_kg_step"):
+                    m_cond_kg = max(float(ode.last_condensate_kg_step), 0.0)
+                    m_cond = m_cond_kg / dt if dt > 0.0 else 0.0
+                else:
+                    m_cond = 0.5 * (m_c0 + m_c1)
+                    m_cond_kg = max(m_cond, 0.0) * dt
                 m_rec = 0.5 * (m_rec0 + m_rec1)
                 m_inj = 0.5 * (m_inj0 + m_inj1)
                 m_h2 = 0.5 * (h2_inj0 + h2_inj1)
                 m_o2 = 0.5 * (o2_inj0 + o2_inj1)
                 # Closed loop: injectant in, condensate out (recycle is internal)
                 self._cycle_mass_in += max(m_inj, 0.0) * dt
-                self._cycle_mass_out += max(m_cond, 0.0) * dt
-                self._cycle_condensate_kg += max(m_cond, 0.0) * dt
+                self._cycle_mass_out += m_cond_kg
+                self._cycle_condensate_kg += m_cond_kg
                 self._cycle_h2_in_kg += max(m_h2, 0.0) * dt
                 self._cycle_o2_in_kg += max(m_o2, 0.0) * dt
                 # Enthalpy streams (absolute Cantera reference) for first-law ledger
@@ -1539,13 +1546,13 @@ class Engine:
                     mj = float(ode.last_injection_mdot.get(inj.id, 0.0))
                     if mj > 0.0:
                         self._cycle_H_inject_J += mj * float(inj.h_J_per_kg) * dt
-                if m_cond > 0.0 and self.condenser is not None:
+                if m_cond_kg > 0.0 and self.condenser is not None:
                     h_rm = float(
                         self.condenser_model.enthalpy_removed_J_per_kg(
                             float(self.condenser.state.T)
                         )
                     )
-                    self._cycle_H_condensate_J += max(m_cond, 0.0) * h_rm * dt
+                    self._cycle_H_condensate_J += m_cond_kg * h_rm
                 if m_rec > 0.0 and self.condenser is not None:
                     Y_cd = self.condenser.state.Y
                     self._cycle_recycle_kg += m_rec * dt
@@ -1699,8 +1706,8 @@ class Engine:
                 return float(np.mean(series)) if series else float("nan")
 
             fuel_burned_kg = float(sum(c.fuel_consumed_kg for c in self.cylinders))
-            # 2 H2 + O2 → 2 H2O: mass H2O / mass H2 = 18.01528/2.016 ≈ 8.937
-            h2o_from_combustion_kg = fuel_burned_kg * (18.01528 / 2.016)
+            # 2 H2 + O2 → 2 H2O (exact MW mass ratios; matches stoich_burn)
+            h2o_from_combustion_kg = fuel_burned_kg * _H2O_PER_H2_MASS
             o2_from_combustion_kg = fuel_burned_kg * _O2_PER_H2_MASS
 
             entry: dict[str, Any] = {
@@ -2005,6 +2012,13 @@ class Engine:
             getattr(cfg.numerics, "stop_on_convergence", True)
         )
         summary["ca_step_deg"] = float(dtheta)
+        # Weak / KPI convergence: state vector may chatter (EM–condenser) while
+        # cycle-mean P_im, P_em and η settle. Does not early-stop the cycle loop.
+        from noble_loop.convergence import kpi_stability
+
+        kpi_info = kpi_stability(convergence_history)
+        summary["kpi_convergence"] = kpi_info
+        summary["kpi_converged"] = bool(kpi_info.get("converged"))
         if timing_opt is not None:
             summary["valve_timing_opt"] = {
                 "enabled": True,
@@ -2023,11 +2037,25 @@ class Engine:
                 "parallel_maps": parallel_map_report,
             }
         if not converged:
-            summary["warning"] = (
-                f"Did not converge within {max_cycles} cycles "
-                f"(max rel state diff={max_diff:.3e}, tol={cfg.numerics.convergence_rel_tol})"
-            )
-            _log(f"Finished WITHOUT convergence | cycles={len(residuals)} | {summary['warning']}")
+            if summary["kpi_converged"]:
+                summary["warning"] = (
+                    f"State not converged within {max_cycles} cycles "
+                    f"(max rel state diff={max_diff:.3e}, tol={cfg.numerics.convergence_rel_tol}); "
+                    "KPI cycle means stable (weak convergence)"
+                )
+                _log(
+                    f"Finished WEAK KPI convergence | cycles={len(residuals)} | "
+                    f"{summary['warning']}"
+                )
+            else:
+                summary["warning"] = (
+                    f"Did not converge within {max_cycles} cycles "
+                    f"(max rel state diff={max_diff:.3e}, tol={cfg.numerics.convergence_rel_tol})"
+                )
+                _log(
+                    f"Finished WITHOUT convergence | cycles={len(residuals)} | "
+                    f"{summary['warning']}"
+                )
         else:
             _log(
                 f"Finished converged | cycles={len(residuals)} | "

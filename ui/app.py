@@ -92,36 +92,45 @@ def _render_loop_fill_inputs(cfg) -> tuple[float, float]:
 
 
 def _render_load_input(cfg) -> float:
-    """O₂ injector rate [g/s]; H₂ = ṁ_O₂ / 8 (stoich mass)."""
+    """O₂ dose [g/cycle]; H₂ = ṁ_O₂ / 8 (stoich mass)."""
     from ui.sweep_runner import (
+        STANDARD_O2_G_CYCLE,
         STANDARD_O2_MDOT_G_S,
         mdots_from_load,
+        o2_g_cycle_from_g_s,
         o2_mass_fraction_in_intake_flow,
     )
 
-    # Migrate old session key (O₂ %) if present from a prior UI version.
-    if "mdot_o2_g_s" not in st.session_state:
-        legacy = st.session_state.pop("load_pct", None)
-        if legacy is not None and float(legacy) <= 80.0:
-            st.session_state["mdot_o2_g_s"] = float(STANDARD_O2_MDOT_G_S)
+    # Migrate old session keys (O₂ % or absolute g/s) if present from a prior UI version.
+    if "m_o2_g_cycle" not in st.session_state:
+        legacy_gs = st.session_state.pop("mdot_o2_g_s", None)
+        legacy_pct = st.session_state.pop("load_pct", None)
+        rpm = float(cfg.engine.speed_rpm)
+        if legacy_gs is not None:
+            st.session_state["m_o2_g_cycle"] = float(
+                o2_g_cycle_from_g_s(float(legacy_gs), rpm)
+            )
+        elif legacy_pct is not None and float(legacy_pct) <= 80.0:
+            st.session_state["m_o2_g_cycle"] = float(STANDARD_O2_G_CYCLE)
         else:
-            st.session_state["mdot_o2_g_s"] = float(STANDARD_O2_MDOT_G_S)
+            st.session_state["m_o2_g_cycle"] = float(STANDARD_O2_G_CYCLE)
 
-    o2_g_s = st.number_input(
-        "O₂ injection [g/s]",
+    o2_g_cyc = st.number_input(
+        "O₂ dose [g/cycle]",
         min_value=0.0,
-        max_value=100.0,
-        step=0.5,
-        key="mdot_o2_g_s",
+        max_value=5.0,
+        step=0.05,
+        key="m_o2_g_cycle",
         help=(
-            "Absolute O₂ injector mass flow. H₂ is set to ṁ_O₂ / 8 (stoichiometric mass). "
-            "Rates are held fixed during the run. "
-            f"Default full load ≈ {STANDARD_O2_MDOT_G_S:.0f} g/s."
+            "O₂ mass injected per engine cycle. H₂ is set to ṁ_O₂ / 8 (stoichiometric mass). "
+            "Injector rates are held fixed so the integrated dose matches at the operating speed. "
+            f"Default full load = {STANDARD_O2_G_CYCLE:.2f} g/cycle "
+            f"(≡ {STANDARD_O2_MDOT_G_S:.0f} g/s at 2000 rpm)."
         ),
     )
     mh, mo, mloop = mdots_from_load(
         cfg,
-        float(o2_g_s),
+        float(o2_g_cyc),
         speed_rpm=float(cfg.engine.speed_rpm),
         pressure_Pa=float(st.session_state.get("system_boundary_Pa", cfg.thermo.intake_pressure_Pa)),
         temperature_K=float(st.session_state.get("system_boundary_T_K", cfg.thermo.intake_temperature_K)),
@@ -131,7 +140,7 @@ def _render_load_input(cfg) -> float:
         f"ṁ_O₂={mo * 1000:.2f} g/s · ṁ_H₂={mh * 1000:.3f} g/s (stoich) · "
         f"ṁ_loop≈{mloop:.3e} kg/s → ~{achieved:.1f}% O₂ in stream @ {cfg.engine.speed_rpm:.0f} rpm"
     )
-    return float(o2_g_s)
+    return float(o2_g_cyc)
 
 
 def _render_solver_numerics_inputs(cfg) -> tuple[int, float]:
@@ -549,7 +558,7 @@ def _ui_overrides_snapshot() -> dict[str, Any]:
             "wall_area_m2": A,
             "volume_m3": float(st.session_state.get("tun_cd_vol_L", 15.0)) * 1.0e-3,
             "efficiency": float(st.session_state.get("tun_cd_eff", 1.0)),
-            "time_constant_s": float(st.session_state.get("tun_cd_tau", 0.1)),
+            "time_constant_s": float(st.session_state.get("tun_cd_tau", 0.5)),
         },
         "heat_transfer": {
             "cylinder_Tw_K": float(st.session_state.get("tun_cyl_Tw_K", 450.0)),
@@ -2331,7 +2340,7 @@ def _tab_single_point(
             "mode": mode,
             "out_dir": str(out_dir),
             "speed_rpm": float(speed),
-            "mdot_o2_g_s": float(mdot_o2_g_s),
+            "m_o2_g_cycle": float(mdot_o2_g_s),
             "system_pressure_Pa": float(st.session_state["system_boundary_Pa"]),
             "intake_temperature_K": float(st.session_state["system_boundary_T_K"]),
             "max_cycles": int(max_cycles),
@@ -2438,7 +2447,7 @@ def _tab_full_load(
         st.session_state["_pending_full_load"] = {
             "mode": mode,
             "speeds": speeds,
-            "mdot_o2_g_s": float(mdot_o2_g_s),
+            "m_o2_g_cycle": float(mdot_o2_g_s),
             "system_pressure_Pa": float(st.session_state["system_boundary_Pa"]),
             "intake_temperature_K": float(st.session_state["system_boundary_T_K"]),
             "max_cycles": int(max_cycles),
@@ -2874,7 +2883,7 @@ def _tab_valve_timing(
             "intake_duration_deg": float(st.session_state.get("vt_dur_in", dur_in0)),
             "exhaust_duration_deg": float(st.session_state.get("vt_dur_ex", dur_ex0)),
             "speed_rpm": float(speed_now),
-            "mdot_o2_g_s": float(mdot_o2_g_s),
+            "m_o2_g_cycle": float(mdot_o2_g_s),
             "system_pressure_Pa": float(st.session_state["system_boundary_Pa"]),
             "intake_temperature_K": float(st.session_state["system_boundary_T_K"]),
             "max_cycles": int(max_cycles),
@@ -3039,7 +3048,7 @@ def _execute_pending_jobs(
             point_cfg = apply_operating_point(
                 run_cfg,
                 speed_rpm=p["speed_rpm"],
-                mdot_o2_g_s=p["mdot_o2_g_s"],
+                m_o2_g_cycle=float(p.get("m_o2_g_cycle", p.get("mdot_o2_g_s", 0.78))),
                 system_pressure_Pa=p.get("system_pressure_Pa", p.get("intake_pressure_Pa")),
                 intake_temperature_K=p.get("intake_temperature_K"),
                 max_cycles=p["max_cycles"],
@@ -3061,9 +3070,10 @@ def _execute_pending_jobs(
             P_bar = P_sys / 1.0e5
             T_C = float(p.get("intake_temperature_K", cfg.thermo.intake_temperature_K)) - 273.15
             vto = point_cfg.valve_timing_opt
+            g_cyc = float(p.get("m_o2_g_cycle", p.get("mdot_o2_g_s", 0.78)))
             _append_log(
                 f"Single point {p['mode']} @ {p['speed_rpm']:.0f} rpm | "
-                f"O₂={p['mdot_o2_g_s']:.1f} g/s | "
+                f"O₂={g_cyc:.2f} g/cycle | "
                 f"loop {P_bar:.3f} bar abs / {T_C:.0f} °C -> {out_dir}",
                 log_box,
             )
@@ -3090,10 +3100,12 @@ def _execute_pending_jobs(
             def on_cycle(history: list[dict[str, Any]]) -> None:
                 if live_slots is None:
                     return
+                from ui.sweep_runner import o2_g_s_from_g_cycle
+
                 _update_live_cycle_charts(
                     history,
                     cfg=cfg,
-                    mdot_o2_g_s=float(p["mdot_o2_g_s"]),
+                    mdot_o2_g_s=o2_g_s_from_g_cycle(g_cyc, float(p["speed_rpm"])),
                     tol=tol,
                     slots=live_slots,
                 )
@@ -3107,8 +3119,13 @@ def _execute_pending_jobs(
                     on_cycle=on_cycle if live_slots else None,
                     hot_start_path=str(hs_path) if use_hs else None,
                 )
-                result.summary["mdot_o2_g_s"] = float(p["mdot_o2_g_s"])
-                result.summary["load_pct"] = float(p["mdot_o2_g_s"])
+                from ui.sweep_runner import o2_g_s_from_g_cycle
+
+                result.summary["m_o2_g_cycle"] = float(g_cyc)
+                result.summary["mdot_o2_g_s"] = o2_g_s_from_g_cycle(
+                    g_cyc, float(p["speed_rpm"])
+                )
+                result.summary["load_pct"] = float(g_cyc)
                 result.summary["speed_rpm"] = float(p["speed_rpm"])
                 export_all(result, out_dir, progress=on_progress)
             st.session_state["last_summary"] = result.summary
@@ -3148,7 +3165,8 @@ def _execute_pending_jobs(
             T_C = float(p.get("intake_temperature_K", cfg.thermo.intake_temperature_K)) - 273.15
             _append_log(
                 f"Full-load curve | {len(p['speeds'])} speeds | {n_workers} workers | "
-                f"O₂={p['mdot_o2_g_s']:.1f} g/s | loop {P_bar:.3f} bar / {T_C:.0f} °C",
+                f"O₂={float(p.get('m_o2_g_cycle', p.get('mdot_o2_g_s', 0))):.2f} g/cycle | "
+                f"loop {P_bar:.3f} bar / {T_C:.0f} °C",
                 log_box,
             )
             with st.spinner(
@@ -3157,7 +3175,7 @@ def _execute_pending_jobs(
                 df = run_full_load_curve(
                     run_cfg,
                     speeds_rpm=p["speeds"],
-                    mdot_o2_g_s=p["mdot_o2_g_s"],
+                    m_o2_g_cycle=float(p.get("m_o2_g_cycle", p.get("mdot_o2_g_s", 0.78))),
                     mode=p["mode"],
                     max_cycles=p["max_cycles"],
                     ca_step_deg=p["ca_step_deg"],
@@ -3250,9 +3268,13 @@ def _execute_pending_jobs(
             )
             P_bar = P_sys / 1.0e5
             T_C = float(p.get("intake_temperature_K", cfg.thermo.intake_temperature_K)) - 273.15
+            g_cyc = float(p.get("m_o2_g_cycle", p.get("mdot_o2_g_s", 0.78)))
+            from ui.sweep_runner import o2_g_s_from_g_cycle
+
+            o2_gs = o2_g_s_from_g_cycle(g_cyc, float(p["speed_rpm"]))
             _append_log(
                 f"Valve timing sweep | {axis.upper()} × {len(angles)} | 1 worker | "
-                f"{p['speed_rpm']:.0f} rpm | O₂={p['mdot_o2_g_s']:.1f} g/s | "
+                f"{p['speed_rpm']:.0f} rpm | O₂={g_cyc:.2f} g/cycle | "
                 f"dur_in={float(p.get('intake_duration_deg', 0)):.0f}° "
                 f"dur_ex={float(p.get('exhaust_duration_deg', 0)):.0f}° | "
                 f"loop {P_bar:.3f} bar / {T_C:.0f} °C",
@@ -3266,7 +3288,7 @@ def _execute_pending_jobs(
                     intake_duration_deg=p.get("intake_duration_deg"),
                     exhaust_duration_deg=p.get("exhaust_duration_deg"),
                     speed_rpm=float(p["speed_rpm"]),
-                    mdot_o2_g_s=float(p["mdot_o2_g_s"]),
+                    mdot_o2_g_s=float(o2_gs),
                     mode=p["mode"],
                     max_cycles=p["max_cycles"],
                     ca_step_deg=p["ca_step_deg"],

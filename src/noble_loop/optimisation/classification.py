@@ -49,8 +49,11 @@ def classify_result(
             return FeasibilityClass.HPC_FAILURE, error, {}, {}, None
         return FeasibilityClass.INCOMPLETE, error, {}, {}, None
 
-    converged = bool(outputs.get("converged", True))
-    if not converged:
+    state_converged = bool(outputs.get("converged", True))
+    kpi_converged = bool(outputs.get("kpi_converged", False))
+    # Accept weak / KPI-stable points when the full state vector still chatters
+    # (typical low-rpm EM–condenser limit cycle) but engineering KPIs settled.
+    if not state_converged and not kpi_converged:
         return (
             FeasibilityClass.NON_CONVERGENCE,
             "numerical non-convergence",
@@ -58,6 +61,11 @@ def classify_result(
             {},
             None,
         )
+    feasible_reason = (
+        "feasible"
+        if state_converged
+        else "weak KPI convergence (state residual above tol)"
+    )
 
     values: dict[str, float] = {}
     margins: dict[str, float] = {}
@@ -80,7 +88,7 @@ def classify_result(
             )
     # Feasible: keep margins for diagnostics, but do not label a "limiting"
     # constraint (that reads as a failure in the sampling table).
-    return FeasibilityClass.FEASIBLE, "feasible", values, margins, None
+    return FeasibilityClass.FEASIBLE, feasible_reason, values, margins, None
 
 
 def apply_classification(case: SampleCase, **kwargs: Any) -> SampleCase:

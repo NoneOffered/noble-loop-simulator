@@ -223,7 +223,21 @@ class JobManager:
                 job.error = str(exc)
                 job.log(str(exc), severity="warning", source="job")
             except Exception as exc:  # noqa: BLE001
-                if job.is_cancel_requested():
+                from noble_loop.api.hamilton_client import HamiltonDetached
+
+                if isinstance(exc, HamiltonDetached):
+                    # Expected Access VPN ~12h re-login: UI disconnects; Slurm continues.
+                    job.result = {
+                        **(job.result or {}),
+                        "warnings": [str(exc)],
+                        "detached": True,
+                        "reattach_needed": True,
+                        "hamilton_slurm_id": job.hamilton_slurm_id,
+                    }
+                    job.state = JobState.WARNING
+                    job.error = None
+                    job.log(str(exc), severity="warning", source="hamilton")
+                elif job.is_cancel_requested():
                     job.state = JobState.CANCELLED
                     job.error = f"Cancelled ({exc})"
                     job.log(job.error, severity="warning", source="job")
@@ -257,22 +271,29 @@ def run_single_point_job(
     cfg: SimulatorConfig,
     mode: str,
     speed_rpm: float,
-    mdot_o2_g_s: float,
     out_dir: Path,
+    m_o2_g_cycle: float | None = None,
+    mdot_o2_g_s: float | None = None,
     max_cycles: int | None = None,
     ca_step_deg: float | None = None,
 ) -> dict[str, Any]:
     """Apply operating point and run Engine on a worker thread."""
     # Import here so API module load stays light if ui path missing in some envs
-    from ui.sweep_runner import apply_operating_point
+    from ui.sweep_runner import STANDARD_O2_G_CYCLE, apply_operating_point
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    if m_o2_g_cycle is None and mdot_o2_g_s is None:
+        m_o2_g_cycle = float(STANDARD_O2_G_CYCLE)
+
     point_cfg = apply_operating_point(
         cfg,
         speed_rpm=float(speed_rpm),
-        mdot_o2_g_s=float(mdot_o2_g_s),
+        m_o2_g_cycle=float(m_o2_g_cycle) if m_o2_g_cycle is not None else None,
+        mdot_o2_g_s=(
+            None if m_o2_g_cycle is not None else float(mdot_o2_g_s)  # type: ignore[arg-type]
+        ),
         max_cycles=max_cycles,
         ca_step_deg=ca_step_deg,
     )
@@ -311,7 +332,11 @@ def run_single_point_job(
         on_cycle=on_cycle,
         hot_start_path=hs_path,
     )
-    result.summary["mdot_o2_g_s"] = float(mdot_o2_g_s)
+    if m_o2_g_cycle is not None:
+        result.summary["m_o2_g_cycle"] = float(m_o2_g_cycle)
+        result.summary["mdot_o2_g_s"] = float(m_o2_g_cycle) * float(speed_rpm) / 120.0
+    else:
+        result.summary["mdot_o2_g_s"] = float(mdot_o2_g_s)  # type: ignore[arg-type]
     result.summary["speed_rpm"] = float(speed_rpm)
     export_all(result, out_dir, progress=on_progress)
 
@@ -350,11 +375,24 @@ def run_sweep_job(
     if n_workers is not None:
         n_workers = int(n_workers)
 
+    from ui.sweep_runner import STANDARD_O2_G_CYCLE, o2_g_s_from_g_cycle
+
+    g_cyc = payload.get("m_o2_g_cycle")
+    g_s = payload.get("mdot_o2_g_s")
+    if g_cyc is None and g_s is None:
+        g_cyc = float(STANDARD_O2_G_CYCLE)
+
+    def _fixed_o2_gs(speed_rpm: float) -> float:
+        if g_cyc is not None:
+            return float(o2_g_s_from_g_cycle(float(g_cyc), float(speed_rpm)))
+        return float(g_s)
+
     if kind == "full_load":
         df = run_full_load_curve(
             cfg,
             speeds_rpm=payload["speeds_rpm"],
-            mdot_o2_g_s=float(payload["mdot_o2_g_s"]),
+            m_o2_g_cycle=float(g_cyc) if g_cyc is not None else None,
+            mdot_o2_g_s=float(g_s) if g_cyc is None and g_s is not None else None,
             mode=payload.get("mode", "fired"),
             max_cycles=int(payload.get("max_cycles", 50)),
             ca_step_deg=float(payload.get("ca_step_deg", 0.25)),
@@ -364,11 +402,14 @@ def run_sweep_job(
             progress=progress,
         )
     elif kind == "speed_load_map":
+        cycle_list = payload.get("m_o2_g_cycle_list")
+        gs_list = payload.get("mdot_o2_g_s_list")
         df = run_sweep(
             cfg,
             SweepSpec(
                 speeds_rpm=payload["speeds_rpm"],
-                mdot_o2_g_s=payload["mdot_o2_g_s_list"],
+                m_o2_g_cycle=cycle_list if cycle_list is not None else None,
+                mdot_o2_g_s=gs_list if cycle_list is None else None,
                 mode=payload.get("mode", "fired"),
                 max_cycles=int(payload.get("max_cycles", 50)),
                 ca_step_deg=float(payload.get("ca_step_deg", 0.25)),
@@ -379,11 +420,12 @@ def run_sweep_job(
             progress=progress,
         )
     elif kind == "spark_timing":
+        rpm = float(payload["speed_rpm"])
         df = run_spark_timing_sweep(
             cfg,
             spark_timings_deg_aTDC=payload["spark_timings_deg_aTDC"],
-            speed_rpm=float(payload["speed_rpm"]),
-            mdot_o2_g_s=float(payload["mdot_o2_g_s"]),
+            speed_rpm=rpm,
+            mdot_o2_g_s=_fixed_o2_gs(rpm),
             mode=payload.get("mode", "fired"),
             max_cycles=int(payload.get("max_cycles", 50)),
             ca_step_deg=float(payload.get("ca_step_deg", 0.25)),
@@ -395,11 +437,12 @@ def run_sweep_job(
     elif kind == "compression_ratio":
         from ui.sweep_runner import run_compression_ratio_sweep
 
+        rpm = float(payload["speed_rpm"])
         df = run_compression_ratio_sweep(
             cfg,
             compression_ratios=payload["compression_ratios"],
-            speed_rpm=float(payload["speed_rpm"]),
-            mdot_o2_g_s=float(payload["mdot_o2_g_s"]),
+            speed_rpm=rpm,
+            mdot_o2_g_s=_fixed_o2_gs(rpm),
             mode=payload.get("mode", "fired"),
             max_cycles=int(payload.get("max_cycles", 50)),
             ca_step_deg=float(payload.get("ca_step_deg", 0.25)),
@@ -411,14 +454,16 @@ def run_sweep_job(
     elif kind == "parameter":
         from ui.sweep_runner import run_parameter_sweep
 
+        rpm = float(payload["speed_rpm"])
         df = run_parameter_sweep(
             cfg,
             x_axis=str(payload["x_axis"]),
             x_values=payload["x_values"],
             series_axis=payload.get("series_axis") or None,
             series_values=payload.get("series_values"),
-            speed_rpm=float(payload["speed_rpm"]),
-            mdot_o2_g_s=float(payload["mdot_o2_g_s"]),
+            speed_rpm=rpm,
+            m_o2_g_cycle=float(g_cyc) if g_cyc is not None else None,
+            mdot_o2_g_s=float(g_s) if g_cyc is None and g_s is not None else None,
             spark_timing_deg_aTDC=payload.get("spark_timing_deg_aTDC"),
             compression_ratio=payload.get("compression_ratio"),
             system_pressure_Pa=payload.get("system_pressure_Pa"),
@@ -433,12 +478,13 @@ def run_sweep_job(
     elif kind == "valve_timing":
         from ui.sweep_runner import run_valve_timing_sweep
 
+        rpm = float(payload["speed_rpm"])
         df = run_valve_timing_sweep(
             cfg,
             axis=str(payload.get("axis", "ivc")),
             values_deg=payload["values_deg"],
-            speed_rpm=float(payload["speed_rpm"]),
-            mdot_o2_g_s=float(payload["mdot_o2_g_s"]),
+            speed_rpm=rpm,
+            mdot_o2_g_s=_fixed_o2_gs(rpm),
             mode=payload.get("mode", "fired"),
             max_cycles=int(payload.get("max_cycles", 50)),
             ca_step_deg=float(payload.get("ca_step_deg", 0.25)),

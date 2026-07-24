@@ -6,7 +6,7 @@ import { xTitleFor } from './sweepCharts';
 
 export type SweepAxisId =
   | 'speed_rpm'
-  | 'mdot_o2_g_s'
+  | 'm_o2_g_cycle'
   | 'spark_timing_deg_aTDC'
   | 'compression_ratio'
   | 'system_pressure_bar'
@@ -36,14 +36,14 @@ export const SWEEP_AXIS_DEFS: SweepAxisDef[] = [
     step: 100,
   },
   {
-    id: 'mdot_o2_g_s',
-    label: 'O₂ injection rate',
-    unit: 'g/s',
-    column: 'mdot_o2_g_s',
-    defaultMin: 6.5,
-    defaultMax: 13,
+    id: 'm_o2_g_cycle',
+    label: 'O₂ dose',
+    unit: 'g/cycle',
+    column: 'm_o2_g_cycle',
+    defaultMin: 0.39,
+    defaultMax: 0.78,
     defaultPoints: 4,
-    step: 0.5,
+    step: 0.05,
   },
   {
     id: 'spark_timing_deg_aTDC',

@@ -15,9 +15,12 @@ import {
   Asleep,
   Light,
   StopFilledAlt,
+  Notification,
 } from '@carbon/icons-react';
+import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { useAppStore } from '../store/appStore';
+import { NtfySetupModal } from './NtfySetupModal';
 
 const STATE_KIND: Record<string, 'green' | 'blue' | 'red' | 'magenta' | 'gray'> = {
   Ready: 'gray',
@@ -46,9 +49,18 @@ export function AppBar() {
   const setNWorkers = useAppStore((s) => s.setNWorkers);
   const openTab = useAppStore((s) => s.openTab);
   const validationErrors = useAppStore((s) => s.validationErrors);
+  const [ntfyOpen, setNtfyOpen] = useState(false);
+  const [ntfyEnabled, setNtfyEnabled] = useState(false);
 
   const invalid = validationErrors.length > 0;
   const running = simState === 'Running';
+
+  useEffect(() => {
+    void api
+      .ntfyStatus()
+      .then((s) => setNtfyEnabled(Boolean(s.enabled)))
+      .catch(() => setNtfyEnabled(false));
+  }, [ntfyOpen]);
 
   return (
     <Header aria-label="Noble Power Loop Simulator" className="area-toolbar">
@@ -120,12 +132,21 @@ export function AppBar() {
           kind={executor === 'hamilton' ? 'primary' : 'ghost'}
           size="sm"
           disabled={running}
-          title="Run jobs on Durham Hamilton (keep Access VPN connected)"
+          title="Run jobs on Durham Hamilton. Access VPN re-login (~every 12h) disconnects the UI; Slurm keeps running — use Reattach after VPN is back."
           onClick={() =>
             void setExecutor(executor === 'hamilton' ? 'local' : 'hamilton')
           }
         >
           {executor === 'hamilton' ? 'Hamilton' : 'Local'}
+        </Button>
+        <Button
+          kind={ntfyEnabled ? 'tertiary' : 'ghost'}
+          size="sm"
+          renderIcon={Notification}
+          title="Set up ntfy phone alerts for Hamilton progress"
+          onClick={() => setNtfyOpen(true)}
+        >
+          {ntfyEnabled ? 'Phone on' : 'Phone'}
         </Button>
         <div
           className="npl-workers-input"
@@ -178,13 +199,15 @@ export function AppBar() {
               'Noble Power Loop Simulator\n\n' +
                 '• Edit parameters in Model explorer → Properties\n' +
                 '• Run Simulation for a single operating point\n' +
-                '• Sweeps (toolbar or Model explorer → Parameter sweeps): full-load, speed–load map, spark, valve timing',
+                '• Sweeps (toolbar or Model explorer → Parameter sweeps): full-load, speed–load map, spark, valve timing\n' +
+                '• Phone (toolbar): set up ntfy alerts for Hamilton progress',
             )
           }
         >
           <Help size={20} />
         </HeaderGlobalAction>
       </HeaderGlobalBar>
+      <NtfySetupModal open={ntfyOpen} onClose={() => setNtfyOpen(false)} />
     </Header>
   );
 }

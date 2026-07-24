@@ -18,7 +18,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from noble_loop.api.jobs import JobManager
-from noble_loop.api.routes import jobs, model, optimisation, project, results
+from noble_loop.api.routes import jobs, model, optimisation, project, results, notify
 from noble_loop.project import ensure_default_project
 
 
@@ -56,6 +56,7 @@ def create_app() -> FastAPI:
     application.include_router(
         optimisation.router, prefix="/api/optimisation", tags=["optimisation"]
     )
+    application.include_router(notify.router, prefix="/api/notify", tags=["notify"])
 
     @application.get("/api/health")
     def health():

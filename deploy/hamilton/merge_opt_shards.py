@@ -137,6 +137,20 @@ def merge_shards(job_dir: Path) -> dict:
         json.dumps({"state": "complete", "kind": kind, **result}, indent=2),
         encoding="utf-8",
     )
+    try:
+        from noble_loop.notify.ntfy import config_from_job_payload, notify_event
+
+        notify_event(
+            f"Merged {kind} study={study_id}: "
+            f"samples={result.get('completed')}/{result.get('total')} "
+            f"cells={result.get('n_cells')}",
+            title="Noble Loop · array merged",
+            priority=4,
+            tags="white_check_mark",
+            payload=payload,
+        )
+    except Exception:  # noqa: BLE001
+        pass
     return result
 
 

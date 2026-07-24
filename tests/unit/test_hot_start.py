@@ -102,3 +102,66 @@ def test_hot_start_path_via_config(tmp_path: Path) -> None:
     eng2 = Engine(cfg2, mode="fired")
     r = eng2.run(max_cycles=2, ca_step_deg=4.0, lite_logging=True)
     assert r.cycles_run == 2
+
+
+@pytest.mark.unit
+def test_hot_start_bank_nearest_neighbour(tmp_path: Path) -> None:
+    from noble_loop.hot_start import HotStartBank, operating_point_distance
+
+    assert operating_point_distance(
+        speed_a=2000, load_a=8.0, speed_b=2000, load_b=8.0
+    ) == 0.0
+    assert (
+        operating_point_distance(
+            speed_a=2000, load_a=8.0, speed_b=2500, load_b=8.0
+        )
+        == 1.0
+    )
+
+    bank = HotStartBank(tmp_path / "bank", max_distance=2.5)
+    cfg = _short_cfg(max_cycles=1)
+    eng = Engine(cfg, mode="motored")
+    eng.run(max_cycles=1, ca_step_deg=4.0, lite_logging=True)
+    snap = capture_engine_snapshot(eng)
+
+    assert bank.find_nearest(speed_rpm=2000.0, load=8.0) is None
+    p1 = bank.store(snap, speed_rpm=2000.0, load=8.0, spark=-10.0, case_id="a")
+    assert p1 is not None and p1.is_file()
+
+    near = bank.find_nearest(speed_rpm=2100.0, load=8.2, spark=-11.0)
+    assert near is not None
+    assert near.resolve() == p1.resolve()
+
+    # Far point outside max_distance
+    far = bank.find_nearest(speed_rpm=5000.0, load=20.0, max_distance=0.5)
+    assert far is None
+
+    bank.store(snap, speed_rpm=2500.0, load=10.0, spark=-12.0, case_id="b")
+    closer_to_b = bank.find_nearest(speed_rpm=2480.0, load=10.1, spark=-12.0)
+    assert closer_to_b is not None
+    assert "hs_" in closer_to_b.name
+
+
+@pytest.mark.unit
+def test_evaluate_sample_job_payload_bank_fields() -> None:
+    from noble_loop.optimisation.evaluator import evaluate_sample_job
+
+    cfg = load_config(CONFIG)
+    payload = (
+        0,
+        "mock",
+        cfg.model_dump(mode="python"),
+        2000.0,
+        8.0,
+        {"spark_timing_deg_aTDC": -10.0},
+        2,
+        4.0,
+        None,
+        "case_x",
+    )
+    idx, outputs, err, tag = evaluate_sample_job(payload)
+    assert idx == 0
+    assert err is None
+    assert outputs is not None
+    assert outputs.get("converged") is True
+    assert tag.startswith("worker-")

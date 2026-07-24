@@ -1,11 +1,14 @@
 """Operating-point mutations and parameter-sweep helpers for the Streamlit UI.
 
-Load = absolute O₂ injector mass flow [g/s]; H₂ is stoichiometric:
+Load = O₂ mass injected per engine cycle [g/cycle]; H₂ is stoichiometric:
 
     ṁ_H₂ = ṁ_O₂ / 8    (mass; H₂ + ½ O₂ → H₂O)
+    ṁ_O₂ [g/s] = m_O₂ [g/cycle] × N [rpm] / 120
 
-Rates are held fixed during the run (``fixed_injection_mdot``). Legacy helpers
-that size injectors from an intake-stream O₂ mass % are retained for tests.
+Rates are held fixed during the run (``fixed_injection_mdot``) at the ṁ that
+delivers the requested per-cycle dose at the operating speed. Legacy absolute
+``mdot_o2_g_s`` inputs remain supported. Helpers that size injectors from an
+intake-stream O₂ mass % are retained for tests.
 """
 
 from __future__ import annotations
@@ -31,8 +34,14 @@ from noble_loop.engine import Engine, SimulationResult
 
 ProgressFn = Callable[[str], None] | None
 
-# Reference full load: ~former 20% O₂ stream fraction at 2000 rpm / 1 bar Ar fill
+# Former full-load absolute rate [g/s]; kept for captions / legacy conversion.
 STANDARD_O2_MDOT_G_S = 13.0
+# Speed at which STANDARD_O2_MDOT_G_S defined "full load" → per-cycle dose.
+REFERENCE_SPEED_RPM_FOR_STANDARD_LOAD = 2000.0
+# Canonical full-load O₂ dose [g/cycle] (≡ 13 g/s at 2000 rpm).
+STANDARD_O2_G_CYCLE = (
+    STANDARD_O2_MDOT_G_S * 120.0 / REFERENCE_SPEED_RPM_FOR_STANDARD_LOAD
+)  # 0.78
 # Legacy full-load definition (intake-stream O₂ mass %)
 STANDARD_O2_MASS_PCT = 20.0
 PA_PER_BAR = 1.0e5
@@ -132,8 +141,39 @@ def o2_ar_ratio_to_o2_mass_pct(o2_ar_mass_ratio: float) -> float:
 
 
 def reference_o2_mdot_at_standard(_cfg: SimulatorConfig | None = None) -> float:
-    """Canonical full-load O₂ injector rate [kg/s] (``STANDARD_O2_MDOT_G_S``)."""
+    """Canonical full-load O₂ injector rate [kg/s] at the reference speed."""
     return float(STANDARD_O2_MDOT_G_S) / 1000.0
+
+
+def cycle_period_s(speed_rpm: float) -> float:
+    """Four-stroke cycle period [s] from engine speed [rpm]."""
+    return 120.0 / float(max(speed_rpm, 1e-9))
+
+
+def o2_g_s_from_g_cycle(m_o2_g_cycle: float, speed_rpm: float) -> float:
+    """Convert O₂ dose [g/cycle] → continuous injector rate [g/s]."""
+    return float(max(m_o2_g_cycle, 0.0)) / cycle_period_s(speed_rpm)
+
+
+def o2_g_cycle_from_g_s(mdot_o2_g_s: float, speed_rpm: float) -> float:
+    """Convert continuous O₂ rate [g/s] → dose [g/cycle] at ``speed_rpm``."""
+    return float(max(mdot_o2_g_s, 0.0)) * cycle_period_s(speed_rpm)
+
+
+def resolve_o2_load(
+    *,
+    speed_rpm: float,
+    m_o2_g_cycle: float | None = None,
+    mdot_o2_g_s: float | None = None,
+) -> tuple[float, float]:
+    """Return ``(m_o2_g_cycle, mdot_o2_g_s)``. Prefer per-cycle load when both given."""
+    if m_o2_g_cycle is not None:
+        g_cyc = float(max(m_o2_g_cycle, 0.0))
+        return g_cyc, o2_g_s_from_g_cycle(g_cyc, speed_rpm)
+    if mdot_o2_g_s is not None:
+        g_s = float(max(mdot_o2_g_s, 0.0))
+        return o2_g_cycle_from_g_s(g_s, speed_rpm), g_s
+    raise ValueError("Need m_o2_g_cycle or mdot_o2_g_s")
 
 
 def mdots_from_o2_mdot_g_s(
@@ -148,24 +188,38 @@ def mdots_from_o2_mdot_g_s(
     return m_o2 / float(stoich_o2_per_h2), m_o2
 
 
+def mdots_from_o2_g_cycle(
+    m_o2_g_cycle: float,
+    speed_rpm: float,
+    *,
+    stoich_o2_per_h2: float = STOICH_O2_PER_H2_MASS,
+) -> tuple[float, float]:
+    """Return (ṁ_H₂, ṁ_O₂) [kg/s] for O₂ dose [g/cycle] at ``speed_rpm``."""
+    return mdots_from_o2_mdot_g_s(
+        o2_g_s_from_g_cycle(m_o2_g_cycle, speed_rpm),
+        stoich_o2_per_h2=stoich_o2_per_h2,
+    )
+
+
 def mdots_from_load(
     cfg: SimulatorConfig,
-    load_o2_g_s: float,
+    load_o2_g_cycle: float,
     *,
     speed_rpm: float | None = None,
     pressure_Pa: float | None = None,
     temperature_K: float | None = None,
     **_ignored: Any,
 ) -> tuple[float, float, float]:
-    """Return (ṁ_H₂, ṁ_O₂, ṁ_loop) for absolute O₂ load [g/s].
+    """Return (ṁ_H₂, ṁ_O₂, ṁ_loop) for O₂ load [g/cycle].
 
     ``ṁ_loop`` is the reference Ar throughput (caption / diagnostics only);
     injector rates do not scale with it.
     """
-    mdot_h2, mdot_o2 = mdots_from_o2_mdot_g_s(load_o2_g_s)
+    rpm = float(speed_rpm if speed_rpm is not None else cfg.engine.speed_rpm)
+    mdot_h2, mdot_o2 = mdots_from_o2_g_cycle(load_o2_g_cycle, rpm)
     mdot_loop = argon_reference_mdot(
         cfg,
-        speed_rpm=speed_rpm,
+        speed_rpm=rpm,
         pressure_Pa=pressure_Pa,
         temperature_K=temperature_K,
     )
@@ -283,6 +337,7 @@ def apply_operating_point(
     cfg: SimulatorConfig,
     *,
     speed_rpm: float,
+    m_o2_g_cycle: float | None = None,
     mdot_o2_g_s: float | None = None,
     o2_mass_pct: float | None = None,
     o2_ar_mass_ratio: float | None = None,
@@ -299,12 +354,14 @@ def apply_operating_point(
 ) -> SimulatorConfig:
     """Deep-copy config with speed / load / loop fill / numerics overrides.
 
-    Prefer ``mdot_o2_g_s`` (absolute O₂ rate, stoich H₂, rates held fixed).
-    ``o2_mass_pct`` / ``o2_ar_mass_ratio`` remain as legacy stream-fraction sizing.
+    Prefer ``m_o2_g_cycle`` (O₂ mass per cycle, stoich H₂). Continuous injector
+    rates are set so the integrated dose over one cycle matches that request at
+    ``speed_rpm``. Legacy ``mdot_o2_g_s`` (absolute rate) and ``o2_mass_pct`` /
+    ``o2_ar_mass_ratio`` remain supported.
     """
     out = cfg.model_copy(deep=True)
 
-    if mdot_o2_g_s is None and o2_mass_pct is None and o2_ar_mass_ratio is not None:
+    if mdot_o2_g_s is None and m_o2_g_cycle is None and o2_mass_pct is None and o2_ar_mass_ratio is not None:
         o2_mass_pct = o2_ar_ratio_to_o2_mass_pct(o2_ar_mass_ratio)
 
     # Apply loop fill P/T *before* sizing injectors when using O₂-% (ṁ ∝ ρ).
@@ -320,8 +377,13 @@ def apply_operating_point(
     if thermo_upd:
         out.thermo = out.thermo.model_copy(update=thermo_upd)
 
-    if mdot_o2_g_s is not None:
-        mdot_h2, mdot_o2 = mdots_from_o2_mdot_g_s(float(mdot_o2_g_s))
+    if m_o2_g_cycle is not None or mdot_o2_g_s is not None:
+        _g_cyc, g_s = resolve_o2_load(
+            speed_rpm=float(speed_rpm),
+            m_o2_g_cycle=m_o2_g_cycle,
+            mdot_o2_g_s=None if m_o2_g_cycle is not None else mdot_o2_g_s,
+        )
+        mdot_h2, mdot_o2 = mdots_from_o2_mdot_g_s(g_s)
         out = _apply_injector_mdots(out, mdot_h2, mdot_o2)
         out = out.model_copy(update={"fixed_injection_mdot": True})
         if sync_initial_composition:
@@ -473,26 +535,35 @@ def _kpi_row(
     mdot_o2_g_s: float,
     mdot_h2_kg_s: float,
     mdot_o2_kg_s: float,
+    m_o2_g_cycle: float | None = None,
     intake_pressure_Pa: float | None = None,
     intake_temperature_K: float | None = None,
     mdot_loop_kg_s: float | None = None,
 ) -> dict[str, Any]:
     perf = engine_performance(result)
-    load_frac = float(mdot_o2_g_s) / float(STANDARD_O2_MDOT_G_S) if STANDARD_O2_MDOT_G_S > 0 else 0.0
+    g_cyc = (
+        float(m_o2_g_cycle)
+        if m_o2_g_cycle is not None
+        else o2_g_cycle_from_g_s(mdot_o2_g_s, speed_rpm)
+    )
+    load_frac = float(g_cyc) / float(STANDARD_O2_G_CYCLE) if STANDARD_O2_G_CYCLE > 0 else 0.0
     o2_pct = float("nan")
     if mdot_loop_kg_s is not None:
         o2_pct = o2_mass_fraction_in_intake_flow(mdot_h2_kg_s, mdot_o2_kg_s, mdot_loop_kg_s)
     row: dict[str, Any] = {
         "speed_rpm": float(speed_rpm),
+        "m_o2_g_cycle": float(g_cyc),
         "mdot_o2_g_s": float(mdot_o2_g_s),
         "load_frac": float(load_frac),
         "o2_mass_pct": float(o2_pct),
-        "load_pct": float(mdot_o2_g_s),  # alias: load value in g/s
+        "load_pct": float(g_cyc),  # alias: primary load [g/cycle]
         "mdot_h2_kg_s": float(mdot_h2_kg_s),
         "mdot_o2_kg_s": float(mdot_o2_kg_s),
         "converged": bool(result.converged),
+        "kpi_converged": bool(result.summary.get("kpi_converged", False)),
         "cycles_run": int(result.cycles_run),
         "max_cycles_limit": int(result.summary.get("max_cycles_limit") or result.cycles_run),
+        "warning": result.summary.get("warning"),
         "indicated_power_kW": float(perf.get("indicated_power_kW") or 0.0),
         "brake_power_est_kW": float(perf.get("brake_power_est_kW") or 0.0),
         "brake_torque_Nm": float(perf.get("brake_torque_Nm") or 0.0),
@@ -594,7 +665,8 @@ def run_operating_point(
     *,
     mode: str,
     speed_rpm: float,
-    mdot_o2_g_s: float,
+    m_o2_g_cycle: float | None = None,
+    mdot_o2_g_s: float | None = None,
     intake_pressure_Pa: float | None = None,
     intake_temperature_K: float | None = None,
     system_pressure_Pa: float | None = None,
@@ -604,16 +676,29 @@ def run_operating_point(
     ca_step_deg: float | None = None,
     progress: ProgressFn = None,
     log_engine_cycles: bool = True,
+    hot_start_path: str | Path | None = None,
 ) -> tuple[dict[str, Any], SimulationResult]:
-    """Run one (N, ṁ_O₂) point and return KPI row + SimulationResult.
+    """Run one (N, m_O₂/cycle) point and return KPI row + SimulationResult.
+
+    Prefer ``m_o2_g_cycle``. Legacy ``mdot_o2_g_s`` (absolute rate) is still accepted.
 
     When ``log_engine_cycles`` is False, ``progress`` is not forwarded into
     ``Engine.run`` (use for sweeps so the run log stays point-level).
+
+    ``hot_start_path`` seeds the ODE from a previous converged CV snapshot
+    (batch optimisation / nearby operating point).
     """
+    if m_o2_g_cycle is None and mdot_o2_g_s is None:
+        m_o2_g_cycle = STANDARD_O2_G_CYCLE
+    g_cyc, g_s = resolve_o2_load(
+        speed_rpm=float(speed_rpm),
+        m_o2_g_cycle=m_o2_g_cycle,
+        mdot_o2_g_s=None if m_o2_g_cycle is not None else mdot_o2_g_s,
+    )
     P_sys = system_pressure_Pa if system_pressure_Pa is not None else intake_pressure_Pa
     mdot_h2, mdot_o2, mdot_loop = mdots_from_load(
         cfg,
-        mdot_o2_g_s,
+        g_cyc,
         speed_rpm=speed_rpm,
         pressure_Pa=P_sys,
         temperature_K=intake_temperature_K,
@@ -621,7 +706,7 @@ def run_operating_point(
     point_cfg = apply_operating_point(
         cfg,
         speed_rpm=speed_rpm,
-        mdot_o2_g_s=mdot_o2_g_s,
+        m_o2_g_cycle=g_cyc,
         system_pressure_Pa=P_sys,
         intake_temperature_K=intake_temperature_K,
         spark_timing_deg_aTDC=spark_timing_deg_aTDC,
@@ -629,6 +714,14 @@ def run_operating_point(
         max_cycles=max_cycles,
         ca_step_deg=ca_step_deg,
     )
+    if hot_start_path is not None:
+        point_cfg = point_cfg.model_copy(
+            update={
+                "numerics": point_cfg.numerics.model_copy(
+                    update={"hot_start_path": str(hot_start_path)}
+                )
+            }
+        )
     P_fill = float(point_cfg.thermo.intake_pressure_Pa)
     T_im = float(point_cfg.thermo.intake_temperature_K)
     eng = Engine(point_cfg, mode=mode)
@@ -637,11 +730,13 @@ def run_operating_point(
         ca_step_deg=ca_step_deg,
         lite_logging=not log_engine_cycles,
         progress=progress if log_engine_cycles else None,
+        hot_start_path=hot_start_path,
     )
     row = _kpi_row(
         result,
         speed_rpm=speed_rpm,
-        mdot_o2_g_s=mdot_o2_g_s,
+        mdot_o2_g_s=g_s,
+        m_o2_g_cycle=g_cyc,
         mdot_h2_kg_s=mdot_h2,
         mdot_o2_kg_s=mdot_o2,
         intake_pressure_Pa=P_fill,
@@ -651,13 +746,16 @@ def run_operating_point(
     row["system_pressure_Pa"] = P_fill
     row["system_pressure_bar"] = intake_pressure_bar(P_fill)
     row["system_pressure_gauge_bar"] = intake_pressure_bar(P_fill) - STANDARD_ATM_BAR
+    if hot_start_path is not None:
+        row["hot_start_used"] = True
     return row, result
 
 
 @dataclass
 class SweepSpec:
     speeds_rpm: Sequence[float]
-    mdot_o2_g_s: Sequence[float]
+    m_o2_g_cycle: Sequence[float] | None = None
+    mdot_o2_g_s: Sequence[float] | None = None  # legacy absolute [g/s] grid
     mode: str = "fired"
     max_cycles: int = 50
     ca_step_deg: float = 0.25
@@ -665,6 +763,10 @@ class SweepSpec:
     intake_pressure_Pa: float | None = None  # legacy alias for system_pressure_Pa
     intake_temperature_K: float | None = None
     n_workers: int | None = None  # None → all CPUs (capped by number of points)
+
+    def __post_init__(self) -> None:
+        if self.m_o2_g_cycle is None and self.mdot_o2_g_s is None:
+            object.__setattr__(self, "m_o2_g_cycle", [STANDARD_O2_G_CYCLE])
 
 
 def effective_sweep_workers(n_points: int, n_workers: int | None = None) -> int:
@@ -689,64 +791,115 @@ def effective_sweep_workers(n_points: int, n_workers: int | None = None) -> int:
 def _failed_sweep_row(
     *,
     speed_rpm: float,
-    mdot_o2_g_s: float,
+    m_o2_g_cycle: float | None = None,
+    mdot_o2_g_s: float | None = None,
     error: str,
 ) -> dict[str, Any]:
     """Minimal KPI row when a sweep point raises."""
-    load_frac = (
-        float(mdot_o2_g_s) / float(STANDARD_O2_MDOT_G_S)
-        if STANDARD_O2_MDOT_G_S > 0
-        else 0.0
+    g_cyc, g_s = resolve_o2_load(
+        speed_rpm=float(speed_rpm),
+        m_o2_g_cycle=m_o2_g_cycle,
+        mdot_o2_g_s=None if m_o2_g_cycle is not None else mdot_o2_g_s,
     )
+    load_frac = float(g_cyc) / float(STANDARD_O2_G_CYCLE) if STANDARD_O2_G_CYCLE > 0 else 0.0
     return {
         "speed_rpm": float(speed_rpm),
-        "mdot_o2_g_s": float(mdot_o2_g_s),
+        "m_o2_g_cycle": float(g_cyc),
+        "mdot_o2_g_s": float(g_s),
         "load_frac": float(load_frac),
-        "load_pct": float(mdot_o2_g_s),
+        "load_pct": float(g_cyc),
         "converged": False,
         "cycles_run": 0,
         "error": str(error),
     }
 
 
+def _sweep_hot_start_bank() -> Any:
+    from noble_loop.hot_start import HotStartBank
+
+    return HotStartBank(Path("results") / "sweeps" / "hot_start_bank")
+
+
+def _store_sweep_hot_start(
+    bank: Any,
+    result: SimulationResult,
+    *,
+    speed_rpm: float,
+    m_o2_g_cycle: float,
+    case_id: str | None = None,
+) -> None:
+    snap = result.summary.get("hot_start_snapshot")
+    ok = bool(result.converged) or bool(result.summary.get("kpi_converged"))
+    if isinstance(snap, dict) and ok:
+        bank.store(
+            snap,
+            speed_rpm=float(speed_rpm),
+            load=float(m_o2_g_cycle),
+            case_id=case_id,
+            converged=True,
+        )
+
+
 def _sweep_point_job(
-    payload: tuple[
-        int,
-        dict[str, Any],
-        str,
-        float,
-        float,
-        int | None,
-        float | None,
-        float | None,
-        float | None,
-        str | None,
-    ],
+    payload: tuple[Any, ...],
 ) -> tuple[int, dict[str, Any]]:
-    """Run one (speed, ṁ_O₂) point in a worker process."""
-    *core, points_dir = payload
-    idx, cfg_dict, mode, rpm, o2_g_s, max_cycles, ca_step_deg, system_P, intake_T = core
+    """Run one (speed, O₂ load) point in a worker process.
+
+    Trailing optional ``bank_dir`` seeds / stores nearby converged ODE state.
+    ``load_kind`` is ``\"cycle\"`` (g/cycle, default) or ``\"rate\"`` (legacy g/s).
+    """
+    points_dir = payload[9] if len(payload) > 9 else None
+    bank_dir = payload[10] if len(payload) > 10 else None
+    load_kind = str(payload[11]) if len(payload) > 11 else "cycle"
+    idx, cfg_dict, mode, rpm, o2_load, max_cycles, ca_step_deg, system_P, intake_T = payload[:9]
     cfg = SimulatorConfig.model_validate(cfg_dict)
+    hs_path = None
+    bank = None
+    load_kw: dict[str, float] = (
+        {"m_o2_g_cycle": float(o2_load)}
+        if load_kind == "cycle"
+        else {"mdot_o2_g_s": float(o2_load)}
+    )
+    g_cyc_key = float(o2_load) if load_kind == "cycle" else o2_g_cycle_from_g_s(
+        float(o2_load), float(rpm)
+    )
+    if bank_dir:
+        from noble_loop.hot_start import HotStartBank
+
+        bank = HotStartBank(bank_dir)
+        hs_path = bank.find_nearest(speed_rpm=float(rpm), load=float(g_cyc_key))
     try:
         row, result = run_operating_point(
             cfg,
             mode=mode,
             speed_rpm=rpm,
-            mdot_o2_g_s=o2_g_s,
             system_pressure_Pa=system_P,
             intake_temperature_K=intake_T,
             max_cycles=max_cycles,
             ca_step_deg=ca_step_deg,
             progress=None,
+            hot_start_path=hs_path,
+            **load_kw,
         )
         row.setdefault("error", "")
+        if bank is not None:
+            _store_sweep_hot_start(
+                bank,
+                result,
+                speed_rpm=float(rpm),
+                m_o2_g_cycle=float(row.get("m_o2_g_cycle", g_cyc_key)),
+                case_id=f"pt_{idx:03d}",
+            )
         if points_dir and not row.get("error"):
             pt_dir = Path(points_dir) / f"pt_{idx:03d}"
             export_sweep_point_ca(result, pt_dir)
             row["point_dir"] = str(pt_dir)
     except Exception as exc:  # noqa: BLE001 — isolate worker failures
         row = _failed_sweep_row(
-            speed_rpm=float(rpm), mdot_o2_g_s=float(o2_g_s), error=str(exc)
+            speed_rpm=float(rpm),
+            m_o2_g_cycle=float(o2_load) if load_kind == "cycle" else None,
+            mdot_o2_g_s=float(o2_load) if load_kind != "cycle" else None,
+            error=str(exc),
         )
     return idx, row
 
@@ -756,43 +909,69 @@ def _run_sweep_sequential(
     spec: SweepSpec,
     pts: list[tuple[float, float]],
     *,
+    load_kind: str = "cycle",
     progress: ProgressFn = None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     total = len(pts)
-    for i, (rpm, o2_g_s) in enumerate(pts, start=1):
+    bank = _sweep_hot_start_bank()
+    for i, (rpm, o2_load) in enumerate(pts, start=1):
+        load_kw: dict[str, float] = (
+            {"m_o2_g_cycle": float(o2_load)}
+            if load_kind == "cycle"
+            else {"mdot_o2_g_s": float(o2_load)}
+        )
+        g_cyc = (
+            float(o2_load)
+            if load_kind == "cycle"
+            else o2_g_cycle_from_g_s(float(o2_load), float(rpm))
+        )
         mdot_h2, mdot_o2, mdot_loop = mdots_from_load(
-            cfg, float(o2_g_s), speed_rpm=float(rpm)
+            cfg, float(g_cyc), speed_rpm=float(rpm)
         )
         if progress:
             progress(
-                f"Sweep {i}/{total}: {rpm:.0f} rpm | O₂={o2_g_s:.2f} g/s | "
+                f"Sweep {i}/{total}: {rpm:.0f} rpm | O₂={g_cyc:.3f} g/cycle | "
                 f"mdot_O2={mdot_o2:.4e} | mdot_H2={mdot_h2:.4e} "
                 f"| mdot_loop={mdot_loop:.4e}"
             )
+        hs_path = bank.find_nearest(speed_rpm=float(rpm), load=float(g_cyc))
         try:
             row, result = run_operating_point(
                 cfg,
                 mode=spec.mode,
                 speed_rpm=float(rpm),
-                mdot_o2_g_s=float(o2_g_s),
                 system_pressure_Pa=spec.system_pressure_Pa or spec.intake_pressure_Pa,
                 intake_temperature_K=spec.intake_temperature_K,
                 max_cycles=spec.max_cycles,
                 ca_step_deg=spec.ca_step_deg,
                 progress=progress,
                 log_engine_cycles=False,
+                hot_start_path=hs_path,
+                **load_kw,
             )
             row.setdefault("error", "")
+            _store_sweep_hot_start(
+                bank,
+                result,
+                speed_rpm=float(rpm),
+                m_o2_g_cycle=float(row.get("m_o2_g_cycle", g_cyc)),
+                case_id=f"pt_{i - 1:03d}",
+            )
             if not row.get("error"):
                 pt_dir = Path("results") / "sweeps" / "points" / f"pt_{i - 1:03d}"
                 export_sweep_point_ca(result, pt_dir)
                 row["point_dir"] = str(pt_dir)
         except Exception as exc:  # noqa: BLE001 — keep sweep going
             if progress:
-                progress(f"Sweep point FAILED @ {rpm:.0f} rpm / {o2_g_s:.2f} g/s: {exc}")
+                progress(
+                    f"Sweep point FAILED @ {rpm:.0f} rpm / {g_cyc:.3f} g/cycle: {exc}"
+                )
             row = _failed_sweep_row(
-                speed_rpm=float(rpm), mdot_o2_g_s=float(o2_g_s), error=str(exc)
+                speed_rpm=float(rpm),
+                m_o2_g_cycle=float(o2_load) if load_kind == "cycle" else None,
+                mdot_o2_g_s=float(o2_load) if load_kind != "cycle" else None,
+                error=str(exc),
             )
         rows.append(row)
     return rows
@@ -804,25 +983,30 @@ def _run_sweep_parallel(
     pts: list[tuple[float, float]],
     *,
     workers: int,
+    load_kind: str = "cycle",
     progress: ProgressFn = None,
 ) -> list[dict[str, Any]]:
     total = len(pts)
     cfg_dict = cfg.model_dump(mode="python")
     points_dir = str(Path("results") / "sweeps" / "points")
+    bank_dir = str(Path("results") / "sweeps" / "hot_start_bank")
+    Path(bank_dir).mkdir(parents=True, exist_ok=True)
     payloads = [
         (
             i,
             cfg_dict,
             spec.mode,
             float(rpm),
-            float(o2_g_s),
+            float(o2_load),
             spec.max_cycles,
             spec.ca_step_deg,
             spec.system_pressure_Pa or spec.intake_pressure_Pa,
             spec.intake_temperature_K,
             points_dir,
+            bank_dir,
+            load_kind,
         )
-        for i, (rpm, o2_g_s) in enumerate(pts)
+        for i, (rpm, o2_load) in enumerate(pts)
     ]
     rows: list[dict[str, Any] | None] = [None] * total
     done = 0
@@ -833,20 +1017,25 @@ def _run_sweep_parallel(
             rows[idx] = row
             done += 1
             if progress:
-                rpm, o2_g_s = pts[idx]
+                rpm, o2_load = pts[idx]
+                g_cyc = (
+                    float(o2_load)
+                    if load_kind == "cycle"
+                    else o2_g_cycle_from_g_s(float(o2_load), float(rpm))
+                )
                 err = str(row.get("error") or "")
                 if err:
                     progress(
                         f"Sweep {done}/{total} ({workers} workers): {rpm:.0f} rpm | "
-                        f"O₂={o2_g_s:.2f} g/s | FAILED: {err}"
+                        f"O₂={g_cyc:.3f} g/cycle | FAILED: {err}"
                     )
                 else:
                     mdot_h2, mdot_o2, mdot_loop = mdots_from_load(
-                        cfg, float(o2_g_s), speed_rpm=float(rpm)
+                        cfg, float(g_cyc), speed_rpm=float(rpm)
                     )
                     progress(
                         f"Sweep {done}/{total} ({workers} workers): {rpm:.0f} rpm | "
-                        f"O₂={o2_g_s:.2f} g/s | mdot_O2={mdot_o2:.4e} | "
+                        f"O₂={g_cyc:.3f} g/cycle | mdot_O2={mdot_o2:.4e} | "
                         f"mdot_H2={mdot_h2:.4e} | mdot_loop={mdot_loop:.4e}"
                     )
     return [r for r in rows if r is not None]
@@ -858,18 +1047,29 @@ def run_sweep(
     *,
     progress: ProgressFn = None,
 ) -> pd.DataFrame:
-    """Cartesian speed × O₂ [g/s] sweep → DataFrame of KPIs.
+    """Cartesian speed × O₂ [g/cycle] sweep → DataFrame of KPIs.
 
     Points run in parallel across all CPU cores by default (``spec.n_workers``).
+    Legacy ``spec.mdot_o2_g_s`` grids are still accepted as absolute [g/s].
     """
-    pts = [(float(n), float(g)) for n in spec.speeds_rpm for g in spec.mdot_o2_g_s]
+    if spec.m_o2_g_cycle is not None:
+        load_kind = "cycle"
+        loads = spec.m_o2_g_cycle
+    else:
+        load_kind = "rate"
+        loads = spec.mdot_o2_g_s or [STANDARD_O2_MDOT_G_S]
+    pts = [(float(n), float(g)) for n in spec.speeds_rpm for g in loads]
     workers = effective_sweep_workers(len(pts), spec.n_workers)
     if workers <= 1:
-        rows = _run_sweep_sequential(cfg, spec, pts, progress=progress)
+        rows = _run_sweep_sequential(
+            cfg, spec, pts, load_kind=load_kind, progress=progress
+        )
     else:
         if progress:
             progress(f"Parallel sweep: {len(pts)} points on {workers} workers")
-        rows = _run_sweep_parallel(cfg, spec, pts, workers=workers, progress=progress)
+        rows = _run_sweep_parallel(
+            cfg, spec, pts, workers=workers, load_kind=load_kind, progress=progress
+        )
     return pd.DataFrame(rows)
 
 
@@ -877,7 +1077,8 @@ def run_full_load_curve(
     cfg: SimulatorConfig,
     *,
     speeds_rpm: Sequence[float],
-    mdot_o2_g_s: float = STANDARD_O2_MDOT_G_S,
+    m_o2_g_cycle: float | None = None,
+    mdot_o2_g_s: float | None = None,
     mode: str = "fired",
     max_cycles: int = 50,
     ca_step_deg: float = 0.25,
@@ -887,13 +1088,16 @@ def run_full_load_curve(
     n_workers: int | None = None,
     progress: ProgressFn = None,
 ) -> pd.DataFrame:
-    """Fixed O₂ injector rate [g/s] (default full load) vs speed."""
+    """Fixed O₂ dose [g/cycle] (default full load) vs speed."""
     P_sys = system_pressure_Pa if system_pressure_Pa is not None else intake_pressure_Pa
+    if m_o2_g_cycle is None and mdot_o2_g_s is None:
+        m_o2_g_cycle = STANDARD_O2_G_CYCLE
     return run_sweep(
         cfg,
         SweepSpec(
             speeds_rpm=speeds_rpm,
-            mdot_o2_g_s=[mdot_o2_g_s],
+            m_o2_g_cycle=[float(m_o2_g_cycle)] if m_o2_g_cycle is not None else None,
+            mdot_o2_g_s=[float(mdot_o2_g_s)] if mdot_o2_g_s is not None and m_o2_g_cycle is None else None,
             mode=mode,
             max_cycles=max_cycles,
             ca_step_deg=ca_step_deg,
@@ -1589,7 +1793,8 @@ def summarize_mbt_spark(df: pd.DataFrame) -> dict[str, Any]:
 
 PARAMETER_SWEEP_AXES = (
     "speed_rpm",
-    "mdot_o2_g_s",
+    "m_o2_g_cycle",
+    "mdot_o2_g_s",  # legacy absolute [g/s] axis
     "spark_timing_deg_aTDC",
     "compression_ratio",
     "system_pressure_bar",
@@ -1661,7 +1866,8 @@ def run_parameter_sweep(
     series_axis: str | None = None,
     series_values: Sequence[float] | None = None,
     speed_rpm: float,
-    mdot_o2_g_s: float = STANDARD_O2_MDOT_G_S,
+    m_o2_g_cycle: float | None = None,
+    mdot_o2_g_s: float | None = None,
     spark_timing_deg_aTDC: float | None = None,
     compression_ratio: float | None = None,
     system_pressure_Pa: float | None = None,
@@ -1676,7 +1882,8 @@ def run_parameter_sweep(
     """Sweep ``x_axis``; optionally overlay lines for discrete ``series_axis`` values.
 
     Non-swept operating-point fields come from the scalar arguments (and the
-    project config when those are ``None``). Parallel on Linux/Hamilton;
+    project config when those are ``None``). Prefer ``m_o2_g_cycle``; legacy
+    ``mdot_o2_g_s`` (absolute rate) remains accepted. Parallel on Linux/Hamilton;
     defaults to sequential on Windows unless ``n_workers`` is set.
     """
     x_ax = str(x_axis)
@@ -1699,6 +1906,18 @@ def run_parameter_sweep(
             raise ValueError("series_values is empty when series_axis is set")
     else:
         s_vals = [None]
+
+    if m_o2_g_cycle is None and mdot_o2_g_s is None:
+        m_o2_g_cycle = STANDARD_O2_G_CYCLE
+    g_cyc_fixed = float(m_o2_g_cycle) if m_o2_g_cycle is not None else None
+    g_s_fixed = (
+        float(mdot_o2_g_s) if mdot_o2_g_s is not None and m_o2_g_cycle is None else None
+    )
+    load_label = (
+        f"O₂={g_cyc_fixed:.3f} g/cycle"
+        if g_cyc_fixed is not None
+        else f"O₂={float(g_s_fixed):.2f} g/s"
+    )
 
     points: list[tuple[float, float | None]] = [
         (float(x_val), None if s_val is None else float(s_val))
@@ -1729,7 +1948,8 @@ def run_parameter_sweep(
                 s_ax,
                 None if s_val is None else float(s_val),
                 float(speed_rpm),
-                float(mdot_o2_g_s),
+                g_cyc_fixed,
+                g_s_fixed,
                 spark_timing_deg_aTDC,
                 compression_ratio,
                 system_pressure_Pa,
@@ -1750,8 +1970,7 @@ def run_parameter_sweep(
                 )
                 progress(
                     f"Parameter sweep {i}/{n_jobs}: {x_ax}={x_val:g} | "
-                    f"series {label_s} | {float(speed_rpm):.0f} rpm | "
-                    f"O₂={float(mdot_o2_g_s):.2f} g/s"
+                    f"series {label_s} | {float(speed_rpm):.0f} rpm | {load_label}"
                 )
             rows.append(_one(float(x_val), s_val, i))
         return pd.DataFrame(rows)
@@ -1768,7 +1987,8 @@ def run_parameter_sweep(
             s_ax,
             None if s_val is None else float(s_val),
             float(speed_rpm),
-            float(mdot_o2_g_s),
+            g_cyc_fixed,
+            g_s_fixed,
             spark_timing_deg_aTDC,
             compression_ratio,
             system_pressure_Pa,
@@ -1808,56 +2028,78 @@ def run_parameter_sweep(
 
 
 def _parameter_point_job(
-    payload: tuple[
-        int,
-        dict[str, Any],
-        str,
-        float,
-        str | None,
-        float | None,
-        float,
-        float,
-        float | None,
-        float | None,
-        float | None,
-        float | None,
-        str,
-        str,
-        int,
-        float,
-    ],
+    payload: tuple[Any, ...],
 ) -> tuple[int, dict[str, Any]]:
-    (
-        index,
-        cfg_dict,
-        x_ax,
-        x_val,
-        s_ax,
-        s_val,
-        speed_rpm,
-        mdot_o2_g_s,
-        spark_timing_deg_aTDC,
-        compression_ratio,
-        system_pressure_Pa,
-        intake_temperature_K,
-        valve_event,
-        mode,
-        max_cycles,
-        ca_step_deg,
-    ) = payload
+    """Worker for one parameter-sweep point.
+
+    Payload (17-tuple)::
+        index, cfg_dict, x_ax, x_val, s_ax, s_val, speed_rpm,
+        m_o2_g_cycle, mdot_o2_g_s, spark, CR, P_sys, T_in, valve_event,
+        mode, max_cycles, ca_step_deg
+
+    Legacy 16-tuple (``mdot_o2_g_s`` only, no ``m_o2_g_cycle``) is still accepted.
+    """
+    if len(payload) == 16:
+        (
+            index,
+            cfg_dict,
+            x_ax,
+            x_val,
+            s_ax,
+            s_val,
+            speed_rpm,
+            mdot_o2_g_s,
+            spark_timing_deg_aTDC,
+            compression_ratio,
+            system_pressure_Pa,
+            intake_temperature_K,
+            valve_event,
+            mode,
+            max_cycles,
+            ca_step_deg,
+        ) = payload
+        m_o2_g_cycle = None
+    elif len(payload) >= 17:
+        (
+            index,
+            cfg_dict,
+            x_ax,
+            x_val,
+            s_ax,
+            s_val,
+            speed_rpm,
+            m_o2_g_cycle,
+            mdot_o2_g_s,
+            spark_timing_deg_aTDC,
+            compression_ratio,
+            system_pressure_Pa,
+            intake_temperature_K,
+            valve_event,
+            mode,
+            max_cycles,
+            ca_step_deg,
+        ) = payload[:17]
+    else:
+        raise ValueError(f"_parameter_point_job payload too short: {len(payload)}")
+
     point_cfg = SimulatorConfig.model_validate(cfg_dict)
     rpm = float(speed_rpm)
-    o2 = float(mdot_o2_g_s)
+    o2_cycle = float(m_o2_g_cycle) if m_o2_g_cycle is not None else None
+    o2_rate = float(mdot_o2_g_s) if mdot_o2_g_s is not None else None
     spark = spark_timing_deg_aTDC
     cr = compression_ratio
     P_sys = system_pressure_Pa
 
     def _apply(axis: str, value: float) -> None:
-        nonlocal point_cfg, rpm, o2, spark, cr, P_sys
+        nonlocal point_cfg, rpm, o2_cycle, o2_rate, spark, cr, P_sys
         if axis == "speed_rpm":
             rpm = float(value)
+        elif axis == "m_o2_g_cycle":
+            o2_cycle = float(value)
+            o2_rate = None
         elif axis == "mdot_o2_g_s":
-            o2 = float(value)
+            o2_rate = float(value)
+            o2_cycle = None
         elif axis == "spark_timing_deg_aTDC":
             spark = float(value)
         elif axis == "compression_ratio":
@@ -1875,12 +2117,16 @@ def _parameter_point_job(
         _apply(s_ax, float(s_val))
     _apply(x_ax, float(x_val))
 
+    if o2_cycle is None and o2_rate is None:
+        o2_cycle = STANDARD_O2_G_CYCLE
+
     try:
         row, result = run_operating_point(
             point_cfg,
             mode=mode,
             speed_rpm=rpm,
-            mdot_o2_g_s=o2,
+            m_o2_g_cycle=o2_cycle,
+            mdot_o2_g_s=None if o2_cycle is not None else o2_rate,
             spark_timing_deg_aTDC=spark,
             compression_ratio=cr,
             system_pressure_Pa=P_sys,
@@ -1896,7 +2142,14 @@ def _parameter_point_job(
             export_sweep_point_ca(result, pt_dir)
             row["point_dir"] = str(pt_dir)
     except Exception as exc:  # noqa: BLE001
-        row = _failed_sweep_row(speed_rpm=rpm, mdot_o2_g_s=o2, error=str(exc))
+        g_s_fail = (
+            o2_g_s_from_g_cycle(o2_cycle, rpm)
+            if o2_cycle is not None
+            else float(o2_rate or 0.0)
+        )
+        row = _failed_sweep_row(speed_rpm=rpm, mdot_o2_g_s=g_s_fail, error=str(exc))
+        if o2_cycle is not None:
+            row["m_o2_g_cycle"] = float(o2_cycle)
 
     row["x_axis"] = x_ax
     row["x_value"] = float(x_val)

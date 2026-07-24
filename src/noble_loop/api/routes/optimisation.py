@@ -51,15 +51,16 @@ def _hamilton_opt_job(
     n_points: int | None,
     n_workers: int | None = None,
 ) -> dict[str, Any]:
-    """Upload study tree, run on Hamilton (1-core job array), download study back.
+    """Upload study tree, run on Hamilton (1-core job array), download study.json.
 
     Array throttle is sized from partition-wide idle CPUs so tasks can land on
     any free node. ``n_workers`` is an optional concurrency ceiling (toolbar
-    Workers).
+    Workers). Local fetch pulls ``study.json`` only (not the run-cache tree).
     """
     from noble_loop.api.hamilton_client import run_job_on_hamilton
 
     study_path = opt_service.study_dir(study_id, repo)
+    study_json = study_path / "study.json"
     resources = hamilton_defaults_for_kind(kind, n_points)
     user_workers = clamp_n_workers(n_workers, n_points=n_points)
     remote_payload = {
@@ -84,7 +85,7 @@ def _hamilton_opt_job(
         repo_root=repo,
         payload=remote_payload,
         upload_artifacts=[study_path],
-        local_artifacts=[study_path],
+        local_artifacts=[study_json],
         n_points=n_points,
         **resources,
     )
@@ -157,6 +158,23 @@ class SampleRerunBody(BaseModel):
     run_now: bool = True
 
 
+class RerunByStatusBody(BaseModel):
+    """Reset samples in given statuses to pending, optionally submit them."""
+
+    statuses: list[str] = Field(default_factory=lambda: ["incomplete_result"])
+    use_mock: bool = False
+    n_workers: int | None = None
+    max_cycles: int | None = None
+    ca_step_deg: float | None = None
+    run_now: bool = True
+
+
+class SampleCycleTracesBody(BaseModel):
+    force: bool = False
+    max_cycles: int | None = None
+    ca_step_deg: float | None = None
+
+
 class OptimiseBody(BaseModel):
     use_mock: bool = False
     confirm: bool = True
@@ -223,12 +241,24 @@ def post_study(body: CreateStudyBody, request: Request) -> dict[str, Any]:
 
 
 @router.get("/studies/{study_id}")
-def get_study(study_id: str, request: Request) -> dict[str, Any]:
+def get_study(
+    study_id: str,
+    request: Request,
+    view: str = "lean",
+) -> dict[str, Any]:
+    """Return study JSON. Default ``view=lean`` slims sample outputs for UI memory.
+
+    Use ``view=full`` for complete sample outputs, ``view=maps`` to omit samples
+    (map review uses ``map_cells`` only).
+    """
     try:
         study = opt_service.load_study(study_id, _repo(request))
     except FileNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
-    return {"study": study.model_dump(mode="json"), "header": study.summary_header()}
+    return {
+        "study": opt_service.study_client_dict(study, view=view),
+        "header": study.summary_header(),
+    }
 
 
 @router.delete("/studies/{study_id}")
@@ -287,8 +317,82 @@ def patch_study(study_id: str, body: PatchStudyBody, request: Request) -> dict[s
     except FileNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
     study = opt_service.update_study(study, body.patch, _repo(request))
-    return {"study": study.model_dump(mode="json"), "header": study.summary_header()}
+    return {
+        "study": opt_service.study_client_dict(study, view="lean"),
+        "header": study.summary_header(),
+    }
 
+
+
+@router.get("/studies/{study_id}/samples/{case_id}")
+def get_sample_detail(study_id: str, case_id: str, request: Request) -> dict[str, Any]:
+    """Sample KPIs / constraints plus whether crank-angle traces are cached."""
+    try:
+        study = opt_service.load_study(study_id, _repo(request))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    try:
+        return opt_service.sample_cycle_status(study, case_id, repo_root=_repo(request))
+    except KeyError as exc:
+        raise HTTPException(404, f"Unknown case_id {case_id}") from exc
+
+
+@router.post("/studies/{study_id}/samples/{case_id}/cycle-traces")
+def ensure_sample_cycle_traces(
+    study_id: str, case_id: str, body: SampleCycleTracesBody, request: Request
+) -> dict[str, Any]:
+    """Return cached CA traces or re-simulate this one case and cache ``cycle.csv``.
+
+    Sampling does not store crank-angle series. Viewing P–θ re-runs the real
+    engine for this sample only (job), then serves plots via ``/api/results/cycle-plot``.
+    """
+    jobs = _jobs(request)
+    repo = _repo(request)
+    try:
+        study = opt_service.load_study(study_id, repo)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    try:
+        status = opt_service.sample_cycle_status(study, case_id, repo_root=repo)
+    except KeyError as exc:
+        raise HTTPException(404, f"Unknown case_id {case_id}") from exc
+
+    if status["available"] and not body.force:
+        return {**status, "job": None, "message": "Using cached crank-angle traces."}
+
+    if jobs.any_running():
+        raise HTTPException(
+            409,
+            "A simulation is already running. Wait for it to finish, then load crank-angle traces.",
+        )
+
+    max_cycles = body.max_cycles
+    ca_step_deg = body.ca_step_deg
+
+    def work(job: JobRecord) -> dict[str, Any]:
+        s = opt_service.load_study(study_id, repo)
+
+        def progress(msg: str) -> None:
+            job.log(msg, source="optimisation")
+
+        return opt_service.ensure_sample_cycle_traces(
+            s,
+            case_id,
+            repo_root=repo,
+            force=True,
+            max_cycles=max_cycles,
+            ca_step_deg=ca_step_deg,
+            progress=progress,
+        )
+
+    job = jobs.submit("optimisation_sample_cycle", work)
+    return {
+        **status,
+        "available": False,
+        "from_cache": False,
+        "job": job.to_dict(),
+        "message": "Re-simulating this case for crank-angle traces…",
+    }
 
 @router.post("/studies/{study_id}/samples/{case_id}/reset")
 def reset_sample(study_id: str, case_id: str, request: Request) -> dict[str, Any]:
@@ -302,7 +406,67 @@ def reset_sample(study_id: str, case_id: str, request: Request) -> dict[str, Any
     except KeyError as exc:
         raise HTTPException(404, f"Unknown case_id {case_id}") from exc
     study = opt_service.load_study(study_id, _repo(request))
-    return {"study": study.model_dump(mode="json"), "header": study.summary_header()}
+    return {
+        "study": opt_service.study_client_dict(study, view="lean"),
+        "header": study.summary_header(),
+    }
+
+
+@router.post("/studies/{study_id}/rerun-by-status")
+def rerun_by_status(
+    study_id: str, body: RerunByStatusBody, request: Request
+) -> dict[str, Any]:
+    """Reset all samples in ``statuses`` (default: incomplete_result) and optionally run them."""
+    repo = _repo(request)
+    try:
+        study = opt_service.load_study(study_id, repo)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+    statuses = [str(s) for s in (body.statuses or ["incomplete_result"])]
+    reset_ids = opt_service.reset_samples_by_status(
+        study, statuses, clear_cache=True, repo_root=repo
+    )
+    study = opt_service.load_study(study_id, repo)
+    if not reset_ids:
+        return {
+            "study": opt_service.study_client_dict(study, view="lean"),
+            "header": study.summary_header(),
+            "reset_case_ids": [],
+            "job": None,
+            "message": f"No samples with status in {statuses}.",
+        }
+    if not body.run_now:
+        return {
+            "study": opt_service.study_client_dict(study, view="lean"),
+            "header": study.summary_header(),
+            "reset_case_ids": reset_ids,
+            "job": None,
+            "message": (
+                f"Re-queued {len(reset_ids)} sample(s) as pending. "
+                "Click Submit simulations to run them."
+            ),
+        }
+
+    # Submit only the cases we just re-queued.
+    job = run_sampling(
+        study_id,
+        SampleBody(
+            use_mock=body.use_mock,
+            n_workers=body.n_workers,
+            max_cycles=body.max_cycles,
+            ca_step_deg=body.ca_step_deg,
+            case_ids=reset_ids,
+        ),
+        request,
+    )
+    return {
+        "study": opt_service.study_client_dict(study, view="lean"),
+        "header": study.summary_header(),
+        "reset_case_ids": reset_ids,
+        "job": job,
+        "message": f"Re-queued and submitted {len(reset_ids)} sample(s).",
+    }
 
 
 @router.post("/studies/{study_id}/samples/{case_id}/rerun")
@@ -418,8 +582,8 @@ def rerun_sample(
         cfg = SimulatorConfig.model_validate(s.baseline_config)
 
         def progress(frac: float, msg: str, source: str = "optimisation") -> None:
-            if job.is_cancel_requested():
-                raise JobCancelled("Cancelled")
+            # Do not raise here — cancel_check drains in-flight workers and
+            # saves finished cases; JobManager marks CANCELLED after return.
             job.progress = min(0.99, float(frac))
             job.log(msg, source=source)
 
@@ -547,8 +711,8 @@ def run_sampling(study_id: str, body: SampleBody, request: Request) -> dict[str,
         )
 
         def progress(frac: float, msg: str, source: str = "optimisation") -> None:
-            if job.is_cancel_requested():
-                raise JobCancelled("Cancelled")
+            # Do not raise here — cancel_check drains in-flight workers and
+            # saves finished cases; JobManager marks CANCELLED after return.
             job.progress = min(0.99, float(frac))
             job.log(msg, source=source)
 
@@ -603,6 +767,94 @@ def run_sampling(study_id: str, body: SampleBody, request: Request) -> dict[str,
     return job.to_dict()
 
 
+@router.get("/studies/{study_id}/hamilton-array")
+def get_hamilton_array(study_id: str, request: Request) -> dict[str, Any]:
+    """Return ``active_array.json`` metadata used for reattach / cancel-after-restart."""
+    from noble_loop.api.hamilton_client import load_active_array_meta
+
+    repo = _repo(request)
+    try:
+        opt_service.load_study(study_id, repo)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    meta = load_active_array_meta(repo, study_id) or {}
+    status = str(meta.get("status") or "")
+    terminal_meta = {
+        "completed",
+        "ended_cancelled",
+        "ended_preempted",
+        "partial_cancelled",
+    }
+    can = bool(
+        meta.get("hamilton_slurm_id")
+        and meta.get("remote_job_dir")
+        and status not in terminal_meta
+    )
+    return {
+        "study_id": study_id,
+        "active_array": meta or None,
+        "can_reattach": can,
+    }
+
+
+@router.post("/studies/{study_id}/reattach-hamilton")
+def reattach_hamilton(study_id: str, request: Request) -> dict[str, Any]:
+    """Resume polling a Slurm array after API/laptop drop (VPN must be connected).
+
+    Does not re-submit work. Live-merges shards into the local study until the
+    array finishes, then pulls ``study.json`` back (not the run cache tree).
+    """
+    jobs = _jobs(request)
+    if jobs.any_running():
+        raise HTTPException(409, "A simulation job is already running")
+    if get_executor() != "hamilton":
+        raise HTTPException(
+            400,
+            "Switch executor to Hamilton before reattaching (toolbar Local → Hamilton)",
+        )
+
+    from noble_loop.api.hamilton_client import (
+        load_active_array_meta,
+        reattach_job_on_hamilton,
+    )
+
+    repo = _repo(request)
+    try:
+        opt_service.load_study(study_id, repo)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+    meta = load_active_array_meta(repo, study_id)
+    if not meta or not meta.get("hamilton_slurm_id") or not meta.get("remote_job_dir"):
+        raise HTTPException(
+            404,
+            "No reattachable Hamilton array for this study "
+            "(need active_array.json with slurm id + remote_job_dir). "
+            "If the array finished, use Submit simulations for remaining pending cases.",
+        )
+
+    study_path = opt_service.study_dir(study_id, repo)
+    # Pull study.json only — never SFTP the whole study tree (cache can be 10k+ files).
+    study_json = study_path / "study.json"
+
+    def work(job: JobRecord) -> dict[str, Any]:
+        job.log(
+            f"Reattaching to Hamilton array for study={study_id} "
+            f"slurm={meta.get('hamilton_slurm_id')}",
+            source="optimisation",
+        )
+        return reattach_job_on_hamilton(
+            job,
+            repo_root=repo,
+            study_id=study_id,
+            local_artifacts=[study_json],
+            meta=meta,
+        )
+
+    job = jobs.submit("optimisation_batch", work)
+    return job.to_dict()
+
+
 @router.post("/studies/{study_id}/fit-surrogate")
 def fit_surrogate(study_id: str, request: Request) -> dict[str, Any]:
     try:
@@ -612,7 +864,7 @@ def fit_surrogate(study_id: str, request: Request) -> dict[str, Any]:
     result = opt_service.advance_to_surrogate(study, _repo(request))
     s: OptimisationStudy = result["study"]
     return {
-        "study": s.model_dump(mode="json"),
+        "study": opt_service.study_client_dict(s, view="lean"),
         "header": s.summary_header(),
         "quality": result["quality"],
     }

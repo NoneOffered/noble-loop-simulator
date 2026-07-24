@@ -113,6 +113,7 @@ export function curvePanelTraces(
 export function xTitleFor(xKey: string): string {
   const titles: Record<string, string> = {
     speed_rpm: 'Engine speed, N [rpm]',
+    m_o2_g_cycle: 'O₂ dose [g/cycle]',
     mdot_o2_g_s: 'O₂ injection rate [g/s]',
     spark_timing_deg_aTDC: 'Spark timing [deg aTDC]',
     compression_ratio: 'Compression ratio [-]',
@@ -178,14 +179,18 @@ export function contourTrace(
     ...new Set(rows.map((r) => num(r, 'speed_rpm')).filter((v): v is number => v != null)),
   ].sort((a, b) => a - b);
   const ys = [
-    ...new Set(rows.map((r) => num(r, 'mdot_o2_g_s')).filter((v): v is number => v != null)),
+    ...new Set(
+      rows
+        .map((r) => num(r, 'm_o2_g_cycle') ?? num(r, 'mdot_o2_g_s'))
+        .filter((v): v is number => v != null),
+    ),
   ].sort((a, b) => a - b);
   if (!xs.length || !ys.length) return null;
 
   const lookup = new Map<string, number>();
   for (const r of rows) {
     const x = num(r, 'speed_rpm');
-    const y = num(r, 'mdot_o2_g_s');
+    const y = num(r, 'm_o2_g_cycle') ?? num(r, 'mdot_o2_g_s');
     const z = num(r, quantity);
     if (x == null || y == null || z == null) continue;
     lookup.set(`${x}|${y}`, z * scale);
@@ -199,11 +204,8 @@ export function contourTrace(
       y: ys,
       z,
       type: 'contour',
-      colorscale: 'Viridis',
-      contours: { coloring: 'heatmap', showlines: true },
       colorbar: { title: { text: label } },
       name: label,
-      line: { width: 0.4, color: 'rgba(0,0,0,0.25)' },
     },
     label,
   );
